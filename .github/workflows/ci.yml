@@ -23,8 +23,6 @@ jobs:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       # No protoc (protox is pure Rust). nasm powers rav1e/rav1d AV1 SIMD;
       # cmake is only needed for `--all-features` (the C libopus audio path).
       - name: Install build deps
@@ -53,8 +51,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - name: Install system deps
         run: |
           sudo apt-get update
@@ -92,8 +88,8 @@ jobs:
           DISPLAY=:99 cargo run -q -p rmd-input --example input_smoke
 
   # Supply-chain gate: advisories, licenses, banned crates, and — critically —
-  # that no external git/unknown sources sneak in (the webrtc fork must stay a
-  # vendored submodule path dep). cargo-deny's `check advisories` already scans the
+  # that no external git/unknown sources sneak in (the WebRTC engine, rtci, comes
+  # from crates.io). cargo-deny's `check advisories` already scans the
   # RustSec DB, so a separate cargo-audit pass is redundant (and the docker action
   # tripped over the pinned rust-toolchain) — dropped it; the job name is unchanged.
   supply-chain:
@@ -101,8 +97,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       # Run cargo-deny on the host, not the docker action: the action's container
       # lacks the rust-toolchain.toml-pinned toolchain (so rustup errors before the
@@ -135,8 +129,6 @@ jobs:
       RUSTUP_TOOLCHAIN: nightly-2026-07-20
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - name: Install system deps
         run: |
           sudo apt-get update
@@ -163,8 +155,6 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # No protoc needed (protox is pure Rust). nasm for rav1e/rav1d AV1 SIMD.

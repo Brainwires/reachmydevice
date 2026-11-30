@@ -40,7 +40,7 @@ ignore = [
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
     # crypto-bigint 0.5.5 timing side-channel in generic BoxedUint ops — reached via
-    # the vendored rtc-dtls fork's p256/p384 0.13 → elliptic-curve 0.13 (DTLS ECDHE).
+    # the WebRTC engine's DTLS p256/p384 0.13 → elliptic-curve 0.13 (DTLS ECDHE).
     # LOW risk: DTLS keys are ephemeral per handshake (one measurement per secret,
     # defeating repeated-measurement timing attacks), p256 uses fiat-crypto field
     # backends that bypass the flagged branches, and exploitation needs a co-resident
@@ -95,10 +95,10 @@ allow-wildcard-paths = true   # ...except intra-repo path deps
 deny = []
 
 [sources]
-# The whole point of the submodule work: no external git/registry sources.
+# No external git/registry sources: everything comes from crates.io or this repo.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# No allow-git entries: the webrtc-rs-rtc fork is a vendored path dep (submodule),
-# not a git dependency, so nothing here should ever need a git source.
+# No allow-git entries: the WebRTC engine is `rtci` from crates.io (it replaced the
+# vendored webrtc-rs-rtc submodule), so nothing here should ever need a git source.
 allow-git = []

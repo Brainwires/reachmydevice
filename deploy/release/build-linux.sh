@@ -41,9 +41,6 @@ require_cmd cargo "install Rust via rustup"
 # protoc is no longer needed — the protocol crate compiles its schema with the
 # pure-Rust `protox` at build time.
 
-# The vendored WebRTC fork is a submodule — make sure it's present.
-git submodule update --init --recursive >/dev/null 2>&1 || true
-
 reset_dist
 
 # --- 1. Compile ------------------------------------------------------------

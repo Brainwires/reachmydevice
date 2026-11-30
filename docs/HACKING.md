@@ -5,15 +5,11 @@
   Rust (the protobuf schema compiles with `protox`; see README.md).
 - macOS 13+ for the spike. Grant **Screen Recording** + **Accessibility** (see `macos-permissions.md`).
 
-## Clone (submodule required)
-The WebRTC transport (`rtc` fork) is vendored as a **git submodule** at
-`third_party/webrtc-rs-rtc`, so the build needs it checked out:
-```sh
-git clone --recurse-submodules <repo>
-# already cloned without it?
-git submodule update --init --recursive
-```
-Builds are then offline/reproducible — no crates.io/git fetch for the transport.
+## Clone
+A plain `git clone` is enough: there are no submodules. The WebRTC engine is the
+[`rtci`](https://crates.io/crates/rtci) crate from crates.io, locked by `Cargo.lock`
+(it replaced the vendored `third_party/webrtc-rs-rtc` submodule). An old checkout may
+still have an untracked `third_party/` directory left over; it can be deleted.
 
 ## Layout
 - `crates/` — shared libraries (`protocol`, `transport`, `capture`, `codec`, `input`, `session`).
@@ -31,10 +27,11 @@ cd fuzz && cargo +nightly fuzz run protocol_decode   # or filexfer_handle / rela
 RUST_LOG=debug cargo run -p rmd-host    # run host with debug logs
 ```
 
-## Transport (sans-IO rtc fork)
-`crates/transport` is built on `Brainwires/webrtc-rs-rtc` (sans-IO). The crate owns the UDP + timer
-driver loop that pumps the state machine. See `docs/decisions.md` ADR-0003. Reference examples live in
-the fork under `examples/examples/` (notably `play-from-disk-h26x`, `data-channels-offer-answer`).
+## Transport (sans-IO `rtci`)
+`crates/transport` is built on [`rtci`](https://github.com/Brainwires/rtci) (sans-IO, crates.io), the
+successor of the `Brainwires/webrtc-rs-rtc` fork. The crate owns the UDP + timer driver loop that pumps
+the state machine; all rtci use is in `crates/transport/src/driver.rs`. See `docs/decisions.md`
+ADR-0003. Reference examples live in the rtci repository under `examples/`.
 
 ## Spike run (two LAN machines)
 1. On both machines: `cargo build --release`.
