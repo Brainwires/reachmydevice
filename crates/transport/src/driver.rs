@@ -1213,16 +1213,8 @@ fn app_gathering(builder: SettingEngineBuilder) -> SettingEngineBuilder {
 ///   session that never connected only on `Failed`, so without this a host whose
 ///   viewer's checks all failed would park on a dead peer connection. `true` is
 ///   libwebrtc's behaviour: "failed" once the RFC 8863 PAC timer (39.5 s) expires.
-/// - Data-channel congestion coupling: since rtci 0.5.0 the data channels' send
-///   rate is held to their share of the media congestion controller's target. Our
-///   encoder follows the transport-wide GCC target (not the per-sender shares) and
-///   that target is capped at the configured video bitrate, so coupling would only
-///   throttle file transfers to a fraction of the video bitrate, even on a LAN.
-///   `false` keeps SCTP's own congestion control in charge, as in rtci 0.2.1.
 fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
-    builder
-        .with_ice_failed_without_end_of_candidates(true)
-        .with_data_channel_congestion_coupling(false)
+    builder.with_ice_failed_without_end_of_candidates(true)
 }
 
 /// Outbound H.264 send state (host only).

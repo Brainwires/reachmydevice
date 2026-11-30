@@ -74,9 +74,3 @@ codegen-units = 1
 # without paying full release build times during iteration.
 [profile.dev]
 opt-level = 1
-
-# TEMPORARY (chore/rtci-0.5.0): build against the rtci release train before it is published.
-# This whole section is removed, and crates/transport's `rtci` line set to the published
-# version, when rtci 0.5.0 is on crates.io. CI cannot resolve this local path.
-[patch.crates-io]
-rtci = { path = "/Volumes/Workbench/claude-scratch/rtc-conf/wt-rmd-rtci" }
