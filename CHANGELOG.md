@@ -2,6 +2,30 @@
 
 All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
+## [Unreleased]
+
+### Changed
+- **WebRTC engine upgraded from rtci 0.2.1 to rtci 0.5.0.** No API change was
+  needed in the transport. What reaches users:
+  - A viewer whose connection attempt never gets through (every ICE check fails) is
+    now given up after about 40 s instead of about 30 s, after which the host builds
+    a fresh session as before. rtci 0.3.0 reports "failed" only once both sides have
+    signalled end-of-candidates, which RMD's signaling does not carry; the transport
+    turns on rtci's libwebrtc-style fallback (`with_ice_failed_without_end_of_candidates`),
+    which fails the transport when the RFC 8863 PAC timer (39.5 s) runs out. A session
+    that was connected and drops is still rebuilt at once.
+  - File transfers keep their full speed beside live video: rtci 0.5.0 would hold
+    data channels to a share of the video congestion target (capped at the configured
+    video bitrate); the transport turns that coupling off, as rtci 0.2.1 behaved.
+  - On the wire, from the engine: TURN responses must be signed, server errors (5xx)
+    are retried up to four times, DTLS 1.2 prefers AEAD suites, and mDNS/RTCP/SDP
+    details follow the RFCs more closely. Our own TURN client (host relay, idle retry
+    after a 437, release on exit) and our own STUN gathering are unchanged; a TURN
+    server answering 5xx now holds startup for up to the 4 s allocation timeout
+    before the idle retry takes over.
+- **The vendored `third_party/webrtc-rs-rtc` submodule is gone**: a plain
+  `git clone` builds; the engine comes from crates.io, locked by `Cargo.lock`.
+
 ## [0.8.3] - 2026-11-06
 
 ### Fixed
