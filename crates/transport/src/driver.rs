@@ -955,7 +955,9 @@ fn run_host(
                     .with_ice_servers(ice_servers(&config.ice_servers))
                     .build(),
             )
-            .with_setting_engine(app_gathering(SettingEngineBuilder::new()).build())
+            .with_setting_engine(
+                app_engine_policy(app_gathering(SettingEngineBuilder::new())).build(),
+            )
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .build(Instant::now())
@@ -1105,7 +1107,7 @@ fn run_viewer(
                 .context("default interceptors")?;
 
         // As the answerer we take the DTLS server role (host becomes the client).
-        let setting_engine = app_gathering(SettingEngineBuilder::new())
+        let setting_engine = app_engine_policy(app_gathering(SettingEngineBuilder::new()))
             .with_answering_dtls_role(RTCDtlsRole::Server)
             .build();
 
@@ -1199,6 +1201,28 @@ fn app_gathering(builder: SettingEngineBuilder) -> SettingEngineBuilder {
         // reach a LAN-only name from a relayed/remote host anyway, and the
         // default (QueryOnly) logs an error per candidate on rtci 0.2.0.
         .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+}
+
+/// Engine defaults that changed after rtci 0.2.1 and that this driver relies on
+/// the old form of.
+///
+/// - ICE "failed" without end-of-candidates: since rtci 0.3.0 a transport whose
+///   checks failed (or whose consent expired) is "disconnected", never "failed",
+///   until both sides have signalled end-of-candidates (W3C webrtc-pc 5.6.4).
+///   Our signaling never carries end-of-candidates, and `drain_events` rebuilds a
+///   session that never connected only on `Failed`, so without this a host whose
+///   viewer's checks all failed would park on a dead peer connection. `true` is
+///   libwebrtc's behaviour: "failed" once the RFC 8863 PAC timer (39.5 s) expires.
+/// - Data-channel congestion coupling: since rtci 0.5.0 the data channels' send
+///   rate is held to their share of the media congestion controller's target. Our
+///   encoder follows the transport-wide GCC target (not the per-sender shares) and
+///   that target is capped at the configured video bitrate, so coupling would only
+///   throttle file transfers to a fraction of the video bitrate, even on a LAN.
+///   `false` keeps SCTP's own congestion control in charge, as in rtci 0.2.1.
+fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
+    builder
+        .with_ice_failed_without_end_of_candidates(true)
+        .with_data_channel_congestion_coupling(false)
 }
 
 /// Outbound H.264 send state (host only).
