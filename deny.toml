@@ -96,10 +96,10 @@ allow-wildcard-paths = true   # ...except intra-repo path deps
 deny = []
 
 [sources]
-# The whole point of the submodule work: no external git/registry sources.
+# No external git/registry sources: everything comes from crates.io or this repo.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# No allow-git entries: the webrtc-rs-rtc fork is a vendored path dep (submodule),
-# not a git dependency, so nothing here should ever need a git source.
+# No allow-git entries: the WebRTC engine is `rtci` from crates.io (it replaced the
+# vendored webrtc-rs-rtc submodule), so nothing here should ever need a git source.
 allow-git = []

@@ -49,6 +49,11 @@ for audit (it is `rtc 0.20.0-alpha.1` — pre-1.0, unaudited crypto, and thus th
 external security audit). Clone with `--recurse-submodules`; `cargo deny check` forbids any external
 git/registry source from creeping back in.
 
+**Note (2026-11-30).** The engine is now [`rtci`](https://crates.io/crates/rtci), the fork's renamed
+successor, taken from crates.io (MIT OR Apache-2.0) and locked by `Cargo.lock`. The
+`third_party/webrtc-rs-rtc` submodule is removed; the amendment above describes the arrangement it
+replaced. `cargo deny check` still forbids any git source.
+
 ## ADR-0004 — Wire format: Protobuf via `prost`
 
 **Decision.** Control/data-channel messages use Protobuf (`prost`), with a `ProtocolVersion` handshake as

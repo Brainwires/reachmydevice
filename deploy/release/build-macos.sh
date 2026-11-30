@@ -47,7 +47,6 @@ require_cmd cargo "install Rust via rustup"
 # pure-Rust `protox` at build time.
 require_cmd hdiutil "part of macOS"
 
-git submodule update --init --recursive >/dev/null 2>&1 || true
 reset_dist
 
 # --- 1. Compile ------------------------------------------------------------

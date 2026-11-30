@@ -27,7 +27,7 @@ else, point both at your own rendezvous server on a cheap VPS, and get a low-lat
 ## How it fits together
 
 Native Rust workspace. Screen → **H.264** → **WebRTC** (the sans-IO
-[`rtc`](https://github.com/Brainwires/webrtc-rs-rtc) fork) with **DTLS-SRTP** encryption, **ICE** NAT
+[`rtci`](https://github.com/Brainwires/rtci) engine from crates.io) with **DTLS-SRTP** encryption, **ICE** NAT
 traversal (host + STUN server-reflexive candidates), and **GCC** adaptive bitrate; input + control travel a
 reliable data channel. The rendezvous/TURN servers only ever see **ciphertext** (proven by an automated
 test). Direct LAN connections work even when the rendezvous is unreachable.
@@ -83,7 +83,7 @@ the adversary model and residual risks.
   TLS via Caddy/ACME or Cloudflare.
 
 **Supply chain & assurance**
-- The WebRTC fork is a **pinned git submodule** (offline/reproducible builds, no external git deps),
+- The WebRTC engine (`rtci`) comes from **crates.io**, locked by `Cargo.lock` (no git dependencies),
   gated by **cargo-deny/cargo-audit**, with a **CycloneDX SBOM**, a pinned toolchain, and **signed** releases.
 - All `unsafe` (confined to the macOS capture FFI) is reviewed + length-guarded ([`docs/unsafe-audit.md`](docs/unsafe-audit.md));
   the untrusted-input parsers are **fuzzed** (`cargo-fuzz`) with stable no-panic tests in CI.
@@ -213,10 +213,8 @@ A subscription-gated (paid) policy is a separate private component; see
 
 ## Build
 
-The WebRTC transport is vendored as a **git submodule**, so clone with it:
-
 ```sh
-git clone --recurse-submodules <repo>      # or: git submodule update --init --recursive
+git clone <repo>
 cargo build --all-targets
 cargo test --all
 cargo clippy --all-targets -- -D warnings

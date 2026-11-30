@@ -30,8 +30,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: recursive   # the webrtc-rs-rtc fork is a submodule
 
       # No protoc — the protocol crate compiles its schema with pure-Rust protox.
       # nasm powers the rav1e/rav1d (AV1) SIMD paths.
@@ -57,7 +55,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} -p rmd-host -p rmd-viewer
 
       # Software Bill of Materials (CycloneDX) — records every dependency +
-      # version, including the vendored fork, for each release artifact.
+      # version, including the rtci WebRTC engine, for each release artifact.
       - name: Generate SBOM (CycloneDX)
         run: |
           cargo install cargo-cyclonedx --locked || true
