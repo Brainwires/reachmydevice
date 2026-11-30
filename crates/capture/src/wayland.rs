@@ -337,15 +337,15 @@ pub(crate) fn pw_run(
 ) -> anyhow::Result<()> {
     pw::init();
 
-    let mainloop = pw::main_loop::MainLoop::new(None)?;
-    let context = pw::context::Context::new(&mainloop)?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+    let context = pw::context::ContextRc::new(&mainloop, None)?;
     let core = match conn {
-        PwConnect::Fd(fd) => context.connect_fd(fd, None)?,
-        PwConnect::Default => context.connect(None)?,
+        PwConnect::Fd(fd) => context.connect_fd_rc(fd, None)?,
+        PwConnect::Default => context.connect_rc(None)?,
     };
 
-    let stream = pw::stream::Stream::new(
-        &core,
+    let stream = pw::stream::StreamRc::new(
+        core,
         "rmd-screencast",
         pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Video",
