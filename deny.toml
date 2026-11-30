@@ -20,7 +20,6 @@ yanked = "deny"
 # 2026-10-31; revisit ~2027-Q2.
 ignore = [
     # --- Unmaintained (informational — not vulnerabilities) ---
-    "RUSTSEC-2026-0441", # pin-utils — tiny stable pin projection macro, deeply transitive via futures-util; no replacement needed, ecosystem-wide dep (added 2026-11-06)
     "RUSTSEC-2024-0370", # proc-macro-error — transitive proc-macro helper (tray feature, build-time only)
     "RUSTSEC-2024-0436", # paste — transitive proc-macro helper (av1 feature, build-time only)
     "RUSTSEC-2026-0150", # audiopus_sys — C libopus bindgen, only under the optional `audio` feature
@@ -32,23 +31,25 @@ ignore = [
     "RUSTSEC-2026-0371", # zbus_names
     "RUSTSEC-2026-0372", # zvariant_derive
     # --- Vulnerabilities (transitive, feature/platform-gated or not practically exploitable, no upstream fix) ---
-    # crossbeam Debug-format invalid-pointer deref — via rav1e (optional `av1`
-    # feature) → rayon; not exercised by our Debug output. No patched release yet.
-    "RUSTSEC-2026-0204",
     # quick-xml DoS on hostile XML — via `wayland-scanner` (build-time proc-macro);
     # only parses the Wayland protocol XML shipped with the crates, never attacker XML.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
-    # crypto-bigint 0.5.5 timing side-channel in generic BoxedUint ops — reached via
-    # the WebRTC engine's DTLS p256/p384 0.13 → elliptic-curve 0.13 (DTLS ECDHE).
-    # LOW risk: DTLS keys are ephemeral per handshake (one measurement per secret,
-    # defeating repeated-measurement timing attacks), p256 uses fiat-crypto field
-    # backends that bypass the flagged branches, and exploitation needs a co-resident
-    # CPU attacker — outside the remote-KVM threat model. No fix exists: crypto-bigint
-    # >=0.7.6 (the advisory's requirement) is unreleased in RustCrypto, and a full fork
-    # bump of p256→0.14 only reaches 0.6.x. Tracked; revisit when a >=0.7.6-capable
-    # elliptic-curve/p256 ships.
-    "RUSTSEC-2026-0387",
+    # curve25519-dalek 4.1.3 AVX-512 IFMA scalar-mul bug — via ed25519-dalek 2 and
+    # spake2 0.4 (rmd-session pairing + identity signatures). Not reachable in what we
+    # ship: dalek 4 compiles the AVX-512 backend only under a nightly rustc
+    # (`cfg(nightly)` from its build.rs), and every build uses the pinned stable
+    # toolchain (rust-toolchain.toml). The fix (dalek >=5.1) needs ed25519-dalek 3
+    # and a spake2 release on dalek 5 (only 0.5.0-pre exists). Added 2026-11-30;
+    # revisit when spake2 0.5 is released.
+    "RUSTSEC-2026-0620",
+    # libsqlite3-sys 0.30 (bundled SQLite <3.54) can return uninitialized page-cache
+    # memory for a crafted database + `-wal` file pair — via sqlx 0.8 (rendezvous
+    # only). LOW risk: local vector; the server opens only its own database at the
+    # configured path, so exploiting it needs write access to its data directory.
+    # The fix (libsqlite3-sys >=0.39) needs sqlx 0.9, which requires Rust 1.94
+    # (toolchain pinned at 1.92). Added 2026-11-30; revisit with the toolchain bump.
+    "RUSTSEC-2026-0459",
 ]
 
 [licenses]

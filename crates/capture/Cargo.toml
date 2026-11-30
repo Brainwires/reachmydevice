@@ -78,8 +78,8 @@ block2 = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = "0.13"
 ashpd = { version = "0.9", default-features = false, features = ["tokio"] }
-pipewire = "0.8"
-libspa = "0.8"
+pipewire = "0.10"
+libspa = "0.10"
 tokio = { workspace = true }
 # Direct D-Bus to org.gnome.Mutter.ScreenCast for the GNOME backend (no portal
 # consent prompt, and the session is torn down cleanly on Stop). Pinned to the
