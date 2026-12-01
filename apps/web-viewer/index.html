@@ -388,6 +388,18 @@
 <script>
 (function(){
   const API=location.origin, q=new URLSearchParams(location.search), $=id=>document.getElementById(id);
+  // iOS 27 Safari focuses the sign-in Username field by itself after load: a stray
+  // caret with no keyboard (iOS 26 and earlier don't). On touch screens, undo any
+  // sign-in field focus that no tap/click led to; a real tap still focuses.
+  const TOUCH=navigator.maxTouchPoints>0||'ontouchstart' in window;
+  let lastGesture=0;
+  for(const ev of ['pointerdown','touchstart','mousedown','keydown'])
+    document.addEventListener(ev,()=>{lastGesture=Date.now();},{capture:true,passive:true});
+  document.addEventListener('focusin',e=>{
+    const t=e.target;
+    const r=e.relatedTarget; // keyboard 'next' arrow moves u<->p without a tap
+    if(TOUCH&&t&&(t.id==='u'||t.id==='p')&&!(r&&(r.id==='u'||r.id==='p'))&&Date.now()-lastGesture>1000)t.blur();
+  },true);
   // Inline icons (stroke = currentColor) for the per-device actions.
   const ICON={
     connect:'<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="M10.5 7.5l4 2.5-4 2.5z" fill="currentColor" stroke="none"/></svg>',
