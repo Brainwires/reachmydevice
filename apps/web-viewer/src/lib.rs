@@ -22,14 +22,14 @@ mod swipe;
 use signaling::Relay;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{spawn_local, JsFuture};
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    HtmlCanvasElement, HtmlVideoElement, MediaStream, MessageEvent, MouseEvent, RtcConfiguration,
-    RtcDataChannel, RtcDataChannelEvent, RtcIceCandidateInit, RtcPeerConnection,
-    RtcPeerConnectionIceEvent, RtcRtpReceiver, RtcSdpType, RtcSessionDescriptionInit, RtcTrackEvent,
-    Response, TouchEvent, WheelEvent,
+    HtmlCanvasElement, HtmlVideoElement, MediaStream, MessageEvent, MouseEvent, Response,
+    RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcIceCandidateInit, RtcPeerConnection,
+    RtcPeerConnectionIceEvent, RtcRtpReceiver, RtcSdpType, RtcSessionDescriptionInit,
+    RtcTrackEvent, TouchEvent, WheelEvent,
 };
 
 /// Runtime configuration. `server` + `host` come from the page URL query
@@ -106,7 +106,12 @@ async fn fetch_ice_servers(_window: &web_sys::Window, ws_base: &str, token: &str
     }
     let ice = js_sys::Array::new();
     let stun = js_sys::Object::new();
-    js_sys::Reflect::set(&stun, &"urls".into(), &"stun:stun.l.google.com:19302".into()).ok();
+    js_sys::Reflect::set(
+        &stun,
+        &"urls".into(),
+        &"stun:stun.l.google.com:19302".into(),
+    )
+    .ok();
     ice.push(&stun);
     ice
 }
@@ -431,10 +436,7 @@ fn schedule_reconnect(app: Rc<App>) {
         spawn_local(connect(app));
     });
     if let Some(win) = web_sys::window() {
-        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-            cb.unchecked_ref(),
-            1000,
-        );
+        let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 1000);
     }
 }
 
@@ -500,8 +502,9 @@ fn start_latency_control(session: &Rc<Session>, receiver: RtcRtpReceiver) {
                 if let Some(session) = session.upgrade()
                     && let Some(dc) = session.control.borrow().as_ref()
                 {
-                    let _ = dc
-                        .send_with_u8_array(&rmd_protocol::encode(&rmd_protocol::request_keyframe()));
+                    let _ = dc.send_with_u8_array(&rmd_protocol::encode(
+                        &rmd_protocol::request_keyframe(),
+                    ));
                 }
                 return;
             }
@@ -580,6 +583,38 @@ fn inbound_video_jitter_totals(report: &JsValue) -> Option<(f64, f64)> {
     None
 }
 
+/// Start playback. If the browser refuses (iOS Safari can reject `play()` outside
+/// a user gesture, leaving a black <video> while media flows), log it and retry on
+/// the next tap/click anywhere on the page.
+fn play_or_retry_on_tap(video: &HtmlVideoElement) {
+    let Ok(promise) = video.play() else { return };
+    let video = video.clone();
+    let on_err = Closure::once(move |err: JsValue| {
+        web_sys::console::warn_2(
+            &"rmd: video.play() rejected; retrying on next tap".into(),
+            &err,
+        );
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        let retry = Closure::<dyn FnMut()>::new(move || {
+            let _ = video.play();
+        });
+        let opts = web_sys::AddEventListenerOptions::new();
+        opts.set_once(true);
+        for ev in ["pointerdown", "touchend"] {
+            let _ = doc.add_event_listener_with_callback_and_add_event_listener_options(
+                ev,
+                retry.as_ref().unchecked_ref(),
+                &opts,
+            );
+        }
+        retry.forget();
+    });
+    let _ = promise.catch(&on_err);
+    on_err.forget();
+}
+
 /// Attach ontrack / onicecandidate / ondatachannel / connectionstatechange.
 fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
     let pc = &session.pc;
@@ -589,10 +624,23 @@ fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
         let video = session.video.clone();
         let session = session.clone();
         let cb = Closure::<dyn FnMut(RtcTrackEvent)>::new(move |ev: RtcTrackEvent| {
+            // Prefer the track's stream; if the browser delivers the track without
+            // one (no usable a=msid), wrap the track in a new MediaStream instead
+            // of leaving the <video> empty (a black screen with no error).
             let streams = ev.streams();
-            if let Some(stream) = streams.get(0).dyn_ref::<MediaStream>() {
-                video.set_src_object(Some(stream));
-                let _ = video.play();
+            let stream = match streams.get(0).dyn_into::<MediaStream>() {
+                Ok(s) => Some(s),
+                Err(_) => {
+                    web_sys::console::warn_1(
+                        &"rmd: track event without a stream; wrapping the track".into(),
+                    );
+                    let tracks = js_sys::Array::of1(&ev.track());
+                    MediaStream::new_with_tracks(&tracks).ok()
+                }
+            };
+            if let Some(stream) = stream {
+                video.set_src_object(Some(&stream));
+                play_or_retry_on_tap(&video);
                 set_status("connected");
                 // Keep playback pinned to the live edge (low buffer + catch-up).
                 start_latency_control(&session, ev.receiver());
@@ -630,7 +678,9 @@ fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
             // flowing but keyboard/mouse control silently dies (only reproduces when the
             // password is entered in the viewer, not on the connect screen).
             *s.hello_sent.borrow_mut() = false;
-            web_sys::console::log_1(&"[rmd] control channel opened — rearming hello + input".into());
+            web_sys::console::log_1(
+                &"[rmd] control channel opened — rearming hello + input".into(),
+            );
             wire_data_channel(&s, &dc);
             *s.control.borrow_mut() = Some(dc);
         });
@@ -735,8 +785,7 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                             // the fallback — it appears from a network callback with no
                             // user gesture, so the soft keyboard won't auto-open here.
                             remember_password_required(&s.host_id, true);
-                            *s.pending_pw.borrow_mut() =
-                                Some((dc_msg.clone(), s.password.clone()));
+                            *s.pending_pw.borrow_mut() = Some((dc_msg.clone(), s.password.clone()));
                             show_password_modal();
                             set_status("connection password required");
                         } else if !ack.accepted {
@@ -745,10 +794,7 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                             // Accepted. Keep the per-host hint accurate: if we got in
                             // WITHOUT a password this host doesn't need one (forget it);
                             // if a password got us in, remember it for next time.
-                            remember_password_required(
-                                &s.host_id,
-                                s.password.borrow().is_some(),
-                            );
+                            remember_password_required(&s.host_id, s.password.borrow().is_some());
                             set_status("connected");
                         }
                     }
@@ -800,10 +846,8 @@ fn show_password_modal() {
             let _ = inp_retry.focus();
         });
         if let Some(win) = web_sys::window() {
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.unchecked_ref(),
-                0,
-            );
+            let _ =
+                win.set_timeout_with_callback_and_timeout_and_arguments_0(cb.unchecked_ref(), 0);
         }
     }
 }
@@ -922,14 +966,13 @@ fn wire_password_modal(app: &Rc<App>) {
     // Enter in the field.
     if let Some(inp) = document.get_element_by_id("pwinput") {
         let submit = submit.clone();
-        let cb = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(
-            move |e: web_sys::KeyboardEvent| {
+        let cb =
+            Closure::<dyn FnMut(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
                 if e.key() == "Enter" {
                     e.prevent_default();
                     submit();
                 }
-            },
-        );
+            });
         let _ = inp.add_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
         cb.forget();
     }
@@ -960,9 +1003,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         .as_ref()
         .and_then(|d| d.get_element_by_id("zoomwrap"))
         .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
-    let stage = doc
-        .as_ref()
-        .and_then(|d| d.get_element_by_id("stage"));
+    let stage = doc.as_ref().and_then(|d| d.get_element_by_id("stage"));
     // Apply the zoom transform (screen-space: screen = pan + scale·content, origin at
     // the wrap's top-left). Clears the transform entirely at 1× so the wrap stops
     // being a containing block and the rotated-view layout is unchanged.
@@ -973,10 +1014,9 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 if s <= 1.0001 {
                     let _ = z.style().set_property("transform", "");
                 } else {
-                    let _ = z.style().set_property(
-                        "transform",
-                        &format!("translate({tx}px,{ty}px) scale({s})"),
-                    );
+                    let _ = z
+                        .style()
+                        .set_property("transform", &format!("translate({tx}px,{ty}px) scale({s})"));
                 }
             }
         }
@@ -1197,7 +1237,18 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         // drag-select by pressing the left button at the virtual cursor (or, cold,
         // at the press point like a tap does).
         let lp_fn: Rc<js_sys::Function> = {
-            let (dc, norm, cursor, dragging, finger_down, moved, max_fingers, has_pos, start, lp_handle) = (
+            let (
+                dc,
+                norm,
+                cursor,
+                dragging,
+                finger_down,
+                moved,
+                max_fingers,
+                has_pos,
+                start,
+                lp_handle,
+            ) = (
                 dc.clone(),
                 norm.clone(),
                 cursor.clone(),
@@ -1211,7 +1262,8 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
             );
             let c = Closure::<dyn FnMut()>::new(move || {
                 lp_handle.set(None);
-                if !(finger_down.get() && !moved.get() && max_fingers.get() == 1 && !dragging.get()) {
+                if !(finger_down.get() && !moved.get() && max_fingers.get() == 1 && !dragging.get())
+                {
                     return;
                 }
                 let (x, y) = if has_pos.get() {
@@ -1406,8 +1458,7 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                     // Three-finger swipe → wheel scroll. Content follows the fingers
                     // (drag down → content down), rotated into host space so it's
                     // correct in a landscape/rotated view (not just portrait).
-                    let (dx, dy) =
-                        rot_delta((cx - px) * SCROLL_SENS, (cy - py) * SCROLL_SENS);
+                    let (dx, dy) = rot_delta((cx - px) * SCROLL_SENS, (cy - py) * SCROLL_SENS);
                     if dx != 0.0 || dy != 0.0 {
                         let _ = dc.send_with_u8_array(&input::mouse_scroll(dx, dy));
                     }
@@ -1497,14 +1548,19 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 };
                 let (x, y) = if has_pos.get() {
                     cursor.get()
-                } else { match ev.changed_touches().get(0) { Some(t) => {
-                    let p = norm(t.client_x() as f64, t.client_y() as f64);
-                    cursor.set(p);
-                    has_pos.set(true);
-                    p
-                } _ => {
-                    return;
-                }}};
+                } else {
+                    match ev.changed_touches().get(0) {
+                        Some(t) => {
+                            let p = norm(t.client_x() as f64, t.client_y() as f64);
+                            cursor.set(p);
+                            has_pos.set(true);
+                            p
+                        }
+                        _ => {
+                            return;
+                        }
+                    }
+                };
                 place_cursor(); // show the cursor at the tap point (cold start) / current pos
                 // A clean 1-finger tap arms double-tap-hold.
                 if fingers == 1 {
@@ -1740,9 +1796,7 @@ fn attach_keyboard(dc: &RtcDataChannel) {
         }
         // QWERTY letter keys are owned by the swipe/tap handler below (so a swipe
         // doesn't type its first letter on touchdown); everything else taps here.
-        if el.get_attribute("data-char").is_some()
-            && el.closest(".klet").ok().flatten().is_some()
-        {
+        if el.get_attribute("data-char").is_some() && el.closest(".klet").ok().flatten().is_some() {
             continue;
         }
         let dc = dc.clone();
@@ -1862,8 +1916,7 @@ fn attach_dictation(dc: &RtcDataChannel) {
             }
         }
     });
-    let _ =
-        document.add_event_listener_with_callback("rmd-dictate", cb.as_ref().unchecked_ref());
+    let _ = document.add_event_listener_with_callback("rmd-dictate", cb.as_ref().unchecked_ref());
     cb.forget();
 }
 
@@ -1892,7 +1945,15 @@ fn kb_send(dc: &RtcDataChannel, hid: u32, mods: u32) {
 fn kb_send_word(dc: &RtcDataChannel, word: &str, caps: bool) {
     for c in word.chars() {
         if let Some((hid, shift)) = input::char_to_hid(c) {
-            kb_send(dc, hid, if shift || caps { input::mod_bit("shift") } else { 0 });
+            kb_send(
+                dc,
+                hid,
+                if shift || caps {
+                    input::mod_bit("shift")
+                } else {
+                    0
+                },
+            );
         }
     }
     kb_send(dc, 0x2C, 0); // trailing space
@@ -1905,7 +1966,10 @@ fn read_letter_centers(doc: &web_sys::Document) -> Option<[(f64, f64); 26]> {
     let mut xy = [(f64::NAN, f64::NAN); 26];
     let mut filled = 0;
     for i in 0..list.length() {
-        let Some(el) = list.item(i).and_then(|n| n.dyn_into::<web_sys::Element>().ok()) else {
+        let Some(el) = list
+            .item(i)
+            .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+        else {
             continue;
         };
         let Some(b) = el.get_attribute("data-char").and_then(|s| s.bytes().next()) else {
@@ -1986,7 +2050,8 @@ fn attach_swipe(
             }
             ev.prevent_default();
             if let Some(t) = ev.touches().get(0) {
-                path.borrow_mut().push((t.client_x() as f64, t.client_y() as f64));
+                path.borrow_mut()
+                    .push((t.client_x() as f64, t.client_y() as f64));
             }
         });
         klet.add_event_listener_with_callback("touchmove", cb.as_ref().unchecked_ref())

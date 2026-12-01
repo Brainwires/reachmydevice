@@ -8,8 +8,8 @@
 use crate::SignalMsg;
 use std::cell::RefCell;
 use std::rc::Rc;
-use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen::prelude::*;
 use web_sys::{MessageEvent, WebSocket};
 
 /// The relayed `payload`, tagged by `kind` — matches the native `Payload` enum.

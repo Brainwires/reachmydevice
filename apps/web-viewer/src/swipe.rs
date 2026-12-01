@@ -78,10 +78,8 @@ impl SwipeDecoder {
         let mut scored: Vec<(f64, u32)> = Vec::with_capacity(cand.len());
         for &ci in &cand {
             let word = self.words[ci as usize];
-            let template: Vec<(f64, f64)> = word
-                .bytes()
-                .map(|b| key_xy[(b - b'a') as usize])
-                .collect();
+            let template: Vec<(f64, f64)> =
+                word.bytes().map(|b| key_xy[(b - b'a') as usize]).collect();
             let t = normalize(&resample(&template));
             let shape = mean_dist(&g, &t);
             // Blend with a frequency prior (rank/N) so common words win close calls.
@@ -172,7 +170,9 @@ fn normalize(pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
         maxy = maxy.max(y - cy);
     }
     let scale = (maxx - minx).max(maxy - miny).max(1e-6);
-    pts.iter().map(|&(x, y)| ((x - cx) / scale, (y - cy) / scale)).collect()
+    pts.iter()
+        .map(|&(x, y)| ((x - cx) / scale, (y - cy) / scale))
+        .collect()
 }
 
 /// Mean point-to-point Euclidean distance between two equal-length paths.

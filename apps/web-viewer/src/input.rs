@@ -5,7 +5,7 @@
 //! USB HID usage codes — the platform-neutral representation the host injects.
 
 use rmd_protocol as proto;
-use rmd_protocol::pb::{input_event::Event, KeyEvent, MouseButton, MouseMove, MouseScroll};
+use rmd_protocol::pb::{KeyEvent, MouseButton, MouseMove, MouseScroll, input_event::Event};
 
 /// Encode a normalized mouse move.
 pub fn mouse_move(x: f64, y: f64) -> Vec<u8> {

@@ -998,6 +998,7 @@ fn run_host(
         let offer = pc.create_offer(None).context("create offer")?;
         pc.set_local_description(Instant::now(), offer.clone())
             .context("set local offer")?;
+        log_video_codecs("local offer", &offer.sdp);
         emit_session(&event_tx, &offer)?;
 
         // Gather host + server-reflexive candidates on the bound socket now (before
@@ -1213,8 +1214,35 @@ fn app_gathering(builder: SettingEngineBuilder) -> SettingEngineBuilder {
 ///   session that never connected only on `Failed`, so without this a host whose
 ///   viewer's checks all failed would park on a dead peer connection. `true` is
 ///   libwebrtc's behaviour: "failed" once the RFC 8863 PAC timer (39.5 s) expires.
+/// - Data-channel congestion coupling: since rtci 0.5.0 the data channels' send
+///   rate is held to their share of the media congestion controller's target,
+///   which would throttle file transfers to a fraction of the video bitrate.
+///   `false` keeps SCTP's own congestion control in charge, as before.
 fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
-    builder.with_ice_failed_without_end_of_candidates(true)
+    builder
+        .with_ice_failed_without_end_of_candidates(true)
+        .with_data_channel_congestion_coupling(false)
+}
+
+/// Log the video m-section's payload types (m=, rtpmap, fmtp) of a description,
+/// so a viewer that gets packets but shows no picture can be matched against
+/// what each side negotiated.
+fn log_video_codecs(what: &str, sdp: &str) {
+    let mut in_video = false;
+    let mut lines = Vec::new();
+    for line in sdp.lines() {
+        if line.starts_with("m=") {
+            in_video = line.starts_with("m=video");
+        }
+        if in_video
+            && (line.starts_with("m=")
+                || line.starts_with("a=rtpmap:")
+                || line.starts_with("a=fmtp:"))
+        {
+            lines.push(line.trim_end());
+        }
+    }
+    tracing::info!(video = %lines.join(" | "), "transport: {what} video codecs");
 }
 
 /// Outbound H.264 send state (host only).
@@ -1693,6 +1721,7 @@ fn apply_signal(
             // Host path: apply the remote answer.
             let answer: RTCSessionDescription =
                 serde_json::from_str(&json).context("parse remote answer")?;
+            log_video_codecs("remote answer", &answer.sdp);
             pc.set_remote_description(Instant::now(), answer)
                 .context("set remote answer")?;
             state.remote_description_set = true;
