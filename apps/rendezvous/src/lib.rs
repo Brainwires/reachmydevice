@@ -171,6 +171,14 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
     let app = if std::path::Path::new(&webviewer_dir).is_dir() {
         // One nest_service serves `/app` and everything under `/app/…`.
         let serve = ServeDir::new(&webviewer_dir).append_index_html_on_directories(true);
+        // `no-cache` = revalidate every load (a 304 when unchanged). Without it,
+        // browsers apply heuristic freshness (10% of the file's age), so an installed
+        // iOS web app kept running a months-old index.html for days after a deploy.
+        let serve = tower_http::set_header::SetResponseHeader::if_not_present(
+            serve,
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
         limited.nest_service("/app", serve)
     } else {
         limited
