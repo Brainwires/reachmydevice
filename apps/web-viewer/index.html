@@ -802,7 +802,12 @@
     // Auto-focus only with a mouse/trackpad. On a touch device a focus() outside a
     // user gesture raises no keyboard, and iOS Safari draws the caret in the wrong
     // spot (it showed below the Username field), so let the user's tap focus it.
-    if(!user && matchMedia('(hover: hover) and (pointer: fine)').matches)$('u').focus();
+    // (hover/pointer media queries are not enough: an iPhone can report a fine
+    // pointer, so any touch screen counts as touch, and on touch we also drop a
+    // focus that didn't come from the user's tap.)
+    const touch=navigator.maxTouchPoints>0||'ontouchstart' in window;
+    if(!user && !touch && matchMedia('(hover: hover) and (pointer: fine)').matches)$('u').focus();
+    else if(touch)requestAnimationFrame(()=>{const a=document.activeElement; if(a&&a.tagName==='INPUT')a.blur();});
   }
   async function submitAuth(){
     const u=$('u').value.trim(),p=$('p').value,e=$('e'); e.textContent='';
