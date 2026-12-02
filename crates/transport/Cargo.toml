@@ -3,7 +3,7 @@ publish = false  # internal workspace member; path-dep, never published to crate
 name = "rmd-transport"
 version.workspace = true
 edition.workspace = true
-# rtci (0.2 through 0.5) requires Rust 1.89 (the workspace floor is 1.85).
+# rtci (0.2 through 0.6) requires Rust 1.89 (the workspace floor is 1.85).
 rust-version = "1.89"
 license.workspace = true
 
@@ -29,7 +29,7 @@ if-addrs = "0.13"
 # (peer_connection, rtp, media, interceptor, sansio, sdp, shared, stun, turn) is
 # re-exported from the top-level `rtci` crate. rtci needs Rust 1.89, hence this
 # crate's own `rust-version` above.
-rtci = "0.5.0"
+rtci = "0.6.1"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
