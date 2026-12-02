@@ -11,7 +11,8 @@ manually against the deployed rendezvous.
 | `rmd-codec` roundtrip | real openh264 encode → decode |
 | `rmd-transport` `loopback_connect_video_and_data` | ICE + DTLS-SRTP connect, H.264 RTP, bidirectional data channel |
 | `rmd-transport` `relay_only_sees_ciphertext` | an interposed relay carries traffic but a plaintext canary never appears in it (E2EE) |
-| `rmd-transport` srflx (ignored, network) | STUN binding discovers a real public reflexive address |
+| `rmd-transport` `host_and_viewer_carry_video_and_data_on_virtual_time` | the same session on the driver's `MockRuntime` (virtual time, no sockets) |
+| `rmd-transport` `each_session_releases_its_turn_allocation_on_virtual_time` | the engine's TURN relay is advertised, and released on every session rebuild and on shutdown |
 | `rmd-session` `pipeline` | real encode → transport → real decode, headless |
 | `rmd-session` `rendezvous_e2e` | two peers connect through the **real rendezvous server** (in-process) over WebSockets |
 | Linux CI (Xvfb) | X11 `capture_smoke` + XTest `input_smoke` on a headless X server |

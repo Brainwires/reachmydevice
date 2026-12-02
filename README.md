@@ -28,7 +28,8 @@ else, point both at your own rendezvous server on a cheap VPS, and get a low-lat
 
 Native Rust workspace. Screen → **H.264** → **WebRTC** (the sans-IO
 [`rtci`](https://github.com/Brainwires/rtci) engine from crates.io) with **DTLS-SRTP** encryption, **ICE** NAT
-traversal (host + STUN server-reflexive candidates), and **GCC** adaptive bitrate; input + control travel a
+traversal (host, STUN server-reflexive and TURN relayed candidates, gathered through rtci's shared
+`PeerDriver`), and **GCC** adaptive bitrate; input + control travel a
 reliable data channel. The rendezvous/TURN servers only ever see **ciphertext** (proven by an automated
 test). Direct LAN connections work even when the rendezvous is unreachable.
 
@@ -150,7 +151,7 @@ Debian/Ubuntu, and plain `.tar.gz` archives — each with a minisign `.minisig`.
 | `RMD_TOKEN` / `RMD_TOKEN_FILE` | — | Device bearer token (prefer the store or a `0600` file — env leaks in `ps`) | `token` |
 | `RMD_NAME` | hostname | Device name shown to viewers | — |
 | `RMD_ICE` | — | Comma-separated STUN/TURN URLs | — |
-| `RMD_BIND` | `0.0.0.0:0` | Transport UDP bind address. **On a firewalled/public host, pin a fixed port and open it** — a random port is blocked, forcing ICE onto the relay | — |
+| `RMD_BIND` | `0.0.0.0:0` | Transport UDP bind address. A wildcard IP gathers on every interface's address (IPv4 and IPv6, never loopback); a concrete IP on that address only. **On a firewalled/public host, pin a fixed port and open it** — a random port is blocked, forcing ICE onto the relay | — |
 | `RMD_DISPLAY` | `0` | Display index to capture | — |
 | `RMD_WIDTH` / `RMD_HEIGHT` | `1920` / `1080` | Capture/encode size (advisory on X11 — native resolution wins) | `width` / `height` |
 | `RMD_FPS` | `30` | Frame rate | `fps` |
