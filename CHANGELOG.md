@@ -5,8 +5,18 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 ## [Unreleased]
 
 ### Changed
-- **WebRTC engine upgraded from rtci 0.2.1 to rtci 0.4.1** (0.5.0 follows when published). No API change was
-  needed in the transport. What reaches users:
+- **WebRTC engine upgraded from rtci 0.2.1 to rtci 0.6.1** (by way of 0.4.1 and 0.5.0). No API
+  change was needed in the transport. What 0.6.x changes for RMD:
+  - The host's `control` data channel opens (and takes messages) once its
+    DATA_CHANNEL_OPEN is sent, a round trip before the viewer's ACK (RFC 8832 section 6;
+    libwebrtc does the same). Messages sent that early still arrive in order, behind the OPEN.
+  - Host candidates we add without a priority now get a unique local preference each
+    (RFC 8445 section 5.1.2.1), in the order we add them; before, every host candidate
+    carried the same priority.
+  - The host's relayed packets (TURN ChannelData over UDP) go without padding, 0 to 3 bytes
+    less each (RFC 8656 section 12.5; libwebrtc does the same, and coturn takes the
+    datagram's length).
+  What earlier upgrades changed:
   - A viewer whose connection attempt never gets through (every ICE check fails) is
     now given up after about 40 s instead of about 30 s, after which the host builds
     a fresh session as before. rtci 0.3.0 reports "failed" only once both sides have
