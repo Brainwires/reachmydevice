@@ -53,12 +53,12 @@ use rtci::ice::mdns::MulticastDnsMode;
 use rtci::interceptor::{CongestionControlHandle, Registry};
 use rtci::media::io::sample_builder::SampleBuilder;
 use rtci::media_stream::MediaStreamTrack;
-use rtci::peer_connection::configuration::RTCConfigurationBuilder;
 use rtci::peer_connection::configuration::interceptor_registry::register_default_interceptors_with_handles;
 use rtci::peer_connection::configuration::media_engine::{
     MIME_TYPE_AV1, MIME_TYPE_H264, MediaEngine,
 };
 use rtci::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtci::peer_connection::configuration::{RTCBundlePolicy, RTCConfigurationBuilder};
 use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::message::TaggedRTCMessage;
@@ -202,6 +202,16 @@ pub(crate) async fn run_on(
     }
 }
 
+/// Both roles bundle every m= section on one transport (`max-bundle`, which rtci
+/// takes as RFC 9429 section 4.1.1 `must-bundle`; RFC 8843 / RFC 9143 BUNDLE): the
+/// video and data sections share one ICE transport from the initial offer on. Under
+/// the default `balanced` the initial offer gives the video and the data section a
+/// transport each, so the driver opens one socket per address *per transport*,
+/// which a pinned `RMD_BIND` port cannot hold (the second bind finds the port
+/// taken); it also gathers and allocates TURN twice, and our signalling carries
+/// candidates without a section (all applied to index 0).
+const BUNDLE_POLICY: RTCBundlePolicy = RTCBundlePolicy::MaxBundle;
+
 /// The driver's addresses for the configured bind address.
 ///
 /// - A wildcard (`0.0.0.0` / `::`, the default): every interface's addresses,
@@ -300,6 +310,7 @@ fn host_session(
         .with_configuration(
             RTCConfigurationBuilder::new()
                 .with_ice_servers(ice_servers(&config.ice_servers))
+                .with_bundle_policy(BUNDLE_POLICY)
                 .build(),
         )
         .with_setting_engine(app_engine_policy(SettingEngineBuilder::new()).build())
@@ -403,6 +414,7 @@ fn viewer_session(
         .with_configuration(
             RTCConfigurationBuilder::new()
                 .with_ice_servers(ice_servers(&config.ice_servers))
+                .with_bundle_policy(BUNDLE_POLICY)
                 .build(),
         )
         .with_setting_engine(setting_engine)

@@ -29,6 +29,11 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
     including 127.0.0.1). A concrete IP gathers on that address only; a non-zero port pins
     every socket to it. The driver's interface monitor stays off: the host rebuilds the session
     itself on a network change.
+  - **Both roles bundle every m= section on one transport** (`max-bundle`; RFC 8843, RFC
+    9429 section 4.1.1): the data section of the host's initial offer is `a=bundle-only`.
+    Under the engine's default `balanced` the video and the data section each had a
+    transport, so the driver opened two sockets per address, which a pinned `RMD_BIND`
+    port cannot hold ("no free port"), and gathered and allocated TURN twice.
   - Unchanged: mDNS stays off, ICE "failed" without end-of-candidates, SCTP's own congestion
     control for the data channel, the signalling messages.
   - Tests: the driver's tests run whole sessions on the driver's `MockRuntime` (virtual
