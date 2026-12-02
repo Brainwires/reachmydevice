@@ -59,6 +59,46 @@ fn a_bind_port_pins_every_socket_to_it() {
     assert_eq!((range.min, range.max), (40001, 40001));
 }
 
+// --- the host's offer as browsers read it -------------------------------------
+
+/// Under `max-bundle` the host's initial offer marks every section after the
+/// first `a=bundle-only`. Browsers refuse such an offer unless the bundle-only
+/// sections carry ICE credentials (rtci's interop cells: every browser refuses the
+/// RFC 9143 form; rtci `with_bundle_only_sections_in_browser_form`), so the web
+/// viewer could not connect. Every section of the host's offer must therefore
+/// carry `a=ice-ufrag`.
+#[test]
+fn the_hosts_offer_writes_its_bundle_only_sections_in_the_form_browsers_accept() {
+    let config = TransportConfig {
+        role: TransportRole::Host,
+        ice_servers: vec![],
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        video_bitrate_bps: 1_500_000,
+        video_codec: VideoCodec::H264,
+    };
+    let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
+    let (mut pc, _state) = host_session(&config, &bitrate, Instant::now()).unwrap();
+    let offer = pc.create_offer(None).unwrap();
+
+    let sections: Vec<&str> = offer.sdp.split("\r\nm=").skip(1).collect();
+    assert!(
+        sections.len() >= 2,
+        "video and data sections:\n{}",
+        offer.sdp
+    );
+    assert!(
+        sections[1..].iter().all(|s| s.contains("a=bundle-only")),
+        "max-bundle: every section after the first is bundle-only:\n{}",
+        offer.sdp
+    );
+    for section in &sections {
+        assert!(
+            section.contains("a=ice-ufrag:"),
+            "a section without ICE credentials, which browsers refuse:\nm={section}"
+        );
+    }
+}
+
 // --- sessions on virtual time -------------------------------------------------
 
 /// One transport's ends, as `Transport` holds them, with its loop as a future

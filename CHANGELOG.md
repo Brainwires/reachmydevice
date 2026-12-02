@@ -34,6 +34,10 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
     Under the engine's default `balanced` the video and the data section each had a
     transport, so the driver opened two sockets per address, which a pinned `RMD_BIND`
     port cannot hold ("no free port"), and gathered and allocated TURN twice.
+    The bundle-only section is written in the form browsers accept (rtci
+    `with_bundle_only_sections_in_browser_form`: ICE credentials and `a=rtcp-mux` in it):
+    Chromium, Firefox and WebKit refuse the RFC 9143 form, so without it the web viewer
+    could not take the host's offer.
   - Unchanged: mDNS stays off, ICE "failed" without end-of-candidates, SCTP's own congestion
     control for the data channel, the signalling messages.
   - Tests: the driver's tests run whole sessions on the driver's `MockRuntime` (virtual
