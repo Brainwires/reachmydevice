@@ -480,6 +480,13 @@ fn viewer_session(
 ///   rate is held to their share of the media congestion controller's target,
 ///   which would throttle file transfers to a fraction of the video bitrate.
 ///   `false` keeps SCTP's own congestion control in charge, as before.
+/// - Bundle-only sections in the browser form: under [`BUNDLE_POLICY`] the host's
+///   initial offer marks the data section `a=bundle-only`. rtci's default writes it
+///   in the RFC 9143 form (no a=rtcp-mux, no ICE credentials), and Chromium,
+///   Firefox and WebKit all refuse such an offer (rtci's interop cell "max-bundle:
+///   Rust offers ... in the RFC 9143 form (default profile)", na-browser on all
+///   three; the setting's own docs). `true` writes the form browsers accept, which
+///   the cells "max-bundle: Rust offers ... (Chrome profile)" pass on all three.
 ///
 /// STUN and TURN gathering are the engine's defaults (`Engine`): it gathers from
 /// the configured servers through the driver's sockets.
@@ -488,6 +495,7 @@ fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
         .with_multicast_dns_mode(MulticastDnsMode::Disabled)
         .with_ice_failed_without_end_of_candidates(true)
         .with_data_channel_congestion_coupling(false)
+        .with_bundle_only_sections_in_browser_form(true)
 }
 
 /// Log the video m-section's payload types (m=, rtpmap, fmtp) of a description,
