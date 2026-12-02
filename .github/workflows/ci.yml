@@ -82,9 +82,12 @@ jobs:
       - name: X11 backends smoke (Xvfb)
         run: |
           cargo build -p rmd-capture --example capture_smoke -p rmd-input --example input_smoke
-          Xvfb :99 -screen 0 1280x720x24 >/tmp/xvfb.log 2>&1 &
-          # Wait until Xvfb listens (its socket exists) rather than a fixed sleep:
-          # a 2 s sleep lost the race once ("Connection reset by peer").
+          # -noreset: an X server resets when its last client disconnects. capture's
+          # list_displays probes with one connection, drops it, then reconnects; the
+          # reconnect could land mid-reset and get "Connection reset by peer"
+          # (failed on development 46693402471 and PR #19 46957838392).
+          Xvfb :99 -noreset -screen 0 1280x720x24 >/tmp/xvfb.log 2>&1 &
+          # Wait until Xvfb listens (its socket exists) rather than a fixed sleep.
           for _ in $(seq 1 60); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
           [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb did not start"; cat /tmp/xvfb.log; exit 1; }
           DISPLAY=:99 cargo run -q -p rmd-capture --example capture_smoke
