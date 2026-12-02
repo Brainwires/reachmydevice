@@ -1,0 +1,633 @@
+//! Tests of the driver loop: the bind-address mapping, and whole sessions on
+//! `rtci-stream-driver`'s `MockRuntime` (virtual clock, in-memory network: no
+//! socket, and every run is the same), plus one live check of
+//! [`crate::release_turn_allocations`] on real loopback sockets.
+
+use super::*;
+use rtci_stream_driver::runtime::mock::LinkConfig;
+use rtci_stream_driver::runtime::{LocalInterface, MockRuntime};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::mpsc;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+const HOST_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+const VIEWER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+const TURN_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+/// How long the test script waits between two looks at the transports' events
+/// (virtual time).
+const TICK: Duration = Duration::from_millis(5);
+
+// --- bind address -> driver addresses ----------------------------------------
+
+#[test]
+fn a_wildcard_bind_selects_every_interface_and_leaves_restarts_to_rmd() {
+    let config = driver_config("0.0.0.0:0".parse().unwrap()).unwrap();
+    let selection = config
+        .address_selection
+        .as_ref()
+        .expect("a wildcard bind selects from the interfaces");
+    // RFC 8828 Mode 1: every interface (RMD's host is reached over VPN / second
+    // LAN interfaces too), never loopback (RFC 8445 section 5.1.1.1).
+    assert!(selection.user_consent);
+    assert!(!selection.filter.include_loopback);
+    assert!(!selection.loopback_when_alone);
+    // RMD rebuilds sessions itself; the driver's monitor would restart ICE, which
+    // neither role answers.
+    assert_eq!(config.interface_check_interval, None);
+    assert!(config.addresses.is_empty());
+    assert!(config.udp_port_range.is_none(), "port 0: any free port");
+
+    let v6 = driver_config("[::]:0".parse().unwrap()).unwrap();
+    assert!(v6.address_selection.is_some());
+}
+
+#[test]
+fn a_concrete_bind_gathers_on_that_address_only() {
+    let config = driver_config("127.0.0.1:0".parse().unwrap()).unwrap();
+    assert_eq!(config.addresses, vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    assert!(config.address_selection.is_none());
+    assert!(config.udp_port_range.is_none());
+}
+
+#[test]
+fn a_bind_port_pins_every_socket_to_it() {
+    let config = driver_config("0.0.0.0:40000".parse().unwrap()).unwrap();
+    let range = config.udp_port_range.expect("a pinned port");
+    assert_eq!((range.min, range.max), (40000, 40000));
+    let config = driver_config("192.168.1.5:40001".parse().unwrap()).unwrap();
+    let range = config.udp_port_range.expect("a pinned port");
+    assert_eq!((range.min, range.max), (40001, 40001));
+}
+
+// --- sessions on virtual time -------------------------------------------------
+
+/// One transport's ends, as `Transport` holds them, with its loop as a future
+/// for the test to poll.
+struct Peer {
+    cmd: UnboundedSender<DriverCmd>,
+    events: mpsc::Receiver<TransportEvent>,
+}
+
+fn peer(
+    runtime: &MockRuntime,
+    role: TransportRole,
+    bind_addr: SocketAddr,
+    ice_servers: Vec<IceServer>,
+) -> (Peer, impl Future<Output = anyhow::Result<()>>) {
+    let (cmd, cmd_rx) = unbounded_channel();
+    let (event_tx, events) = mpsc::channel();
+    let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
+    let config = TransportConfig {
+        role,
+        ice_servers,
+        bind_addr,
+        video_bitrate_bps: 1_500_000,
+        video_codec: VideoCodec::H264,
+    };
+    let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
+    (
+        Peer { cmd, events },
+        run_on(shared, config, cmd_rx, event_tx, bitrate),
+    )
+}
+
+/// Ask `peer` to end in order; the receiver confirms once its driver shut down.
+fn shut_down(peer: &Peer) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    let _ = peer.cmd.send(DriverCmd::Shutdown(Some(tx)));
+    rx
+}
+
+async fn tick(runtime: &MockRuntime) {
+    runtime.sleep_until(runtime.now() + TICK).await;
+}
+
+/// Everything the script saw, the signaling relayed between the two transports.
+#[derive(Default)]
+struct Bridge {
+    host_connected: bool,
+    viewer_connected: bool,
+    host_candidates: Vec<String>,
+    video: Option<Bytes>,
+    host_data: Vec<Bytes>,
+    viewer_data: Vec<Bytes>,
+}
+
+impl Bridge {
+    fn pump(&mut self, host: &Peer, viewer: Option<&Peer>) {
+        while let Ok(event) = host.events.try_recv() {
+            match event {
+                TransportEvent::LocalSignal(msg) => {
+                    if let SignalMsg::Candidate(c) = &msg {
+                        self.host_candidates.push(c.clone());
+                    }
+                    if let Some(viewer) = viewer {
+                        let _ = viewer.cmd.send(DriverCmd::Signal(msg));
+                    }
+                }
+                TransportEvent::Connected => self.host_connected = true,
+                TransportEvent::Data(d) => self.host_data.push(d),
+                _ => {}
+            }
+        }
+        let Some(viewer) = viewer else {
+            return;
+        };
+        while let Ok(event) = viewer.events.try_recv() {
+            match event {
+                TransportEvent::LocalSignal(msg) => {
+                    let _ = host.cmd.send(DriverCmd::Signal(msg));
+                }
+                TransportEvent::Connected => self.viewer_connected = true,
+                TransportEvent::Video { annexb, .. } => {
+                    self.video.get_or_insert(annexb);
+                }
+                TransportEvent::Data(d) => self.viewer_data.push(d),
+                _ => {}
+            }
+        }
+    }
+
+    fn connected(&self) -> bool {
+        self.host_connected && self.viewer_connected
+    }
+}
+
+/// An SPS, a PPS and an IDR slice larger than the MTU (so FU-A fragmentation and
+/// reassembly run), as `tests/loopback.rs` sends.
+fn synthetic_keyframe() -> Bytes {
+    const START: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
+    let mut au = Vec::new();
+    au.extend_from_slice(&START);
+    au.extend_from_slice(&[0x67, 0x42, 0xe0, 0x1f, 0x8c, 0x8d, 0x40]);
+    au.extend_from_slice(&START);
+    au.extend_from_slice(&[0x68, 0xce, 0x3c, 0x80]);
+    au.extend_from_slice(&START);
+    au.push(0x65);
+    au.extend(std::iter::repeat_n(0xAB, 3000));
+    Bytes::from(au)
+}
+
+/// Waits (virtual time, at most `ticks` ticks) until `peer`'s shutdown confirms.
+async fn confirmed(runtime: &MockRuntime, done: &mpsc::Receiver<()>, ticks: usize) -> bool {
+    for _ in 0..ticks {
+        if done.try_recv().is_ok() {
+            return true;
+        }
+        tick(runtime).await;
+    }
+    false
+}
+
+/// The `tests/loopback.rs` session on the `PeerDriver` loop, in virtual time: a
+/// host and a viewer connect over the mock network (10 ms each way), an H.264
+/// keyframe crosses host → viewer through FU-A, the data channel carries a
+/// message each way, and both end in order.
+#[test]
+fn host_and_viewer_carry_video_and_data_on_virtual_time() {
+    let runtime = MockRuntime::new();
+    runtime.net().set_links(
+        HOST_IP,
+        VIEWER_IP,
+        LinkConfig::new().with_delay(Duration::from_millis(10)),
+    );
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        vec![],
+    );
+    let (viewer, viewer_loop) = peer(
+        &runtime,
+        TransportRole::Viewer,
+        SocketAddr::new(VIEWER_IP, 0),
+        vec![],
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        // 1. Both reach Connected.
+        for _ in 0..2_000 {
+            bridge.pump(&host, Some(&viewer));
+            if bridge.connected() {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        // 2. The host streams the keyframe with an advancing timestamp: the
+        //    sample builder releases a sample once a later timestamp arrives.
+        let frame = synthetic_keyframe();
+        let mut ts_micros = 0;
+        for _ in 0..200 {
+            if bridge.video.is_some() || !bridge.connected() {
+                break;
+            }
+            let _ = host.cmd.send(DriverCmd::Video {
+                annexb: frame.clone(),
+                is_keyframe: true,
+                ts_micros,
+            });
+            ts_micros += 33_000;
+            for _ in 0..7 {
+                bridge.pump(&host, Some(&viewer));
+                tick(&runtime).await;
+            }
+        }
+        // 3. The data channel both ways, resent until it arrives (the viewer's
+        //    side of the channel opens a little after ICE connects).
+        for (from, word) in [(&viewer, "hello"), (&host, "world")] {
+            for round in 0..400 {
+                let arrived = |b: &Bridge| {
+                    let got = if word == "hello" {
+                        &b.host_data
+                    } else {
+                        &b.viewer_data
+                    };
+                    got.iter().any(|d| d.as_ref() == word.as_bytes())
+                };
+                if arrived(&bridge) || !bridge.connected() {
+                    break;
+                }
+                if round % 30 == 0 {
+                    let _ = from.cmd.send(DriverCmd::Data(Bytes::from(word)));
+                }
+                bridge.pump(&host, Some(&viewer));
+                tick(&runtime).await;
+            }
+        }
+        // 4. Both end in order.
+        let host_done = shut_down(&host);
+        let viewer_done = shut_down(&viewer);
+        let ended = (
+            confirmed(&runtime, &host_done, 1_000).await,
+            confirmed(&runtime, &viewer_done, 1_000).await,
+        );
+        (bridge, ended)
+    };
+    let ((bridge, ended), host_result, viewer_result) =
+        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    host_result.expect("host loop");
+    viewer_result.expect("viewer loop");
+
+    assert!(
+        bridge.connected(),
+        "both peers connect (host={}, viewer={})",
+        bridge.host_connected,
+        bridge.viewer_connected
+    );
+    let video = bridge
+        .video
+        .as_ref()
+        .expect("the viewer reassembles an H.264 access unit");
+    assert!(
+        video.starts_with(&[0x00, 0x00, 0x00, 0x01]),
+        "Annex-B start code: {:02x?}",
+        &video[..video.len().min(8)]
+    );
+    assert!(
+        video.windows(8).any(|w| w == [0xAB; 8]),
+        "the IDR payload survives FU-A"
+    );
+    assert!(
+        bridge.host_data.iter().any(|d| d.as_ref() == b"hello"),
+        "viewer -> host data"
+    );
+    assert!(
+        bridge.viewer_data.iter().any(|d| d.as_ref() == b"world"),
+        "host -> viewer data"
+    );
+    assert_eq!(ended, (true, true), "both shut down and confirm");
+}
+
+/// A wildcard bind offers a host candidate on every interface's address, the
+/// pinned port on each, and none on loopback (RFC 8445 section 5.1.1.1).
+#[test]
+fn a_wildcard_bind_offers_every_interface_but_loopback_on_the_pinned_port() {
+    let runtime = MockRuntime::new();
+    let tailnet = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 7));
+    runtime.net().set_interfaces(vec![
+        LocalInterface::new("lo0", IpAddr::V4(Ipv4Addr::LOCALHOST)).with_prefix_len(8),
+        LocalInterface::new("en0", HOST_IP).with_prefix_len(24),
+        LocalInterface::new("utun3", tailnet).with_prefix_len(10),
+    ]);
+    runtime.net().set_preferred_source(HOST_IP);
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        "0.0.0.0:40000".parse().unwrap(),
+        vec![],
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        for _ in 0..200 {
+            bridge.pump(&host, None);
+            tick(&runtime).await;
+        }
+        let done = shut_down(&host);
+        let ended = confirmed(&runtime, &done, 1_000).await;
+        (bridge, ended)
+    };
+    let ((bridge, ended), host_result) = runtime.run(async { tokio::join!(script, host_loop) });
+    host_result.expect("host loop");
+    assert!(ended);
+    let has = |needle: &str| bridge.host_candidates.iter().any(|c| c.contains(needle));
+    assert!(
+        has("10.0.0.1 40000 typ host"),
+        "{:?}",
+        bridge.host_candidates
+    );
+    assert!(
+        has("100.64.0.7 40000 typ host"),
+        "{:?}",
+        bridge.host_candidates
+    );
+    assert!(!has("127.0.0.1"), "{:?}", bridge.host_candidates);
+}
+
+/// The engine allocates a relay on the configured TURN server through the
+/// driver's socket and the host advertises it; a session rebuild releases that
+/// session's allocation (Refresh with lifetime 0) and the new session allocates
+/// its own; the transport's shutdown releases the last one and confirms only
+/// after. (Replaces the removed `HostTurn` tests: RMD no longer keeps one
+/// allocation across sessions or retries after a 437.)
+#[test]
+fn each_session_releases_its_turn_allocation_on_virtual_time() {
+    let runtime = MockRuntime::new();
+    let server = SocketAddr::new(TURN_IP, 3478);
+    let counters = Arc::new(fake_turn::Counters::default());
+    let socket = runtime.bind_udp(server).expect("bind the fake TURN server");
+    let _server = runtime.spawn(Box::pin(fake_turn::serve(socket, counters.clone())));
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        fake_turn::ice_servers(server),
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        let relay = |b: &Bridge| b.host_candidates.iter().any(|c| c.contains("typ relay"));
+        for _ in 0..2_000 {
+            bridge.pump(&host, None);
+            if relay(&bridge) {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let first_relay = relay(&bridge);
+        // A rebuild (what a viewer switch or network change asks for).
+        let _ = host.cmd.send(DriverCmd::IceRestart);
+        for _ in 0..2_000 {
+            bridge.pump(&host, None);
+            if counters.allocated() >= 2 && counters.released() >= 1 {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let after_rebuild = (counters.allocated(), counters.released());
+        let done = shut_down(&host);
+        let ended = confirmed(&runtime, &done, 1_000).await;
+        let released_at_confirm = counters.released();
+        (
+            bridge,
+            first_relay,
+            after_rebuild,
+            ended,
+            released_at_confirm,
+        )
+    };
+    let ((bridge, first_relay, after_rebuild, ended, released_at_confirm), host_result) =
+        runtime.run(async { tokio::join!(script, host_loop) });
+    host_result.expect("host loop");
+    assert!(first_relay, "relay candidate: {:?}", bridge.host_candidates);
+    assert!(
+        bridge.host_candidates.iter().any(|c| c.contains(&format!(
+            "{} {}",
+            fake_turn::RELAYED.ip(),
+            fake_turn::RELAYED.port()
+        ))),
+        "the relayed address is advertised: {:?}",
+        bridge.host_candidates
+    );
+    assert_eq!(
+        after_rebuild,
+        (2, 1),
+        "the rebuild released the first allocation and made a new one"
+    );
+    assert!(ended, "the shutdown confirms");
+    assert_eq!(
+        released_at_confirm, 2,
+        "the shutdown confirms only after the last allocation is released"
+    );
+}
+
+/// [`crate::release_turn_allocations`] reaches a live transport through the
+/// process registry, and returns once its driver has released its allocation on
+/// the server (real sockets on loopback; the port of the earlier
+/// `release_turn_allocations_releases_live_host`).
+#[test]
+fn release_turn_allocations_releases_live_host() {
+    let server = fake_turn::StdTurn::spawn();
+    let transport = crate::Transport::spawn(TransportConfig {
+        role: TransportRole::Host,
+        ice_servers: fake_turn::ice_servers(server.addr),
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        video_bitrate_bps: 1_000_000,
+        video_codec: VideoCodec::H264,
+    })
+    .expect("spawn host transport");
+    // The engine allocates once the offer is set; wait for it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while server.counters.allocated() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(server.counters.allocated(), 1);
+
+    crate::release_turn_allocations(Duration::from_millis(1500));
+    assert_eq!(server.counters.released(), 1, "allocation released");
+    drop(transport);
+}
+
+/// A minimal TURN server (UDP, long-term credential) standing in for coturn: it
+/// answers an unsigned Allocate with a 401 nonce challenge, then serves signed
+/// Allocate, Refresh (counting releases: LIFETIME 0) and the rest with success.
+mod fake_turn {
+    use super::*;
+    use rtci::stun::attributes::{ATTR_MESSAGE_INTEGRITY, ATTR_NONCE, ATTR_REALM};
+    use rtci::stun::error_code::{CODE_UNAUTHORIZED, ErrorCodeAttribute};
+    use rtci::stun::fingerprint::FINGERPRINT;
+    use rtci::stun::integrity::MessageIntegrity;
+    use rtci::stun::message::{
+        CLASS_ERROR_RESPONSE, CLASS_REQUEST, CLASS_SUCCESS_RESPONSE, Getter, METHOD_ALLOCATE,
+        METHOD_REFRESH, Message, MessageClass, MessageType, Setter,
+    };
+    use rtci::stun::textattrs::{Nonce, Realm};
+    use rtci::stun::xoraddr::XorMappedAddress;
+    use rtci::turn::proto::lifetime::Lifetime;
+    use rtci::turn::proto::relayaddr::RelayedAddress;
+    use rtci_stream_driver::runtime::AsyncUdpSocket;
+    use std::net::UdpSocket;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    const USERNAME: &str = "user";
+    const PASSWORD: &str = "pass";
+    const REALM: &str = "rmd-test";
+    /// The relayed address the fake hands out (TEST-NET-1; never routed).
+    pub(super) const RELAYED: SocketAddr =
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 15)), 50000);
+
+    #[derive(Default)]
+    pub(super) struct Counters {
+        allocated: AtomicUsize,
+        released: AtomicUsize,
+    }
+
+    impl Counters {
+        /// Signed Allocates granted so far.
+        pub(super) fn allocated(&self) -> usize {
+            self.allocated.load(Ordering::Relaxed)
+        }
+        /// Refreshes with LIFETIME 0 (releases) so far.
+        pub(super) fn released(&self) -> usize {
+            self.released.load(Ordering::Relaxed)
+        }
+    }
+
+    /// ICE config pointing at a server at `addr` with its credential.
+    pub(super) fn ice_servers(addr: SocketAddr) -> Vec<IceServer> {
+        vec![IceServer {
+            urls: vec![format!("turn:{addr}?transport=udp")],
+            username: Some(USERNAME.to_owned()),
+            credential: Some(PASSWORD.to_owned()),
+        }]
+    }
+
+    /// The server's reply to one datagram from `from`, if any.
+    fn answer(datagram: &[u8], from: SocketAddr, counters: &Counters) -> Option<Vec<u8>> {
+        let mut req = Message::new();
+        if req.write(datagram).is_err() || req.typ.class != CLASS_REQUEST {
+            return None; // indications / ChannelData / junk
+        }
+        let provider = rtci::crypto::default_provider().expect("crypto provider");
+        let key = MessageIntegrity::long_term_integrity_key(
+            USERNAME.to_owned(),
+            REALM.to_owned(),
+            PASSWORD.to_owned(),
+            provider.crypto(),
+        )
+        .expect("long-term key");
+        let signed = req.contains(ATTR_MESSAGE_INTEGRITY);
+        let (class, attrs, sign): (MessageClass, Vec<Box<dyn Setter>>, bool) =
+            if req.typ.method == METHOD_ALLOCATE && !signed {
+                (
+                    CLASS_ERROR_RESPONSE,
+                    vec![
+                        Box::new(ErrorCodeAttribute {
+                            code: CODE_UNAUTHORIZED,
+                            reason: b"test".to_vec(),
+                        }),
+                        Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
+                        Box::new(Realm::new(ATTR_REALM, REALM.to_owned())),
+                    ],
+                    false,
+                )
+            } else if req.typ.method == METHOD_ALLOCATE {
+                counters.allocated.fetch_add(1, Ordering::Relaxed);
+                (
+                    CLASS_SUCCESS_RESPONSE,
+                    vec![
+                        Box::new(RelayedAddress {
+                            ip: RELAYED.ip(),
+                            port: RELAYED.port(),
+                        }),
+                        Box::new(XorMappedAddress {
+                            ip: from.ip(),
+                            port: from.port(),
+                        }),
+                        Box::new(Lifetime(Duration::from_secs(600))),
+                    ],
+                    true,
+                )
+            } else if req.typ.method == METHOD_REFRESH {
+                let mut lifetime = Lifetime::default();
+                let _ = lifetime.get_from(&req);
+                if lifetime.0.is_zero() {
+                    counters.released.fetch_add(1, Ordering::Relaxed);
+                }
+                (CLASS_SUCCESS_RESPONSE, vec![Box::new(lifetime)], true)
+            } else {
+                (CLASS_SUCCESS_RESPONSE, vec![], true) // CreatePermission etc.
+            };
+        let mut setters: Vec<Box<dyn Setter + '_>> = vec![
+            Box::new(req.transaction_id),
+            Box::new(MessageType::new(req.typ.method, class)),
+        ];
+        setters.extend(attrs);
+        if sign {
+            setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
+                key,
+                provider.crypto(),
+            )));
+        }
+        setters.push(Box::new(FINGERPRINT));
+        let mut reply = Message::new();
+        reply.build(&setters).ok()?;
+        Some(reply.raw)
+    }
+
+    /// The server on a runtime's socket (the mock network's), until the socket
+    /// fails.
+    pub(super) async fn serve(socket: Arc<dyn AsyncUdpSocket>, counters: Arc<Counters>) {
+        let mut buf = vec![0u8; 2048];
+        while let Ok((n, from)) = socket.recv_from(&mut buf).await {
+            if let Some(reply) = answer(&buf[..n], from, &counters) {
+                let _ = socket.send_to(&reply, from).await;
+            }
+        }
+    }
+
+    /// The server on a real loopback UDP socket, on a thread of its own.
+    pub(super) struct StdTurn {
+        pub(super) addr: SocketAddr,
+        pub(super) counters: Arc<Counters>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl StdTurn {
+        pub(super) fn spawn() -> Self {
+            let socket = UdpSocket::bind("127.0.0.1:0").expect("bind fake TURN");
+            socket
+                .set_read_timeout(Some(Duration::from_millis(20)))
+                .expect("read timeout");
+            let addr = socket.local_addr().expect("fake TURN addr");
+            let counters = Arc::new(Counters::default());
+            let stop = Arc::new(AtomicBool::new(false));
+            let (c, st) = (counters.clone(), stop.clone());
+            let thread = std::thread::spawn(move || {
+                let mut buf = vec![0u8; 2048];
+                while !st.load(Ordering::Relaxed) {
+                    let Ok((n, from)) = socket.recv_from(&mut buf) else {
+                        continue;
+                    };
+                    if let Some(reply) = answer(&buf[..n], from, &c) {
+                        let _ = socket.send_to(&reply, from);
+                    }
+                }
+            });
+            Self {
+                addr,
+                counters,
+                stop,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for StdTurn {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}

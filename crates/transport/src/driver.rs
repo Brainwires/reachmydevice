@@ -1,10 +1,22 @@
 //! Sans-IO WebRTC driver loop (runs on the transport thread).
 //!
-//! Owns the `rtci` `RTCPeerConnection`, the UDP socket, the H.264 RTP
-//! packetizer/depacketizer, and the data channel, and pumps the sans-IO state
-//! machine: drain [`DriverCmd`]s, `poll_write` → socket, socket → `handle_read`,
-//! advance timers, drain `poll_event`/`poll_read` → [`TransportEvent`]s. Also
-//! enables GCC (host) and publishes its target bitrate.
+//! Each session is an `rtci` `RTCPeerConnection` inside `rtci-stream-driver`'s
+//! [`PeerDriver`], which owns the sockets: one UDP socket per local address, the
+//! datagram read/write loop, the engine's timers, and gathering. The engine
+//! gathers server-reflexive (STUN) and relayed (TURN over UDP or TCP) candidates
+//! itself from the configured ICE servers, and the driver's
+//! [`PeerDriver::shutdown`] waits for the TURN allocations to be released
+//! (RFC 8656 section 8), so the next process or session is not refused with 437.
+//!
+//! This module keeps what is RMD's own: the H.264/AV1 RTP packetizer, the H.264
+//! depacketizer, the `control` data channel, the roles and the session rebuilds.
+//! Each pass it drains `DriverCmd`s, turns the connection's events and reads
+//! into [`TransportEvent`]s, publishes the GCC target, and steps the driver
+//! (which waits for a datagram, a timer, or the next command).
+//!
+//! On the transport thread the loop runs on a current-thread tokio runtime
+//! (`run`); tests run the same loop (`run_on`) on `rtci-stream-driver`'s
+//! `MockRuntime` (virtual clock, in-memory network).
 //!
 //! # Roles
 //!
@@ -19,19 +31,22 @@
 //!
 //! Both roles use `rtci`'s default interceptor set, and `RTCPeerConnection` is
 //! not generic over its chain, so each role builds its own `pc` and hands it to
-//! the one shared [`event_loop`].
+//! the one shared `event_loop`.
 
 use crate::{
     DriverCmd, IceServer, SignalMsg, TransportConfig, TransportEvent, TransportRole, VideoCodec,
 };
 use anyhow::Context;
 use bytes::{Bytes, BytesMut};
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::Sender;
+use std::task::Poll;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::error::TryRecvError;
 
 use rtci::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtci::ice::mdns::MulticastDnsMode;
@@ -48,13 +63,8 @@ use rtci::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent};
 use rtci::peer_connection::message::RTCMessage;
 use rtci::peer_connection::message::TaggedRTCMessage;
 use rtci::peer_connection::sdp::RTCSessionDescription;
-use rtci::peer_connection::srflx::ReflexiveGathering;
 use rtci::peer_connection::state::RTCPeerConnectionState;
-use rtci::peer_connection::transport::{
-    CandidateConfig, CandidateHostConfig, CandidateRelayConfig, CandidateServerReflexiveConfig,
-    RTCDtlsRole, RTCIceCandidate, RTCIceCandidateInit, RTCIceServer,
-};
-use rtci::peer_connection::turn_streams::RelayGathering;
+use rtci::peer_connection::transport::{RTCDtlsRole, RTCIceCandidateInit, RTCIceServer};
 use rtci::peer_connection::{RTCPeerConnection, RTCPeerConnectionBuilder};
 use rtci::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
 use rtci::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
@@ -68,13 +78,9 @@ use rtci::rtp_transceiver::{
     RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit, SSRC,
 };
 use rtci::sansio::Protocol;
-use rtci::shared::{TaggedBytesMut, TransportContext, TransportProtocol};
-use rtci::stun::addr::MappedAddress;
-use rtci::stun::message::{BINDING_REQUEST, Getter, Message, TransactionId};
-use rtci::stun::xoraddr::XorMappedAddress;
-use rtci::turn::client::{
-    Client as TurnClient, ClientConfig as TurnClientConfig, Event as TurnEvent,
-};
+use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
+use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
+use rtci_stream_driver::sockets::{AddressSelection, PortRange};
 
 /// Video RTP clock rate (Hz) — timestamps advance at 90 kHz for H.264 and AV1.
 const VIDEO_CLOCK_RATE: u32 = 90_000;
@@ -88,37 +94,141 @@ const AV1_FMTP: &str = "profile-id=0";
 const RTP_OUTBOUND_MTU: usize = 1200;
 /// `SampleBuilder` reorder window, in RTP sequence numbers.
 const SAMPLE_BUILDER_MAX_LATE: u16 = 128;
-/// Upper bound on how long a single socket read may block, so command and
-/// timeout servicing stays responsive without busy-spinning.
-const MAX_SOCKET_READ_WAIT: Duration = Duration::from_millis(5);
-/// Safety valve for the sans-IO timer service. A due timer is normally fired and
-/// the loop re-pumped immediately (so freshly generated outbound datagrams flush
-/// without waiting on a read). But a handler stuck reporting an already-expired
-/// deadline that `handle_timeout` cannot advance (e.g. a dead ICE/DTLS/SCTP timer
-/// on a session that failed before it ever connected) would re-pump forever and
-/// peg a core. After this many back-to-back immediate fires we stop short-cutting
-/// and fall through to a bounded blocking read, so the loop can never busy-spin.
-const MAX_CONSECUTIVE_REFIRES: u32 = 256;
+/// The longest one driver step waits when nothing happens. The step wakes earlier
+/// for a datagram, an engine timer, or a command, so this only bounds how stale
+/// the published GCC target can get on an idle session.
+const MAX_STEP_WAIT: Duration = Duration::from_millis(20);
 /// `sdp_fmtp_line` announcing constrained-baseline, packetization-mode 1.
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
-/// Default STUN port (RFC 5389) when a `stun:` URL omits one.
-const STUN_DEFAULT_PORT: u16 = 3478;
-/// How long to wait for a single STUN Binding response before retrying.
-const STUN_READ_TIMEOUT: Duration = Duration::from_millis(800);
-/// How many times to (re)send a STUN Binding request before giving up.
-const STUN_MAX_ATTEMPTS: usize = 3;
+/// How long ending a session (or the transport) waits for the engine's TURN
+/// allocations to be released before its sockets close (RFC 8656 section 8).
+const RELEASE_LINGER: Duration = Duration::from_secs(1);
 
-/// Run the driver loop until [`DriverCmd::Shutdown`] or the command channel closes.
+/// Run the driver loop on this (the transport) thread until [`DriverCmd::Shutdown`]
+/// or until the command channel closes: a current-thread tokio runtime, the
+/// driver's sockets and timers on it.
 pub(crate) fn run(
     config: TransportConfig,
-    cmd_rx: Receiver<DriverCmd>,
+    cmd_rx: UnboundedReceiver<DriverCmd>,
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
 ) -> anyhow::Result<()> {
-    match config.role {
-        TransportRole::Host => run_host(config, cmd_rx, event_tx, bitrate_bps),
-        TransportRole::Viewer => run_viewer(config, cmd_rx, event_tx, bitrate_bps),
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build the transport thread's runtime")?;
+    rt.block_on(async move {
+        let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime::new());
+        run_on(runtime, config, cmd_rx, event_tx, bitrate_bps).await
+    })
+}
+
+/// The driver loop on `runtime`: one peer connection per session, rebuilt when a
+/// session ends (see [`LoopOutcome`]). Every time handed to the engine is the
+/// runtime's ([`Runtime::now`]), so the loop also runs on a virtual clock.
+pub(crate) async fn run_on(
+    runtime: Arc<dyn Runtime>,
+    config: TransportConfig,
+    mut cmd_rx: UnboundedReceiver<DriverCmd>,
+    event_tx: Sender<TransportEvent>,
+    bitrate_bps: Arc<AtomicU32>,
+) -> anyhow::Result<()> {
+    let driver_config = driver_config(config.bind_addr)?;
+    // An offer to apply on the freshly-built PC after a viewer-side rebuild
+    // (`None` on the first pass and when we rebuild to await the host's offer).
+    let mut pending: Option<SignalMsg> = None;
+
+    // One iteration per session: build a fresh peer connection, serve it, and
+    // rebuild from scratch when it drops so a reconnecting/reloaded peer always
+    // gets clean DTLS + a new data channel.
+    loop {
+        let now = runtime.now();
+        let (pc, mut state) = match config.role {
+            TransportRole::Host => host_session(&config, &bitrate_bps, now)?,
+            TransportRole::Viewer => viewer_session(&config, &bitrate_bps, now)?,
+        };
+        let mut driver = PeerDriver::with_runtime(runtime.clone(), pc, driver_config.clone());
+
+        // Host: create + apply the offer and surface it at once, so the peer can
+        // start negotiating while we gather. Setting the local description starts
+        // the driver's gathering; candidates trickle as `OnIceCandidateEvent`s.
+        if config.role == TransportRole::Host {
+            let now = driver.runtime().now();
+            let offer = driver.pc_mut().create_offer(None).context("create offer")?;
+            driver
+                .pc_mut()
+                .set_local_description(now, offer.clone())
+                .context("set local offer")?;
+            log_video_codecs("local offer", &offer.sdp);
+            emit_session(&event_tx, &offer)?;
+        }
+
+        let outcome = event_loop(
+            &mut driver,
+            &mut cmd_rx,
+            &event_tx,
+            &mut state,
+            pending.take(),
+        )
+        .await;
+        // Every session ends in order: the engine's TURN allocations are released
+        // (a Refresh of lifetime 0, answered or `RELEASE_LINGER` spent) before the
+        // sockets close, so a later Allocate is never refused with 437.
+        if let Err(e) = driver.shutdown(RELEASE_LINGER).await {
+            tracing::debug!("transport: driver shutdown: {e}");
+        }
+        match outcome? {
+            LoopOutcome::Shutdown(done) => {
+                if let Some(done) = done {
+                    let _ = done.send(());
+                }
+                return Ok(());
+            }
+            LoopOutcome::Reconnect(offer) => {
+                match config.role {
+                    TransportRole::Host => {
+                        tracing::info!("transport(host): connection dropped; rebuilding session")
+                    }
+                    TransportRole::Viewer => {
+                        tracing::info!("transport(viewer): session ended; rebuilding")
+                    }
+                }
+                pending = offer.map(SignalMsg::Offer);
+                // Let the runtime drop the closed sockets' readers, so a fixed
+                // `RMD_BIND` port is free again for the next session's bind.
+                rtci_stream_driver::runtime::yield_now().await;
+            }
+        }
     }
+}
+
+/// The driver's addresses for the configured bind address.
+///
+/// - A wildcard (`0.0.0.0` / `::`, the default): every interface's addresses,
+///   both families, chosen again at each session (RFC 8445 section 5.1.1.1:
+///   no loopback, no deprecated or site-local forms). This is RFC 8828 Mode 1,
+///   which needs the user's consent: running a host or viewer with the default
+///   bind is that consent, and RMD needs it, since a viewer often reaches a host
+///   over a second interface (a VPN such as a tailnet, a second LAN) that Mode 2
+///   (the default route's interface only) would leave out. The driver's interface
+///   monitor stays off: RMD rebuilds the session itself on a network change
+///   ([`DriverCmd::IceRestart`]), and neither role answers a renegotiation.
+/// - A concrete address (tests bind `127.0.0.1`): that address only, loopback
+///   included (an explicit address is the application's choice).
+/// - A non-zero port pins every socket to it (a firewalled host opens that port).
+fn driver_config(bind: SocketAddr) -> anyhow::Result<PeerDriverConfig> {
+    let config = if bind.ip().is_unspecified() {
+        PeerDriverConfig::on_interfaces(AddressSelection::new().with_user_consent(true))
+            .with_interface_check_interval(None)
+    } else {
+        PeerDriverConfig::on(vec![bind.ip()])
+    };
+    Ok(match bind.port() {
+        0 => config,
+        port => {
+            config.with_udp_port_range(PortRange::new(port, port).context("transport bind port")?)
+        }
+    })
 }
 
 /// The codec parameters shared by the send track and the RTP packetizer.
@@ -143,7 +253,9 @@ fn codec_params(codec: VideoCodec) -> RTCRtpCodecParameters {
     }
 }
 
-/// Translate the app's ICE-server URL strings into `rtc`'s config type.
+/// Translate the app's ICE servers into `rtci`'s config type. The engine gathers
+/// from them itself: `stun:` for server-reflexive candidates, `turn:` (UDP or
+/// TCP) for relayed ones.
 fn ice_servers(servers: &[IceServer]) -> Vec<RTCIceServer> {
     servers
         .iter()
@@ -156,1057 +268,195 @@ fn ice_servers(servers: &[IceServer]) -> Vec<RTCIceServer> {
         .collect()
 }
 
-/// Bind the local UDP socket for the session and report its bound address.
-fn bind_socket(bind_addr: SocketAddr) -> anyhow::Result<(UdpSocket, SocketAddr)> {
-    let socket = UdpSocket::bind(bind_addr).context("bind transport UDP socket")?;
-    let local_addr = socket.local_addr().context("read local addr")?;
-    Ok((socket, local_addr))
-}
+/// Host: offerer + video sender, with sender-side GCC + TWCC. Builds the peer
+/// connection with its send track and `control` data channel (the offer is made
+/// once the driver owns it).
+fn host_session(
+    config: &TransportConfig,
+    bitrate_bps: &Arc<AtomicU32>,
+    now: Instant,
+) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
+    // Media engine: register the configured send codec (H.264 or AV1).
+    let mut media_engine = MediaEngine::default();
+    let codec = codec_params(config.video_codec);
+    media_engine
+        .register_codec(codec.clone(), RtpCodecKind::Video)
+        .context("register video codec")?;
 
-/// Resolves the local address an inbound datagram arrived on.
-///
-/// rtci credits an inbound datagram to a local candidate only on an exact
-/// address match (`rtci_ice::Agent::find_local_candidate`), so a socket bound to
-/// a wildcard (`0.0.0.0`) can't report its own `local_addr` — that matches no
-/// host candidate and the datagram is discarded. A plain `UdpSocket` doesn't
-/// expose the destination IP (no `IP_PKTINFO`), so for a wildcard bind we use the
-/// source IP the OS routes to that peer from (a connected probe socket's
-/// `local_addr`), which is the interface the peer reaches us on for any
-/// symmetric route. Cached per peer IP. A concrete bind reports itself.
-struct LocalAddrResolver {
-    bound: SocketAddr,
-    by_peer: HashMap<IpAddr, SocketAddr>,
-}
+    // Interceptor chain: rtci's default set — NACK, RTCP reports, the TWCC /
+    // RFC 8888 feedback headers, and per-transport GCC congestion control with
+    // its pacer and circuit breaker. The congestion-control handle is polled each
+    // pass for the latest target bitrate.
+    let (registry, handles) =
+        register_default_interceptors_with_handles(Registry::new(), &mut media_engine)
+            .context("default interceptors")?;
+    let gcc = handles.congestion_control;
+    // Cap GCC at the host's configured bitrate (the estimator's own ceiling is far
+    // higher), exactly as the fork's `with_max_bitrate` did: GCC still backs off
+    // toward its floor on congestion; this only bounds it to what we asked for.
+    gcc.set_session_bitrate_limit(Some(f64::from(config.video_bitrate_bps)));
 
-impl LocalAddrResolver {
-    fn new(bound: SocketAddr) -> Self {
-        Self {
-            bound,
-            by_peer: HashMap::new(),
-        }
-    }
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(ice_servers(&config.ice_servers))
+                .build(),
+        )
+        .with_setting_engine(app_engine_policy(SettingEngineBuilder::new()).build())
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .build(now)
+        .context("build host peer connection")?;
 
-    fn local_for(&mut self, peer: SocketAddr) -> SocketAddr {
-        if !self.bound.ip().is_unspecified() {
-            return self.bound;
-        }
-        let bound = self.bound;
-        *self.by_peer.entry(peer.ip()).or_insert_with(|| {
-            let probe_bind: SocketAddr = if peer.is_ipv4() {
-                (std::net::Ipv4Addr::UNSPECIFIED, 0).into()
-            } else {
-                (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
-            };
-            UdpSocket::bind(probe_bind)
-                .and_then(|probe| {
-                    probe.connect(peer)?;
-                    probe.local_addr()
-                })
-                .map(|a| SocketAddr::new(a.ip(), bound.port()))
-                .unwrap_or(bound)
-        })
-    }
-}
-
-/// Gather every local ICE candidate for the bound socket: a host candidate per
-/// local interface plus a server-reflexive candidate per reachable STUN server.
-///
-/// Because the `rtc` engine is sans-IO it never gathers candidates itself — it
-/// owns no socket. We do it here, once, on the *already-bound* UDP socket and
-/// *before* the driver loop takes it over, so no STUN response can race with
-/// live ICE traffic. Returned candidates are serialized `RTCIceCandidateInit`s
-/// ready to `add_local_candidate` + trickle to the peer.
-///
-/// Gathering never fails the session: a down interface or an unanswered STUN
-/// server is logged and skipped, so we always return at least the host
-/// candidate(s) we can build.
-fn gather_local_candidates(
-    socket: &UdpSocket,
-    local_addr: SocketAddr,
-    ice_servers: &[IceServer],
-) -> Vec<RTCIceCandidateInit> {
-    let mut candidates = Vec::new();
-
-    // Host candidates. A concrete bind (e.g. `127.0.0.1` or a LAN IP) is its
-    // own single host candidate; a wildcard bind (`0.0.0.0`) expands to every
-    // local IPv4 interface (loopback included, so same-host tests still
-    // connect) since `0.0.0.0` itself is useless on the wire.
-    for ip in host_candidate_ips(local_addr.ip()) {
-        match build_host_candidate(ip, local_addr.port()) {
-            Ok(init) => candidates.push(init),
-            Err(e) => tracing::debug!("transport: skip host candidate {ip}: {e}"),
-        }
-    }
-
-    // Server-reflexive candidates: one STUN Binding exchange per `stun:` URL
-    // across every configured server.
-    for url in ice_servers.iter().flat_map(|s| &s.urls) {
-        let Some(host_port) = parse_stun_url(url) else {
-            continue; // not a stun: URL (e.g. turn:) — handled by ICE, not here
-        };
-        match gather_srflx_candidate(socket, local_addr, &host_port, url) {
-            Ok(Some(init)) => candidates.push(init),
-            Ok(None) => tracing::debug!("transport: STUN {url} yielded no srflx candidate"),
-            Err(e) => tracing::debug!("transport: STUN {url} gather failed: {e}"),
-        }
-    }
-
-    candidates
-}
-
-/// The local IPv4 addresses to advertise as host candidates for a given bound
-/// IP. A concrete, non-wildcard bind yields exactly that address; a wildcard
-/// bind expands to every local IPv4 interface address (loopback included).
-fn host_candidate_ips(bound_ip: IpAddr) -> Vec<IpAddr> {
-    match bound_ip {
-        IpAddr::V4(v4) if !v4.is_unspecified() => vec![IpAddr::V4(v4)],
-        IpAddr::V6(v6) if !v6.is_unspecified() => vec![IpAddr::V6(v6)],
-        // Wildcard bind: enumerate interfaces. We advertise IPv4 host
-        // candidates (the transport binds IPv4); loopback is kept so that
-        // loopback/same-host sessions still find a working pair.
-        _ => match if_addrs::get_if_addrs() {
-            Ok(ifaces) => ifaces
-                .into_iter()
-                .map(|iface| iface.ip())
-                .filter(IpAddr::is_ipv4)
-                .collect(),
-            Err(e) => {
-                tracing::debug!("transport: interface enumeration failed: {e}");
-                Vec::new()
-            }
-        },
-    }
-}
-
-/// Build a host ICE candidate at `ip:port`, serialized for signaling.
-fn build_host_candidate(ip: IpAddr, port: u16) -> anyhow::Result<RTCIceCandidateInit> {
-    let candidate = CandidateHostConfig {
-        base_config: CandidateConfig {
-            network: "udp".to_owned(),
-            address: ip.to_string(),
-            port,
-            component: 1,
-            ..Default::default()
-        },
-        ..Default::default()
-    }
-    .new_candidate_host()
-    .context("build host candidate")?;
-    RTCIceCandidate::from(&candidate)
-        .to_json()
-        .context("serialize host candidate")
-}
-
-/// Extract `host:port` from a `stun:`/`stuns:` URL, applying the default STUN
-/// port when none is present. Returns `None` for non-STUN URLs (e.g. `turn:`).
-fn parse_stun_url(url: &str) -> Option<String> {
-    let rest = url
-        .strip_prefix("stun:")
-        .or_else(|| url.strip_prefix("stuns:"))?;
-    // Drop any `?transport=...` query suffix.
-    let rest = rest.split('?').next().unwrap_or(rest);
-    if rest.contains(':') {
-        Some(rest.to_owned()) // already host:port
-    } else {
-        Some(format!("{rest}:{STUN_DEFAULT_PORT}"))
-    }
-}
-
-/// Discover our public (server-reflexive) mapping via one STUN Binding exchange
-/// on the bound socket, and build the matching srflx candidate. Returns
-/// `Ok(None)` when the server can't be resolved or never answers.
-fn gather_srflx_candidate(
-    socket: &UdpSocket,
-    local_addr: SocketAddr,
-    host_port: &str,
-    url: &str,
-) -> anyhow::Result<Option<RTCIceCandidateInit>> {
-    // Resolve the STUN server to an address of the same family as our socket.
-    let want_ipv4 = local_addr.is_ipv4();
-    let server_addr = host_port
-        .to_socket_addrs()
-        .context("resolve STUN server")?
-        .find(|a| a.is_ipv4() == want_ipv4);
-    let Some(server_addr) = server_addr else {
-        return Ok(None);
-    };
-
-    let Some(public_addr) = stun_binding_request(socket, server_addr)? else {
-        return Ok(None);
-    };
-
-    // The srflx candidate's advertised address/port is our public mapping; its
-    // related (base) address/port is the local bound socket it was gathered on.
-    let candidate = CandidateServerReflexiveConfig {
-        base_config: CandidateConfig {
-            network: "udp".to_owned(),
-            address: public_addr.ip().to_string(),
-            port: public_addr.port(),
-            component: 1,
-            ..Default::default()
-        },
-        rel_addr: local_addr.ip().to_string(),
-        rel_port: local_addr.port(),
-        url: Some(url.to_owned()),
-    }
-    .new_candidate_server_reflexive()
-    .context("build srflx candidate")?;
-    let init = RTCIceCandidate::from(&candidate)
-        .to_json()
-        .context("serialize srflx candidate")?;
-    Ok(Some(init))
-}
-
-/// Send a STUN Binding request on `socket` to `server_addr` and return the
-/// reflexive (public) address the server observed, or `Ok(None)` if it never
-/// answered.
-///
-/// The exchange is a plain RFC 5389 Binding transaction: build a 20-byte
-/// request (message type + magic cookie + a fresh 96-bit transaction id, no
-/// attributes), send it, and read back a Binding success response carrying our
-/// public `ip:port` in XOR-MAPPED-ADDRESS (or the legacy MAPPED-ADDRESS). We
-/// retry a few times with a short read timeout to ride out packet loss.
-fn stun_binding_request(
-    socket: &UdpSocket,
-    server_addr: SocketAddr,
-) -> anyhow::Result<Option<SocketAddr>> {
-    // Build the Binding request. `build` writes the serialized bytes into
-    // `request.raw`; `TransactionId` is `Copy`, so we keep `txn` to match it
-    // against the response below.
-    let mut request = Message::new();
-    let txn = TransactionId::new();
-    request
-        .build(&[Box::new(BINDING_REQUEST), Box::new(txn)])
-        .context("build STUN binding request")?;
-
-    socket
-        .set_read_timeout(Some(STUN_READ_TIMEOUT))
-        .context("set STUN read timeout")?;
-
-    let mut buf = vec![0u8; 1500];
-    for _ in 0..STUN_MAX_ATTEMPTS {
-        if let Err(e) = socket.send_to(&request.raw, server_addr) {
-            tracing::debug!("transport: STUN send_to error: {e}");
-            continue;
-        }
-
-        // Await the response (bounded by the read timeout set above).
-        let (n, from) = match socket.recv_from(&mut buf) {
-            Ok(v) => v,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue; // no answer within the timeout — retry
-            }
-            Err(e) => return Err(anyhow::anyhow!("STUN recv_from: {e}")),
-        };
-        if from != server_addr {
-            continue; // stray datagram from elsewhere — ignore
-        }
-
-        // Decode and confirm it answers *our* request, then read the mapping.
-        let mut response = Message::new();
-        if response.write(&buf[..n]).is_err() {
-            continue; // not a well-formed STUN message
-        }
-        if response.transaction_id != txn {
-            continue; // response to a different transaction
-        }
-        if let Some(addr) = mapped_address(&response) {
-            return Ok(Some(addr));
-        }
-    }
-    Ok(None)
-}
-
-/// Read the reflexive address out of a STUN Binding response, preferring
-/// XOR-MAPPED-ADDRESS and falling back to the legacy MAPPED-ADDRESS.
-fn mapped_address(response: &Message) -> Option<SocketAddr> {
-    let mut xor = XorMappedAddress::default();
-    if xor.get_from(response).is_ok() {
-        return Some(SocketAddr::new(xor.ip, xor.port));
-    }
-    let mut plain = MappedAddress::default();
-    if plain.get_from(response).is_ok() {
-        return Some(SocketAddr::new(plain.ip, plain.port));
-    }
-    None
-}
-
-/// How long to wait for the TURN Allocate handshake (Allocate → 401 → auth
-/// Allocate → success) before giving up and running relay-less.
-const TURN_SETUP_TIMEOUT: Duration = Duration::from_secs(4);
-/// How often an idle host retries a TURN allocation that failed at startup (most
-/// often a 437 Allocation Mismatch: the previous process's allocation on the same
-/// 5-tuple is still live on coturn until its lifetime runs out).
-const TURN_RETRY_INTERVAL: Duration = Duration::from_secs(30);
-/// Delay before the FIRST retry after a failed startup allocation. A restart's 437
-/// is usually the predecessor's just-released allocation: coturn answers a Refresh
-/// with lifetime 0 with success but only deletes the allocation after a 1 s timer
-/// (`refresh_relay_connection` floors the lifetime to 1), so a retry a few seconds
-/// later succeeds. Later retries fall back to [`TURN_RETRY_INTERVAL`].
-const TURN_FIRST_RETRY: Duration = Duration::from_secs(3);
-/// Upper bound on releasing the allocation (Refresh lifetime=0) at shutdown.
-const TURN_RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// A TURN relay allocation held on the *host's* transport socket, plus the
-/// routing state that makes it transparent to the sans-IO `rtc` engine.
-///
-/// The engine has no TURN client, so on its own the host only ever advertises
-/// `host` + `srflx` candidates — leaving a peer behind symmetric NAT / CGNAT with
-/// no reachable path (its srflx mapping won't accept a relay's inbound). This
-/// wraps the [`TurnClient`] and bridges it into the driver's single-socket loop:
-/// we Allocate a relay on coturn, advertise a `relay` candidate, and then
-/// transparently frame traffic to/from any peer that turns out to need the relay.
-///
-/// Routing follows the engine's own candidate choice: rtci tags every outbound
-/// datagram with the local candidate address it is sent from, so a datagram from
-/// the relay candidate (`relayed_addr`) is wrapped through coturn and everything
-/// else goes straight out of the socket. Inbound relayed data is handed back
-/// tagged with `relayed_addr` as its local address, so the ICE agent matches it to
-/// the relay candidate (rtci discards datagrams whose local address is no known
-/// candidate). Permissions are installed on coturn for every peer the engine
-/// checks, so a symmetric-NAT peer's checks can bootstrap through our relay.
-struct TurnRelay {
-    client: TurnClient,
-    /// coturn's address — inbound datagrams from here are TURN protocol, not peer
-    /// media, and are demuxed to the client instead of the peer connection.
-    server_addr: SocketAddr,
-    /// Our allocated relayed transport address (advertised as the relay candidate).
-    relayed_addr: SocketAddr,
-    /// Peer IPs we've already asked coturn to permit (dedup CreatePermission).
-    permitted: HashSet<IpAddr>,
-}
-
-/// Pick the first usable `turn:` server (URL + credentials) from the ICE list,
-/// preferring UDP. Returns `(server "host:port", username, credential, url)`.
-fn first_turn_server(ice_servers: &[IceServer]) -> Option<(String, String, String, String)> {
-    for s in ice_servers {
-        let (Some(username), Some(credential)) = (&s.username, &s.credential) else {
-            continue;
-        };
-        if username.is_empty() || credential.is_empty() {
-            continue;
-        }
-        // Prefer a UDP turn URL; fall back to any turn URL.
-        let pick = s
-            .urls
-            .iter()
-            .find(|u| u.starts_with("turn:") && u.contains("transport=udp"))
-            .or_else(|| s.urls.iter().find(|u| u.starts_with("turn:")));
-        if let Some(url) = pick {
-            let rest = url.trim_start_matches("turn:");
-            let host_port = rest.split('?').next().unwrap_or(rest).to_string();
-            let host_port = if host_port.contains(':') {
-                host_port
-            } else {
-                format!("{host_port}:{STUN_DEFAULT_PORT}")
-            };
-            return Some((host_port, username.clone(), credential.clone(), url.clone()));
-        }
-    }
-    None
-}
-
-impl TurnRelay {
-    /// Allocate a relay on coturn over `socket` and build the matching `relay`
-    /// candidate. Drives the (blocking, bounded) Allocate handshake inline — the
-    /// same socket the session will use, before the event loop owns it. Returns
-    /// `None` (run relay-less, no regression) if there's no TURN server, the
-    /// server can't be resolved, or the allocation doesn't complete in time.
-    ///
-    /// `first_attempt` picks the log level of a server rejection: warn at startup,
-    /// debug on the idle retries that follow (see [`HostTurn`]).
-    fn setup(
-        socket: &UdpSocket,
-        local_addr: SocketAddr,
-        ice_servers: &[IceServer],
-        first_attempt: bool,
-    ) -> Option<(TurnRelay, RTCIceCandidateInit)> {
-        let (server_str, username, credential, url) = first_turn_server(ice_servers)?;
-        let want_ipv4 = local_addr.is_ipv4();
-        let server_addr = server_str
-            .to_socket_addrs()
-            .ok()?
-            .find(|a| a.is_ipv4() == want_ipv4)?;
-
-        // realm is left empty: coturn returns it in the 401 challenge and the
-        // client adopts it for the long-term MESSAGE-INTEGRITY key.
-        let cfg = TurnClientConfig {
-            stun_serv_addr: server_str.clone(),
-            turn_serv_addr: server_str,
-            local_addr,
-            transport_protocol: TransportProtocol::UDP,
-            username,
-            password: credential,
-            realm: String::new(),
-            software: String::new(),
-            rto_in_ms: 0,
-            ..Default::default()
-        };
-        let crypto_provider = match rtci::crypto::default_provider() {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!("transport: TURN crypto provider unavailable: {e}");
-                return None;
-            }
-        };
-        let mut client = match TurnClient::new(cfg, crypto_provider) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!("transport: TURN client init failed: {e}");
-                return None;
-            }
-        };
-        if let Err(e) = client.allocate(Instant::now()) {
-            tracing::debug!("transport: TURN allocate() failed: {e}");
-            return None;
-        }
-
-        let deadline = Instant::now() + TURN_SETUP_TIMEOUT;
-        let mut buf = vec![0u8; 2048];
-        let mut relayed_addr: Option<SocketAddr> = None;
-        'drive: while Instant::now() < deadline {
-            while let Some(t) = client.poll_write() {
-                let _ = socket.send_to(&t.message, t.transport.peer_addr);
-            }
-            while let Some(ev) = client.poll_event() {
-                match ev {
-                    TurnEvent::AllocateResponse(_, addr) => {
-                        relayed_addr = Some(addr);
-                        break 'drive;
-                    }
-                    TurnEvent::AllocateError(_, e) => {
-                        if first_attempt {
-                            tracing::warn!("transport: TURN allocate rejected: {e}");
-                        } else {
-                            tracing::debug!("transport: TURN allocate retry rejected: {e}");
-                        }
-                        return None;
-                    }
-                    _ => {}
-                }
-            }
-            let now = Instant::now();
-            let to = client
-                .poll_timeout()
-                .unwrap_or(now + Duration::from_millis(100))
-                .min(deadline);
-            if to <= now {
-                let _ = client.handle_timeout(now);
-                continue;
-            }
-            let _ = socket.set_read_timeout(Some((to - now).max(Duration::from_millis(1))));
-            match socket.recv_from(&mut buf) {
-                Ok((n, from)) if from == server_addr => {
-                    let _ = client.handle_read(TaggedBytesMut {
-                        now: Instant::now(),
-                        transport: TransportContext {
-                            local_addr,
-                            peer_addr: from,
-                            ecn: None,
-                            transport_protocol: TransportProtocol::UDP,
-                        },
-                        message: BytesMut::from(&buf[..n]),
-                    });
-                }
-                // Stray packet from someone other than coturn this early: ignore.
-                Ok(_) => {}
-                Err(_) => {}
-            }
-            let _ = client.handle_timeout(Instant::now());
-        }
-
-        let relayed_addr = relayed_addr?;
-        let candidate = CandidateRelayConfig {
-            base_config: CandidateConfig {
-                network: "udp".to_owned(),
-                address: relayed_addr.ip().to_string(),
-                port: relayed_addr.port(),
-                component: 1,
+    // Add the video send track (its SSRC drives the packetizer) and the reliable
+    // ordered control data channel *before* creating the offer, so both are
+    // negotiated in the initial SDP.
+    let video_ssrc: SSRC = rand::random();
+    let track = MediaStreamTrack::new(
+        "rmd-video".to_owned(),
+        "rmd-video-track".to_owned(),
+        "rmd-video-label".to_owned(),
+        RtpCodecKind::Video,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(video_ssrc),
                 ..Default::default()
             },
-            rel_addr: local_addr.ip().to_string(),
-            rel_port: local_addr.port(),
-            url: Some(url),
-        }
-        .new_candidate_relay()
-        .ok()?;
-        let init = RTCIceCandidate::from(&candidate).to_json().ok()?;
-        tracing::info!(relay = %relayed_addr, "transport: TURN relay candidate allocated");
-        Some((
-            TurnRelay {
-                client,
-                server_addr,
-                relayed_addr,
-                permitted: HashSet::new(),
-            },
-            init,
-        ))
-    }
+            codec: codec.rtp_codec.clone(),
+            ..Default::default()
+        }],
+    );
+    let video_sender_id = pc.add_track(track).context("add video track")?;
 
-    /// Reset per-viewer routing state for a new session while keeping the (shared)
-    /// allocation. Old peer addresses won't match a new viewer, and permissions are
-    /// re-created lazily as the engine checks the new viewer's candidates.
-    fn reset_session(&mut self) {
-        self.permitted.clear();
-    }
-
-    /// True if `addr` is coturn (so inbound from it is TURN protocol, not peer media).
-    fn is_server(&self, addr: SocketAddr) -> bool {
-        addr == self.server_addr
-    }
-
-    /// Feed an inbound datagram that came from coturn into the TURN client.
-    fn handle_server_input(&mut self, msg: TaggedBytesMut) {
-        let _ = self.client.handle_read(msg);
-    }
-
-    /// Flush the client's queued protocol datagrams (Allocate refresh, permissions,
-    /// ChannelData) to coturn.
-    fn pump_out(&mut self, socket: &UdpSocket) {
-        while let Some(t) = self.client.poll_write() {
-            let _ = socket.send_to(&t.message, t.transport.peer_addr);
-        }
-    }
-
-    /// Drain TURN events: relayed peer datagrams are handed to the peer connection
-    /// as if they'd arrived directly from that peer.
-    fn drain_events(&mut self, pc: &mut RTCPeerConnection) {
-        while let Some(ev) = self.client.poll_event() {
-            match ev {
-                TurnEvent::DataIndicationOrChannelData(_, from, data) => {
-                    let _ = pc.handle_read(TaggedBytesMut {
-                        now: Instant::now(),
-                        transport: TransportContext {
-                            local_addr: self.relayed_addr,
-                            peer_addr: from,
-                            ecn: None,
-                            transport_protocol: TransportProtocol::UDP,
-                        },
-                        message: data,
-                    });
-                }
-                TurnEvent::AllocateError(_, e) | TurnEvent::CreatePermissionError(_, e) => {
-                    tracing::debug!("transport: TURN event error: {e}");
-                }
-                TurnEvent::AllocationLost(relayed, e) => {
-                    tracing::warn!(%relayed, "transport: TURN allocation lost: {e}");
-                }
-                TurnEvent::RefreshError(relayed, e) => {
-                    tracing::warn!(%relayed, "transport: TURN refresh failed: {e}");
-                }
-                TurnEvent::PermissionLost(relayed, peer_ip, e) => {
-                    tracing::warn!(%relayed, %peer_ip, "transport: TURN permission lost: {e}");
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Ensure coturn will relay to/from `peer`'s IP (install a permission once),
-    /// then, if the engine sent this datagram from the relay candidate (`local`),
-    /// wrap it through coturn. Returns `true` if the datagram was sent via the
-    /// relay (so the caller must NOT also send it directly).
-    fn route_out(&mut self, local: SocketAddr, peer: SocketAddr, message: &[u8]) -> bool {
-        if self.permitted.insert(peer.ip())
-            && let Ok(mut relay) = self.client.relay(self.relayed_addr)
-        {
-            let _ = relay.create_permission(Instant::now(), peer);
-        }
-        if local == self.relayed_addr {
-            if let Ok(mut relay) = self.client.relay(self.relayed_addr) {
-                let _ = relay.send_to(Instant::now(), message, peer);
-            }
-            return true;
-        }
-        false
-    }
-
-    fn poll_timeout(&mut self) -> Option<Instant> {
-        self.client.poll_timeout()
-    }
-
-    fn handle_timeout(&mut self, now: Instant) {
-        let _ = self.client.handle_timeout(now);
-    }
-
-    /// Release the allocation on coturn (Refresh with LIFETIME 0, RFC 8656 §8) and
-    /// drive the client until it confirms or [`TURN_RELEASE_TIMEOUT`] passes.
-    /// Best effort and bounded: the relay is consumed either way. Inbound datagrams
-    /// from anyone but coturn are dropped meanwhile (the caller is tearing down).
-    /// Returns `true` once `Event::AllocationReleased` reports the release done.
-    fn release(mut self, socket: &UdpSocket, local_addr: SocketAddr) -> bool {
-        let relayed_addr = self.relayed_addr;
-        let start = Instant::now();
-        if let Err(e) = self
-            .client
-            .relay(relayed_addr)
-            .and_then(|mut relay| relay.close(start))
-        {
-            tracing::debug!(relay = %relayed_addr, "transport: TURN release failed to start: {e}");
-            return false;
-        }
-        let deadline = start + TURN_RELEASE_TIMEOUT;
-        let mut buf = vec![0u8; 2048];
-        loop {
-            self.pump_out(socket);
-            while let Some(ev) = self.client.poll_event() {
-                if let TurnEvent::AllocationReleased(addr) = ev
-                    && addr == relayed_addr
-                {
-                    tracing::info!(relay = %relayed_addr, "transport: TURN allocation released");
-                    return true;
-                }
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                tracing::debug!(relay = %relayed_addr, "transport: TURN release unconfirmed");
-                return false;
-            }
-            let to = self
-                .client
-                .poll_timeout()
-                .unwrap_or(now + Duration::from_millis(100))
-                .min(deadline);
-            if to <= now {
-                let _ = self.client.handle_timeout(now);
-                continue;
-            }
-            let _ = socket.set_read_timeout(Some((to - now).max(Duration::from_millis(1))));
-            if let Ok((n, from)) = socket.recv_from(&mut buf)
-                && from == self.server_addr
-            {
-                self.handle_server_input(TaggedBytesMut {
-                    now: Instant::now(),
-                    transport: TransportContext {
-                        local_addr,
-                        peer_addr: from,
-                        ecn: None,
-                        transport_protocol: TransportProtocol::UDP,
-                    },
-                    message: BytesMut::from(&buf[..n]),
-                });
-            }
-            let _ = self.client.handle_timeout(Instant::now());
-        }
-    }
-}
-
-/// The host's TURN state across sessions: the one allocation (and its candidate)
-/// that every session re-advertises, plus the idle retry when the startup
-/// allocation failed.
-///
-/// A restarted host allocates from the same 5-tuple as its predecessor, so while
-/// that one's allocation lingers on coturn the Allocate is answered 437
-/// (Allocation Mismatch). Without a retry the host would run relay-less for its
-/// whole lifetime; instead the event loop retries every [`TURN_RETRY_INTERVAL`]
-/// while no session is using the socket (setup blocks and reads it).
-struct HostTurn {
-    ice_servers: Vec<IceServer>,
-    relay: Option<TurnRelay>,
-    cand: Option<RTCIceCandidateInit>,
-    /// When to retry the allocation; `None` = nothing to retry (allocated, no
-    /// credentialed TURN server, or released for exit).
-    retry_at: Option<Instant>,
-    /// Failed allocation attempts so far, startup included.
-    attempts: u32,
-}
-
-impl HostTurn {
-    /// Allocate at startup; on failure with a credentialed TURN server configured,
-    /// schedule the idle retry.
-    fn start(socket: &UdpSocket, local_addr: SocketAddr, ice_servers: &[IceServer]) -> Self {
-        let mut this = Self {
-            ice_servers: ice_servers.to_vec(),
-            relay: None,
-            cand: None,
-            retry_at: None,
-            attempts: 0,
-        };
-        match TurnRelay::setup(socket, local_addr, ice_servers, true) {
-            Some((relay, cand)) => {
-                this.relay = Some(relay);
-                this.cand = Some(cand);
-            }
-            None if first_turn_server(ice_servers).is_some() => {
-                this.attempts = 1;
-                this.retry_at = Some(Instant::now() + TURN_FIRST_RETRY);
-                tracing::warn!(
-                    retry_secs = TURN_FIRST_RETRY.as_secs(),
-                    "transport: TURN relay unavailable; retrying while idle"
-                );
-            }
-            None => {}
-        }
-        this
-    }
-
-    fn relay_mut(&mut self) -> Option<&mut TurnRelay> {
-        self.relay.as_mut()
-    }
-
-    /// The next retry deadline, for the event loop's wake-up.
-    fn retry_deadline(&self) -> Option<Instant> {
-        self.retry_at
-    }
-
-    /// Retry the allocation if one is due. `idle` = no session is using the socket;
-    /// a due retry that isn't idle is pushed back a full interval, so `retry_at` is
-    /// always in the future afterwards (the loop never spins on it). Returns the new
-    /// relay candidate on success, already stored for later sessions.
-    fn maybe_retry(
-        &mut self,
-        socket: &UdpSocket,
-        local_addr: SocketAddr,
-        now: Instant,
-        idle: bool,
-    ) -> Option<RTCIceCandidateInit> {
-        let due = self.retry_at.is_some_and(|t| t <= now);
-        if !due {
-            return None;
-        }
-        if !idle {
-            self.retry_at = Some(now + TURN_RETRY_INTERVAL);
-            return None;
-        }
-        match TurnRelay::setup(socket, local_addr, &self.ice_servers, false) {
-            Some((relay, cand)) => {
-                tracing::info!(
-                    attempts = self.attempts,
-                    "transport: TURN relay recovered after {} attempts",
-                    self.attempts
-                );
-                self.relay = Some(relay);
-                self.cand = Some(cand.clone());
-                self.retry_at = None;
-                Some(cand)
-            }
-            None => {
-                self.attempts += 1;
-                self.retry_at = Some(Instant::now() + TURN_RETRY_INTERVAL);
-                tracing::debug!(
-                    attempts = self.attempts,
-                    "transport: TURN relay retry failed; next in {}s",
-                    TURN_RETRY_INTERVAL.as_secs()
-                );
-                None
-            }
-        }
-    }
-
-    /// Release the allocation (if any) and stop retrying: the process is exiting.
-    /// Returns `true` if an allocation was released and the server confirmed it.
-    fn release(&mut self, socket: &UdpSocket, local_addr: SocketAddr) -> bool {
-        self.retry_at = None;
-        self.cand = None;
-        self.relay
-            .take()
-            .is_some_and(|relay| relay.release(socket, local_addr))
-    }
-}
-
-/// Host: offerer + video sender, with sender-side GCC + TWCC.
-fn run_host(
-    config: TransportConfig,
-    cmd_rx: Receiver<DriverCmd>,
-    event_tx: Sender<TransportEvent>,
-    bitrate_bps: Arc<AtomicU32>,
-) -> anyhow::Result<()> {
-    let (socket, local_addr) = bind_socket(config.bind_addr)?;
-
-    // Allocate the TURN relay ONCE for the socket's lifetime, not per session: a
-    // second Allocate on the same 5-tuple while the previous allocation still lingers
-    // on coturn is rejected (Allocation Mismatch), which would drop reconnects back to
-    // relay-less and break cross-NAT rapid reconnects. We keep the one allocation and
-    // just re-advertise its candidate (and reset per-viewer routing state) each session.
-    // If this first Allocate fails (typically 437 while a restarted predecessor's
-    // allocation lingers), the event loop retries it while idle (see `HostTurn`).
-    let mut turn = HostTurn::start(&socket, local_addr, &config.ice_servers);
-
-    // One iteration per viewer session: build a fresh peer connection (offer +
-    // control data channel), serve it, and rebuild from scratch when it drops so
-    // a reconnecting/reloaded viewer always gets clean DTLS + a new data channel.
-    loop {
-        // Media engine: register the configured send codec (H.264 or AV1).
-        let mut media_engine = MediaEngine::default();
-        let codec = codec_params(config.video_codec);
-        media_engine
-            .register_codec(codec.clone(), RtpCodecKind::Video)
-            .context("register video codec")?;
-
-        // Interceptor chain: rtci's default set — NACK, RTCP reports, the TWCC /
-        // RFC 8888 feedback headers, and per-transport GCC congestion control with
-        // its pacer and circuit breaker. The congestion-control handle is polled each
-        // tick for the latest target bitrate.
-        let (registry, handles) =
-            register_default_interceptors_with_handles(Registry::new(), &mut media_engine)
-                .context("default interceptors")?;
-        let gcc = handles.congestion_control;
-        // Cap GCC at the host's configured bitrate (the estimator's own ceiling is far
-        // higher), exactly as the fork's `with_max_bitrate` did: GCC still backs off
-        // toward its floor on congestion; this only bounds it to what we asked for.
-        gcc.set_session_bitrate_limit(Some(f64::from(config.video_bitrate_bps)));
-
-        let mut pc = RTCPeerConnectionBuilder::new()
-            .with_configuration(
-                RTCConfigurationBuilder::new()
-                    .with_ice_servers(ice_servers(&config.ice_servers))
-                    .build(),
-            )
-            .with_setting_engine(
-                app_engine_policy(app_gathering(SettingEngineBuilder::new())).build(),
-            )
-            .with_media_engine(media_engine)
-            .with_interceptor_registry(registry)
-            .build(Instant::now())
-            .context("build host peer connection")?;
-
-        // Add the video send track (its SSRC drives the packetizer) and the reliable
-        // ordered control data channel *before* creating the offer, so both are
-        // negotiated in the initial SDP.
-        let video_ssrc: SSRC = rand::random();
-        let track = MediaStreamTrack::new(
-            "rmd-video".to_owned(),
-            "rmd-video-track".to_owned(),
-            "rmd-video-label".to_owned(),
-            RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(video_ssrc),
-                    ..Default::default()
-                },
-                codec: codec.rtp_codec.clone(),
-                ..Default::default()
-            }],
-        );
-        let video_sender_id = pc.add_track(track).context("add video track")?;
-
-        let _ = pc
-            .create_data_channel(
-                "control",
-                Some(RTCDataChannelInit {
-                    ordered: true, // reliable + ordered (no lifetime/retransmit limits)
-                    ..Default::default()
-                }),
-            )
-            .context("create control data channel")?;
-
-        // Kick off signaling: create + apply the offer and surface it immediately,
-        // so the peer can start negotiating while we gather candidates.
-        let offer = pc.create_offer(None).context("create offer")?;
-        pc.set_local_description(Instant::now(), offer.clone())
-            .context("set local offer")?;
-        log_video_codecs("local offer", &offer.sdp);
-        emit_session(&event_tx, &offer)?;
-
-        // Gather host + server-reflexive candidates on the bound socket now (before
-        // the driver loop owns it) and trickle each. A local description exists, so
-        // they can be added to the agent eagerly.
-        for init in gather_local_candidates(&socket, local_addr, &config.ice_servers) {
-            pc.add_local_candidate(init.clone())
-                .context("add local candidate")?;
-            let _ = event_tx.send(TransportEvent::LocalSignal(SignalMsg::Candidate(
-                init.candidate,
-            )));
-        }
-
-        // (Re)advertise the persistent TURN relay candidate on this fresh peer
-        // connection and reset its per-viewer routing state. This is what lets a peer
-        // behind symmetric NAT / CGNAT connect (the host otherwise offers host+srflx
-        // only). The allocation itself was made once above and survives rebuilds.
-        if let (Some(relay), Some(cand)) = (turn.relay.as_mut(), turn.cand.as_ref()) {
-            relay.reset_session();
-            if let Err(e) = pc.add_local_candidate(cand.clone()) {
-                tracing::debug!("transport: add relay candidate failed: {e}");
-            }
-            let _ = event_tx.send(TransportEvent::LocalSignal(SignalMsg::Candidate(
-                cand.candidate.clone(),
-            )));
-        }
-
-        // Packetizer for outbound encoded frames. The payloader is selected from the
-        // codec's MIME type (H264Payloader or Av1Payloader) by the fork.
-        let packetizer: Box<dyn Packetizer> = Box::new(new_packetizer(
-            Instant::now(),
-            RTP_OUTBOUND_MTU,
-            codec.payload_type,
-            video_ssrc,
-            codec.rtp_codec.payloader().context("video payloader")?,
-            Box::new(rtci::rtp::sequence::new_random_sequencer()),
-            VIDEO_CLOCK_RATE,
-        ));
-
-        let mut state = RoleState {
-            gcc: Some(gcc),
-            pli_sender_ssrc: 0,
-            video: Some(VideoSend {
-                sender_id: video_sender_id,
-                ssrc: video_ssrc,
-                packetizer,
-                last_ts_micros: None,
-            }),
-            sample_builder: None,
-            remote_video_ssrc: None,
-            data_channel_id: None,
-            pending_local_candidates: Vec::new(), // host adds its own eagerly above
-            remote_description_set: false,
-            pending_remote_candidates: Vec::new(),
-            bitrate_bps: bitrate_bps.clone(),
-            is_host: true,
-            negotiated_once: false,
-            rebuild: false,
-            pending_offer: None,
-        };
-
-        match event_loop(
-            &mut pc,
-            &socket,
-            local_addr,
-            &cmd_rx,
-            &event_tx,
-            &mut state,
-            None,
-            Some(&mut turn),
-        )? {
-            LoopOutcome::Shutdown => return Ok(()),
-            LoopOutcome::Reconnect(_) => {
-                tracing::info!("transport(host): connection dropped; rebuilding session");
-                continue;
-            }
-        }
-    } // end session loop
-}
-
-/// Viewer: answerer + video receiver, default interceptors (incl. TWCC receiver).
-fn run_viewer(
-    config: TransportConfig,
-    cmd_rx: Receiver<DriverCmd>,
-    event_tx: Sender<TransportEvent>,
-    bitrate_bps: Arc<AtomicU32>,
-) -> anyhow::Result<()> {
-    let (socket, local_addr) = bind_socket(config.bind_addr)?;
-
-    // An offer to apply on the freshly-built PC after a viewer-side rebuild
-    // (`None` on the first pass and when we rebuild to await the host's offer).
-    let mut pending: Option<SignalMsg> = None;
-    loop {
-        // The viewer receives H.264 (its SampleBuilder uses the H.264 depacketizer;
-        // AV1 has no pure-Rust decoder and is consumed only by the browser viewer).
-        let mut media_engine = MediaEngine::default();
-        media_engine
-            .register_codec(codec_params(VideoCodec::H264), RtpCodecKind::Video)
-            .context("register H264 codec")?;
-
-        // Default interceptors give us NACK, RTCP reports, and — crucially for the
-        // host's GCC — the TWCC *receiver* that generates congestion feedback.
-        // (The congestion-control handles only matter to a sender; the viewer
-        // drops them.)
-        let (registry, _handles) =
-            register_default_interceptors_with_handles(Registry::new(), &mut media_engine)
-                .context("default interceptors")?;
-
-        // As the answerer we take the DTLS server role (host becomes the client).
-        let setting_engine = app_engine_policy(app_gathering(SettingEngineBuilder::new()))
-            .with_answering_dtls_role(RTCDtlsRole::Server)
-            .build();
-
-        let mut pc = RTCPeerConnectionBuilder::new()
-            .with_configuration(
-                RTCConfigurationBuilder::new()
-                    .with_ice_servers(ice_servers(&config.ice_servers))
-                    .build(),
-            )
-            .with_setting_engine(setting_engine)
-            .with_media_engine(media_engine)
-            .with_interceptor_registry(registry)
-            .build(Instant::now())
-            .context("build viewer peer connection")?;
-
-        // Receive one video track.
-        pc.add_transceiver_from_kind(
-            RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
+    let _ = pc
+        .create_data_channel(
+            "control",
+            Some(RTCDataChannelInit {
+                ordered: true, // reliable + ordered (no lifetime/retransmit limits)
                 ..Default::default()
             }),
         )
-        .context("add recvonly video transceiver")?;
+        .context("create control data channel")?;
 
-        // Gather the viewer's own candidates now, on the bound socket, before the
-        // driver loop owns it. They can only be added and surfaced once the viewer
-        // answers the offer (a local description must exist first), so they are
-        // stashed in RoleState and handled in `apply_signal`.
-        let pending_local_candidates =
-            gather_local_candidates(&socket, local_addr, &config.ice_servers);
+    // Packetizer for outbound encoded frames. The payloader is selected from the
+    // codec's MIME type (H264Payloader or Av1Payloader) by the fork.
+    let packetizer: Box<dyn Packetizer> = Box::new(new_packetizer(
+        now,
+        RTP_OUTBOUND_MTU,
+        codec.payload_type,
+        video_ssrc,
+        codec.rtp_codec.payloader().context("video payloader")?,
+        Box::new(rtci::rtp::sequence::new_random_sequencer()),
+        VIDEO_CLOCK_RATE,
+    ));
 
-        // H.264 depacketizer + sample builder reassemble RTP into Annex-B access
-        // units. `H264Packet` defaults to `is_avc = false`, so it emits NAL units
-        // delimited by the 0x00000001 Annex-B start code — exactly what a decoder
-        // (e.g. openh264) expects.
-        let sample_builder = SampleBuilder::new(
-            SAMPLE_BUILDER_MAX_LATE,
-            H264Packet::default(),
-            VIDEO_CLOCK_RATE,
-        );
-
-        let mut state = RoleState {
-            gcc: None,
-            // Our RTCP sender SSRC for PLIs. Never 0: the host treats a 0-sender PLI
-            // as its own pacer's discard, not a viewer request.
-            pli_sender_ssrc: rand::random::<u32>().max(1),
-            video: None,
-            sample_builder: Some(sample_builder),
-            remote_video_ssrc: None,
-            data_channel_id: None,
-            pending_local_candidates,
-            remote_description_set: false,
-            pending_remote_candidates: Vec::new(),
-            bitrate_bps: bitrate_bps.clone(),
-            is_host: false,
-            negotiated_once: false,
-            rebuild: false,
-            pending_offer: None,
-        };
-
-        match event_loop(
-            &mut pc,
-            &socket,
-            local_addr,
-            &cmd_rx,
-            &event_tx,
-            &mut state,
-            pending.take(),
-            None,
-        )? {
-            LoopOutcome::Shutdown => return Ok(()),
-            LoopOutcome::Reconnect(offer) => {
-                tracing::info!("transport(viewer): session ended; rebuilding");
-                pending = offer.map(SignalMsg::Offer);
-                continue;
-            }
-        }
-    } // end session loop
+    let state = RoleState {
+        gcc: Some(gcc),
+        pli_sender_ssrc: 0,
+        video: Some(VideoSend {
+            sender_id: video_sender_id,
+            ssrc: video_ssrc,
+            packetizer,
+            last_ts_micros: None,
+        }),
+        sample_builder: None,
+        remote_video_ssrc: None,
+        data_channel_id: None,
+        remote_description_set: false,
+        pending_remote_candidates: Vec::new(),
+        bitrate_bps: bitrate_bps.clone(),
+        is_host: true,
+        negotiated_once: false,
+        rebuild: false,
+        pending_offer: None,
+    };
+    Ok((pc, state))
 }
 
-/// Keep the engine's own server-reflexive and relay gathering off: we gather srflx
-/// ourselves before the loop starts and run our own TURN client on the shared
-/// socket. An engine-run Allocate from the same 5-tuple would collide with ours
-/// (437 Allocation Mismatch), and its Binding requests would race our gathering.
-fn app_gathering(builder: SettingEngineBuilder) -> SettingEngineBuilder {
-    builder
-        .with_relay_gathering(RelayGathering::Application)
-        .with_server_reflexive_gathering(ReflexiveGathering::Application)
-        // Don't resolve the browser's `.local` mDNS host candidates: we can't
-        // reach a LAN-only name from a relayed/remote host anyway, and the
-        // default (QueryOnly) logs an error per candidate on rtci 0.2.0.
-        .with_multicast_dns_mode(MulticastDnsMode::Disabled)
+/// Viewer: answerer + video receiver, default interceptors (incl. TWCC receiver).
+fn viewer_session(
+    config: &TransportConfig,
+    bitrate_bps: &Arc<AtomicU32>,
+    now: Instant,
+) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
+    // The viewer receives H.264 (its SampleBuilder uses the H.264 depacketizer;
+    // AV1 has no pure-Rust decoder and is consumed only by the browser viewer).
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_codec(codec_params(VideoCodec::H264), RtpCodecKind::Video)
+        .context("register H264 codec")?;
+
+    // Default interceptors give us NACK, RTCP reports, and — crucially for the
+    // host's GCC — the TWCC *receiver* that generates congestion feedback.
+    // (The congestion-control handles only matter to a sender; the viewer
+    // drops them.)
+    let (registry, _handles) =
+        register_default_interceptors_with_handles(Registry::new(), &mut media_engine)
+            .context("default interceptors")?;
+
+    // As the answerer we take the DTLS server role (host becomes the client).
+    let setting_engine = app_engine_policy(SettingEngineBuilder::new())
+        .with_answering_dtls_role(RTCDtlsRole::Server)
+        .build();
+
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_ice_servers(ice_servers(&config.ice_servers))
+                .build(),
+        )
+        .with_setting_engine(setting_engine)
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .build(now)
+        .context("build viewer peer connection")?;
+
+    // Receive one video track.
+    pc.add_transceiver_from_kind(
+        RtpCodecKind::Video,
+        Some(RTCRtpTransceiverInit {
+            direction: RTCRtpTransceiverDirection::Recvonly,
+            ..Default::default()
+        }),
+    )
+    .context("add recvonly video transceiver")?;
+
+    // H.264 depacketizer + sample builder reassemble RTP into Annex-B access
+    // units. `H264Packet` defaults to `is_avc = false`, so it emits NAL units
+    // delimited by the 0x00000001 Annex-B start code — exactly what a decoder
+    // (e.g. openh264) expects.
+    let sample_builder = SampleBuilder::new(
+        SAMPLE_BUILDER_MAX_LATE,
+        H264Packet::default(),
+        VIDEO_CLOCK_RATE,
+    );
+
+    let state = RoleState {
+        gcc: None,
+        // Our RTCP sender SSRC for PLIs. Never 0: the host treats a 0-sender PLI
+        // as its own pacer's discard, not a viewer request.
+        pli_sender_ssrc: rand::random::<u32>().max(1),
+        video: None,
+        sample_builder: Some(sample_builder),
+        remote_video_ssrc: None,
+        data_channel_id: None,
+        remote_description_set: false,
+        pending_remote_candidates: Vec::new(),
+        bitrate_bps: bitrate_bps.clone(),
+        is_host: false,
+        negotiated_once: false,
+        rebuild: false,
+        pending_offer: None,
+    };
+    Ok((pc, state))
 }
 
-/// Engine defaults that changed after rtci 0.2.1 and that this driver relies on
-/// the old form of.
+/// Engine settings this transport sets on both roles.
 ///
+/// - mDNS off: we don't resolve a browser's `.local` host candidates or publish
+///   our own. With mDNS on, the driver would bind the host's port-5353 multicast
+///   sockets, which on macOS needs the Local Network permission a daemon host
+///   does not have; a LAN viewer still reaches us over its other candidates.
 /// - ICE "failed" without end-of-candidates: since rtci 0.3.0 a transport whose
 ///   checks failed (or whose consent expired) is "disconnected", never "failed",
 ///   until both sides have signalled end-of-candidates (W3C webrtc-pc 5.6.4).
@@ -1218,8 +468,12 @@ fn app_gathering(builder: SettingEngineBuilder) -> SettingEngineBuilder {
 ///   rate is held to their share of the media congestion controller's target,
 ///   which would throttle file transfers to a fraction of the video bitrate.
 ///   `false` keeps SCTP's own congestion control in charge, as before.
+///
+/// STUN and TURN gathering are the engine's defaults (`Engine`): it gathers from
+/// the configured servers through the driver's sockets.
 fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
     builder
+        .with_multicast_dns_mode(MulticastDnsMode::Disabled)
         .with_ice_failed_without_end_of_candidates(true)
         .with_data_channel_congestion_coupling(false)
 }
@@ -1256,7 +510,7 @@ struct VideoSend {
 
 /// Per-role state threaded through the generic event loop.
 struct RoleState {
-    /// Congestion-control handle (host only) — polled each tick for the GCC
+    /// Congestion-control handle (host only) — polled each pass for the GCC
     /// target bitrate.
     gcc: Option<CongestionControlHandle>,
     /// Sender SSRC of the PLIs we write when the sample builder gives up a gap
@@ -1271,11 +525,6 @@ struct RoleState {
     remote_video_ssrc: Option<SSRC>,
     /// Id of the open `control` data channel, once its `OnOpen` fires.
     data_channel_id: Option<RTCDataChannelId>,
-    /// Our own gathered local candidates (host + srflx), added to the local
-    /// agent once a local description exists. The host adds them eagerly at
-    /// startup and leaves this empty; the viewer adds them when it answers the
-    /// offer.
-    pending_local_candidates: Vec<RTCIceCandidateInit>,
     /// Whether a remote description has been applied yet. `add_remote_candidate`
     /// is only valid afterwards, so candidates that arrive early are buffered.
     remote_description_set: bool,
@@ -1300,10 +549,11 @@ struct RoleState {
     pending_offer: Option<String>,
 }
 
-/// What the [`event_loop`] returns to its owner (`run_host` / `run_viewer`).
+/// What the [`event_loop`] returns to its owner ([`run_on`]).
 enum LoopOutcome {
-    /// The transport handle was dropped or a shutdown was requested — exit.
-    Shutdown,
+    /// The transport handle was dropped or a shutdown was requested — exit, then
+    /// confirm on the sender, if any, once the driver has shut down.
+    Shutdown(Option<Sender<()>>),
     /// Rebuild a fresh peer connection and resume. The optional payload is an
     /// offer to apply on the fresh PC (viewer, when a new offer triggered it).
     Reconnect(Option<String>),
@@ -1324,96 +574,67 @@ fn emit_session(
     Ok(())
 }
 
-/// The shared sans-IO pump, generic over the concrete interceptor chain `I`.
+/// What ended one wait of the [`event_loop`].
+enum Woke {
+    Stepped(rtci::shared::error::Result<()>),
+    Command(Option<DriverCmd>),
+}
+
+/// The per-session pump around the [`PeerDriver`].
 ///
-/// Each iteration: drain commands, flush pending writes to the socket, service
-/// timeouts, read one inbound datagram (bounded wait), then drain events and
-/// media/data reads into [`TransportEvent`]s. Publishes the GCC estimate.
-#[allow(clippy::too_many_arguments)]
-fn event_loop(
-    pc: &mut RTCPeerConnection,
-    socket: &UdpSocket,
-    local_addr: SocketAddr,
-    cmd_rx: &Receiver<DriverCmd>,
+/// Each pass: apply every queued command, surface the connection's events and
+/// reads as [`TransportEvent`]s, publish the GCC estimate, then step the driver
+/// (its sockets and timers) until a datagram, a timer, the sample builder's
+/// deadline or the next command.
+async fn event_loop(
+    driver: &mut PeerDriver,
+    cmd_rx: &mut UnboundedReceiver<DriverCmd>,
     event_tx: &Sender<TransportEvent>,
     state: &mut RoleState,
     initial_signal: Option<SignalMsg>,
-    mut turn: Option<&mut HostTurn>,
 ) -> anyhow::Result<LoopOutcome> {
     let mut connected = false;
-    let mut read_buf = vec![0u8; 2048];
-    // Consecutive immediate timer fires without an intervening blocking read.
-    // Reset whenever the next deadline is in the future; capped so a stuck timer
-    // can't spin the loop (see `MAX_CONSECUTIVE_REFIRES`).
-    let mut refires: u32 = 0;
-    let mut local_of = LocalAddrResolver::new(local_addr);
 
     // On a viewer rebuild, apply the offer that triggered it to the fresh PC.
-    if let Some(msg) = initial_signal
-        && let Err(e) = apply_signal(pc, event_tx, state, msg)
-    {
-        tracing::warn!("transport: applying rebuild offer failed: {e:?}");
+    if let Some(msg) = initial_signal {
+        let now = driver.runtime().now();
+        if let Err(e) = apply_signal(driver.pc_mut(), now, event_tx, state, msg) {
+            tracing::warn!("transport: applying rebuild offer failed: {e:?}");
+        }
     }
 
     loop {
-        // 1. Drain application commands. Exiting (or about to `exec`) releases the
-        //    TURN allocation so the next process's Allocate isn't refused (437).
-        match drain_commands(pc, cmd_rx, event_tx, state) {
-            CommandOutcome::Continue => {}
-            CommandOutcome::Shutdown => {
-                if let Some(t) = turn.as_deref_mut() {
-                    t.release(socket, local_addr);
+        // 1. Apply every queued application command.
+        loop {
+            match cmd_rx.try_recv() {
+                Ok(cmd) => {
+                    if let CommandOutcome::Shutdown(done) =
+                        handle_command(driver, event_tx, state, cmd)
+                    {
+                        return Ok(LoopOutcome::Shutdown(done));
+                    }
                 }
-                let _ = pc.close();
-                return Ok(LoopOutcome::Shutdown);
-            }
-            CommandOutcome::ReleaseTurn(ack) => {
-                if let Some(t) = turn.as_deref_mut() {
-                    t.release(socket, local_addr);
-                }
-                let _ = ack.send(());
-                continue; // drain any commands queued behind it
+                Err(TryRecvError::Empty) => break,
+                // The Transport handle was dropped — tear down cleanly.
+                Err(TryRecvError::Disconnected) => return Ok(LoopOutcome::Shutdown(None)),
             }
         }
 
-        // 2. Flush all pending outbound datagrams. With a TURN relay, a datagram to
-        //    a peer we only reach via the relay is wrapped through coturn instead of
-        //    sent directly (route_out also installs the coturn permission). Peers on
-        //    a working direct/srflx path are unaffected — they go straight out.
-        while let Some(msg) = pc.poll_write() {
-            let peer = msg.transport.peer_addr;
-            let relayed = turn
-                .as_deref_mut()
-                .and_then(HostTurn::relay_mut)
-                .map(|t| t.route_out(msg.transport.local_addr, peer, &msg.message))
-                .unwrap_or(false);
-            if !relayed && let Err(e) = socket.send_to(&msg.message, peer) {
-                tracing::debug!("transport: socket send_to error: {e}");
-            }
-        }
+        // 2. Hand what the commands produced to the sockets, then surface
+        //    connection-state and ICE-candidate events.
+        driver.flush().context("driver flush")?;
+        drain_events(driver, event_tx, state, &mut connected);
 
-        // 2b. Flush the TURN client's own datagrams (allocation refresh, permission
-        //     requests, ChannelData) and surface any relayed peer datagrams into the
-        //     peer connection as if they'd arrived directly.
-        if let Some(t) = turn.as_deref_mut().and_then(HostTurn::relay_mut) {
-            t.pump_out(socket);
-            t.drain_events(pc);
-        }
-
-        // 3. Surface connection-state and ICE-candidate events.
-        drain_events(pc, event_tx, state, &mut connected);
-
-        // 3b. A lost connection (host) or a new-session offer (viewer) asks us to
+        // 2b. A lost connection (host) or a new-session offer (viewer) asks us to
         //     rebuild a fresh peer connection rather than patch this one.
         if state.rebuild {
-            let _ = pc.close();
             return Ok(LoopOutcome::Reconnect(state.pending_offer.take()));
         }
 
-        // 4. Drain inbound media / data.
-        drain_reads(pc, event_tx, state);
+        // 3. Drain inbound media / data.
+        drain_reads(driver.pc_mut(), event_tx, state);
 
-        // 5. Publish the latest GCC estimate (host only). Like the fork's GccHandle,
+        // 4. Publish the latest GCC estimate (host only). Like the fork's GccHandle,
         //    hold off until feedback has been processed (the estimator's loss figure
         //    exists only then), so the encoder keeps its configured start rate rather
         //    than dropping to the estimator's initial guess.
@@ -1427,187 +648,102 @@ fn event_loop(
             }
         }
 
-        // 5b. Host whose startup TURN allocation failed: retry it when due, but only
-        //     while no session is on the socket (setup blocks up to
-        //     TURN_SETUP_TIMEOUT and consumes the socket's inbound datagrams). On
-        //     success advertise the relay on this peer connection exactly as
-        //     `run_host` does per session; later sessions pick it up from `HostTurn`.
-        if let Some(t) = turn.as_deref_mut() {
-            let idle = !connected && !state.remote_description_set;
-            if let Some(cand) = t.maybe_retry(socket, local_addr, Instant::now(), idle) {
-                if let Some(relay) = t.relay_mut() {
-                    relay.reset_session();
-                }
-                if let Err(e) = pc.add_local_candidate(cand.clone()) {
-                    tracing::debug!("transport: add relay candidate failed: {e}");
-                }
-                let _ = event_tx.send(TransportEvent::LocalSignal(SignalMsg::Candidate(
-                    cand.candidate.clone(),
-                )));
-                continue; // re-pump: setup blocked, so timers and writes are stale
-            }
-        }
-
-        // 6. Service the sans-IO timer, then wait (bounded) for the next
-        //    datagram so both timeouts and commands stay responsive. The TURN
-        //    client's refresh timer is driven each pass and folded into the wait so
-        //    we never sleep past an allocation/permission refresh.
-        let now = Instant::now();
-        if let Some(t) = turn.as_deref_mut().and_then(HostTurn::relay_mut) {
-            t.handle_timeout(now);
-        }
-        // The viewer's sample builder gives a gap up after its wait bound; drive its
-        // `pop` when that comes due even if no packet arrives.
-        let sb_deadline = state
+        // 5. The viewer's sample builder gives a gap up after its wait bound; drive
+        //    its `pop` when that comes due even if no packet arrives.
+        let now = driver.runtime().now();
+        if state
             .sample_builder
             .as_ref()
-            .and_then(SampleBuilder::poll_timeout);
-        if sb_deadline.is_some_and(|t| t <= now) {
-            pop_samples(pc, event_tx, state, now, None);
+            .and_then(SampleBuilder::poll_timeout)
+            .is_some_and(|t| t <= now)
+        {
+            pop_samples(driver.pc_mut(), event_tx, state, now, None);
         }
-        let sb_deadline = state
+        let wait = state
             .sample_builder
             .as_ref()
-            .and_then(SampleBuilder::poll_timeout);
-        let pc_deadline = pc.poll_timeout();
-        if let Some(eto) = pc_deadline {
-            if eto <= now {
-                pc.handle_timeout(now).context("handle_timeout")?;
-                // Normally re-pump at once so datagrams that `handle_timeout`
-                // just produced flush without waiting on a read. But a handler
-                // stuck at an expired deadline would `continue` forever and peg
-                // a core, so bound the streak: once it trips, fall through to a
-                // bounded blocking read instead of short-cutting.
-                refires += 1;
-                if refires < MAX_CONSECUTIVE_REFIRES {
-                    continue; // re-run the pump immediately after a fired timer
-                }
-                if refires == MAX_CONSECUTIVE_REFIRES {
-                    tracing::warn!(
-                        connected,
-                        remote_answered = pc.remote_description().is_some(),
-                        deadline_late_ms = now.saturating_duration_since(eto).as_millis(),
-                        "transport: sans-IO timer stuck at an expired deadline; \
-                         throttling the driver loop to avoid a busy-spin"
-                    );
-                }
-            } else {
-                refires = 0;
-            }
-        } else {
-            refires = 0;
-        }
-        let turn_deadline = turn
-            .as_deref_mut()
-            .and_then(HostTurn::relay_mut)
-            .and_then(TurnRelay::poll_timeout);
-        // The idle TURN retry is always scheduled in the future (see `maybe_retry`).
-        let retry_deadline = turn.as_deref().and_then(HostTurn::retry_deadline);
-        let deadline = [pc_deadline, turn_deadline, sb_deadline, retry_deadline]
-            .into_iter()
-            .flatten()
-            .min();
+            .and_then(SampleBuilder::poll_timeout)
+            .map(|t| t.saturating_duration_since(now))
+            .unwrap_or(MAX_STEP_WAIT)
+            .min(MAX_STEP_WAIT)
+            // A deadline the pop above could not clear must not spin the loop.
+            .max(Duration::from_millis(1));
 
-        let wait = deadline
-            .map(|eto| eto.saturating_duration_since(now))
-            .unwrap_or(MAX_SOCKET_READ_WAIT)
-            .min(MAX_SOCKET_READ_WAIT);
-        socket
-            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-            .context("set socket read timeout")?;
-
-        match socket.recv_from(&mut read_buf) {
-            Ok((n, peer_addr)) => {
-                let msg = TaggedBytesMut {
-                    now: Instant::now(),
-                    transport: TransportContext {
-                        local_addr: local_of.local_for(peer_addr),
-                        peer_addr,
-                        ecn: None,
-                        transport_protocol: TransportProtocol::UDP,
-                    },
-                    message: BytesMut::from(&read_buf[..n]),
-                };
-                // Datagrams from coturn are TURN protocol (allocate/permission
-                // responses, relayed peer data) — feed them to the TURN client and
-                // immediately surface any relayed media. Everything else is direct
-                // peer traffic for the peer connection.
-                match turn.as_deref_mut().and_then(HostTurn::relay_mut) {
-                    Some(t) if t.is_server(peer_addr) => {
-                        t.handle_server_input(msg);
-                        t.pump_out(socket);
-                        t.drain_events(pc);
-                    }
-                    _ => {
-                        pc.handle_read(msg).context("handle_read")?;
-                    }
+        // 6. Step the driver until something happens, or take the next command
+        //    first: a step is cancel-safe (what it waits for stays queued).
+        let woke = {
+            let mut step = std::pin::pin!(driver.step(wait));
+            let mut command = std::pin::pin!(cmd_rx.recv());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(cmd) = command.as_mut().poll(cx) {
+                    return Poll::Ready(Woke::Command(cmd));
+                }
+                step.as_mut().poll(cx).map(Woke::Stepped)
+            })
+            .await
+        };
+        match woke {
+            Woke::Stepped(result) => result.context("driver step")?,
+            Woke::Command(Some(cmd)) => {
+                if let CommandOutcome::Shutdown(done) = handle_command(driver, event_tx, state, cmd)
+                {
+                    return Ok(LoopOutcome::Shutdown(done));
                 }
             }
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                // Idle read timeout — advance the timer on the next iteration.
-            }
-            Err(e) => {
-                tracing::debug!("transport: socket recv_from error: {e}");
-            }
+            Woke::Command(None) => return Ok(LoopOutcome::Shutdown(None)),
         }
     }
 }
 
-/// Whether the command drain asked the loop to keep running or shut down.
+/// Whether a command asked the loop to keep running or shut down.
 enum CommandOutcome {
     Continue,
-    Shutdown,
-    /// Release the TURN allocation, then ack (see [`DriverCmd::ReleaseTurn`]).
-    /// Commands queued behind it are drained on the next pass.
-    ReleaseTurn(Sender<()>),
+    Shutdown(Option<Sender<()>>),
 }
 
-/// Apply every currently queued [`DriverCmd`].
-fn drain_commands(
-    pc: &mut RTCPeerConnection,
-    cmd_rx: &Receiver<DriverCmd>,
+/// Apply one [`DriverCmd`].
+fn handle_command(
+    driver: &mut PeerDriver,
     event_tx: &Sender<TransportEvent>,
     state: &mut RoleState,
+    cmd: DriverCmd,
 ) -> CommandOutcome {
-    loop {
-        match cmd_rx.try_recv() {
-            Ok(DriverCmd::Video {
-                annexb,
-                is_keyframe,
-                ts_micros,
-            }) => {
-                let _ = is_keyframe; // the packetizer doesn't need the flag
-                send_video(pc, state, &annexb, ts_micros);
-            }
-            Ok(DriverCmd::Data(bytes)) => {
-                send_data(pc, state, &bytes);
-            }
-            Ok(DriverCmd::Signal(msg)) => {
-                if let Err(e) = apply_signal(pc, event_tx, state, msg) {
-                    tracing::warn!("transport: applying peer signal failed: {e:?}");
-                }
-            }
-            Ok(DriverCmd::IceRestart) => {
-                // Host-initiated recovery: rebuild the session with a fresh offer.
-                if state.is_host {
-                    state.rebuild = true;
-                    tracing::info!("transport: session rebuild requested");
-                }
-            }
-            Ok(DriverCmd::ReleaseTurn(ack)) => return CommandOutcome::ReleaseTurn(ack),
-            Ok(DriverCmd::Shutdown) => return CommandOutcome::Shutdown,
-            Err(TryRecvError::Empty) => return CommandOutcome::Continue,
-            // The Transport handle was dropped — tear down cleanly.
-            Err(TryRecvError::Disconnected) => return CommandOutcome::Shutdown,
+    let now = driver.runtime().now();
+    match cmd {
+        DriverCmd::Video {
+            annexb,
+            is_keyframe,
+            ts_micros,
+        } => {
+            let _ = is_keyframe; // the packetizer doesn't need the flag
+            send_video(driver.pc_mut(), state, &annexb, ts_micros, now);
         }
+        DriverCmd::Data(bytes) => send_data(driver.pc_mut(), state, &bytes, now),
+        DriverCmd::Signal(msg) => {
+            if let Err(e) = apply_signal(driver.pc_mut(), now, event_tx, state, msg) {
+                tracing::warn!("transport: applying peer signal failed: {e:?}");
+            }
+        }
+        DriverCmd::IceRestart => {
+            // Host-initiated recovery: rebuild the session with a fresh offer.
+            if state.is_host {
+                state.rebuild = true;
+                tracing::info!("transport: session rebuild requested");
+            }
+        }
+        DriverCmd::Shutdown(done) => return CommandOutcome::Shutdown(done),
     }
+    CommandOutcome::Continue
 }
 
 /// Packetize and send one Annex-B access unit on the video track (host).
-fn send_video(pc: &mut RTCPeerConnection, state: &mut RoleState, annexb: &Bytes, ts_micros: u64) {
+fn send_video(
+    pc: &mut RTCPeerConnection,
+    state: &mut RoleState,
+    annexb: &Bytes,
+    ts_micros: u64,
+    now: Instant,
+) {
     let Some(video) = state.video.as_mut() else {
         return;
     };
@@ -1623,7 +759,7 @@ fn send_video(pc: &mut RTCPeerConnection, state: &mut RoleState, annexb: &Bytes,
     };
     video.last_ts_micros = Some(ts_micros);
 
-    let packets = match video.packetizer.packetize(Instant::now(), annexb, samples) {
+    let packets = match video.packetizer.packetize(now, annexb, samples) {
         Ok(p) => p,
         Err(e) => {
             tracing::debug!("transport: packetize failed: {e}");
@@ -1636,7 +772,7 @@ fn send_video(pc: &mut RTCPeerConnection, state: &mut RoleState, annexb: &Bytes,
     for mut packet in packets {
         packet.header.ssrc = ssrc;
         if let Some(mut sender) = pc.rtp_sender(sender_id)
-            && let Err(e) = sender.write_rtp(Instant::now(), packet)
+            && let Err(e) = sender.write_rtp(now, packet)
         {
             // Common before negotiation completes; not fatal.
             tracing::trace!("transport: write_rtp dropped: {e}");
@@ -1645,13 +781,13 @@ fn send_video(pc: &mut RTCPeerConnection, state: &mut RoleState, annexb: &Bytes,
 }
 
 /// Send bytes on the control data channel (either role, once open).
-fn send_data(pc: &mut RTCPeerConnection, state: &mut RoleState, bytes: &Bytes) {
+fn send_data(pc: &mut RTCPeerConnection, state: &mut RoleState, bytes: &Bytes, now: Instant) {
     let Some(id) = state.data_channel_id else {
         tracing::debug!("transport: data channel not open yet, dropping send");
         return;
     };
     if let Some(mut dc) = pc.data_channel(id)
-        && let Err(e) = dc.send(Instant::now(), BytesMut::from(bytes.as_ref()))
+        && let Err(e) = dc.send(now, BytesMut::from(bytes.as_ref()))
     {
         tracing::warn!("transport: data channel send error: {e}");
     }
@@ -1660,6 +796,7 @@ fn send_data(pc: &mut RTCPeerConnection, state: &mut RoleState, bytes: &Bytes) {
 /// Apply a peer signaling message (offer/answer/candidate).
 fn apply_signal(
     pc: &mut RTCPeerConnection,
+    now: Instant,
     event_tx: &Sender<TransportEvent>,
     state: &mut RoleState,
     msg: SignalMsg,
@@ -1675,28 +812,21 @@ fn apply_signal(
                 return Ok(());
             }
 
-            // Viewer path: apply the remote offer, answer it (which establishes
-            // our local description), then add + trickle our gathered
-            // candidates (add_local_candidate requires a local description).
+            // Viewer path: apply the remote offer and answer it. Setting the local
+            // answer starts the driver's gathering; our candidates trickle as
+            // `OnIceCandidateEvent`s.
             let offer: RTCSessionDescription =
                 serde_json::from_str(&json).context("parse remote offer")?;
-            pc.set_remote_description(Instant::now(), offer)
+            pc.set_remote_description(now, offer)
                 .context("set remote offer")?;
             state.remote_description_set = true;
 
             let answer = pc.create_answer(None).context("create answer")?;
-            pc.set_local_description(Instant::now(), answer.clone())
+            pc.set_local_description(now, answer.clone())
                 .context("set local answer")?;
             emit_session(event_tx, &answer)?;
 
             state.negotiated_once = true;
-            for init in state.pending_local_candidates.drain(..) {
-                pc.add_local_candidate(init.clone())
-                    .context("add local candidate")?;
-                let _ = event_tx.send(TransportEvent::LocalSignal(SignalMsg::Candidate(
-                    init.candidate,
-                )));
-            }
             flush_remote_candidates(pc, state);
         }
         SignalMsg::Answer(json) => {
@@ -1722,7 +852,7 @@ fn apply_signal(
             let answer: RTCSessionDescription =
                 serde_json::from_str(&json).context("parse remote answer")?;
             log_video_codecs("remote answer", &answer.sdp);
-            pc.set_remote_description(Instant::now(), answer)
+            pc.set_remote_description(now, answer)
                 .context("set remote answer")?;
             state.remote_description_set = true;
             state.negotiated_once = true;
@@ -1764,14 +894,18 @@ fn flush_remote_candidates(pc: &mut RTCPeerConnection, state: &mut RoleState) {
     }
 }
 
-/// Drain connection-state changes and ICE candidates into events.
+/// Drain the connection's events (which the driver has already acted on:
+/// gathering, socket retirement) and its own, into transport events.
 fn drain_events(
-    pc: &mut RTCPeerConnection,
+    driver: &mut PeerDriver,
     event_tx: &Sender<TransportEvent>,
     state: &mut RoleState,
     connected: &mut bool,
 ) {
-    while let Some(event) = pc.poll_event() {
+    while let Some(event) = driver.poll_driver_event() {
+        tracing::debug!(?event, "transport: driver event");
+    }
+    while let Some(event) = driver.poll_event() {
         match event {
             RTCPeerConnectionEvent::OnConnectionStateChangeEvent(s) => match s {
                 RTCPeerConnectionState::Connected => {
@@ -1788,10 +922,10 @@ fn drain_events(
                 //
                 // `Failed` is terminal (dead ICE), so we rebuild even when the
                 // session never reached `Connected` — otherwise a host waiting
-                // with no viewer would park on a dead peer connection and its
-                // stuck timers would spin the driver loop. `Disconnected` can
-                // still recover on its own and `Closed` only happens when we
-                // closed it, so those two only rebuild once a session was live.
+                // with no viewer would park on a dead peer connection.
+                // `Disconnected` can still recover on its own and `Closed` only
+                // happens when we closed it, so those two only rebuild once a
+                // session was live.
                 RTCPeerConnectionState::Failed
                 | RTCPeerConnectionState::Disconnected
                 | RTCPeerConnectionState::Closed
@@ -1950,380 +1084,4 @@ fn request_key_frame(pc: &mut RTCPeerConnection, state: &RoleState, now: Instant
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::Ipv4Addr;
-
-    #[test]
-    fn parse_stun_url_applies_default_port() {
-        assert_eq!(
-            parse_stun_url("stun:stun.l.google.com:19302").as_deref(),
-            Some("stun.l.google.com:19302")
-        );
-        assert_eq!(
-            parse_stun_url("stun:stun.example.com").as_deref(),
-            Some("stun.example.com:3478")
-        );
-        assert_eq!(
-            parse_stun_url("stuns:stun.example.com").as_deref(),
-            Some("stun.example.com:3478")
-        );
-        // Query suffix is dropped.
-        assert_eq!(
-            parse_stun_url("stun:stun.example.com?transport=udp").as_deref(),
-            Some("stun.example.com:3478")
-        );
-        // Non-STUN URLs are ignored here (ICE handles turn:).
-        assert_eq!(parse_stun_url("turn:turn.example.com:3478"), None);
-    }
-
-    #[test]
-    fn host_candidate_ips_concrete_bind_is_itself() {
-        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5));
-        assert_eq!(host_candidate_ips(ip), vec![ip]);
-        // Loopback is a concrete address too, so it maps to itself — this is
-        // what lets the loopback test connect without STUN.
-        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        assert_eq!(host_candidate_ips(lo), vec![lo]);
-    }
-
-    #[test]
-    fn host_candidate_ips_wildcard_enumerates_interfaces() {
-        // A wildcard bind expands to real interface addresses; there is always
-        // at least loopback, and none of them is the wildcard itself.
-        let ips = host_candidate_ips(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-        assert!(!ips.is_empty(), "expected at least one interface address");
-        assert!(ips.iter().all(|ip| ip.is_ipv4()));
-        assert!(ips.iter().all(|ip| !ip.is_unspecified()));
-    }
-
-    #[test]
-    fn build_host_candidate_serializes_srflx_free_line() {
-        let init = build_host_candidate(IpAddr::V4(Ipv4Addr::LOCALHOST), 5000).unwrap();
-        assert!(init.candidate.contains("127.0.0.1"));
-        assert!(init.candidate.contains("typ host"));
-    }
-
-    /// Network-gated: runs the real srflx gathering against Google's public
-    /// STUN server and asserts we learn a *public* (non-private, non-loopback)
-    /// IPv4 address. Ignored by default so CI doesn't flake on network access;
-    /// run with `cargo test -p rmd-transport -- --ignored`.
-    #[test]
-    #[ignore = "requires outbound UDP to a public STUN server"]
-    fn srflx_gathering_finds_public_address() {
-        // Bind the wildcard so the OS routes STUN out our default interface.
-        let socket = UdpSocket::bind("0.0.0.0:0").expect("bind udp");
-        let local_addr = socket.local_addr().expect("local addr");
-
-        let host_port = parse_stun_url("stun:stun.l.google.com:19302").expect("stun url");
-        let init = gather_srflx_candidate(
-            &socket,
-            local_addr,
-            &host_port,
-            "stun:stun.l.google.com:19302",
-        )
-        .expect("gather did not error")
-        .expect("STUN server produced a srflx candidate");
-
-        // The a-line must announce a server-reflexive candidate.
-        assert!(
-            init.candidate.contains("typ srflx"),
-            "expected srflx candidate, got: {}",
-            init.candidate
-        );
-
-        // Extract the connection address (token index 4 in the candidate line):
-        //   candidate:<foundation> <component> udp <priority> <address> <port> typ srflx ...
-        let addr = init
-            .candidate
-            .split_whitespace()
-            .nth(4)
-            .expect("candidate has a connection address");
-        let ip: Ipv4Addr = addr.parse().expect("srflx address is IPv4");
-
-        assert!(
-            !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(),
-            "expected a public IPv4 srflx address, got {ip}"
-        );
-        eprintln!("discovered public srflx address: {ip}");
-    }
-
-    /// A minimal loopback TURN server (UDP, long-term credential, MD5 integrity)
-    /// standing in for coturn. It answers the first `reject_first` Allocates with
-    /// 437 Allocation Mismatch — what coturn says while a restarted host's previous
-    /// allocation on the same 5-tuple is still live — then serves Allocate (401
-    /// nonce challenge, then a signed success), Refresh and CreatePermission.
-    mod fake_turn {
-        use super::*;
-        use rtci::stun::attributes::ATTR_MESSAGE_INTEGRITY;
-        use rtci::stun::attributes::{ATTR_NONCE, ATTR_REALM};
-        use rtci::stun::error_code::{
-            CODE_ALLOC_MISMATCH, CODE_UNAUTHORIZED, ErrorCode, ErrorCodeAttribute,
-        };
-        use rtci::stun::fingerprint::FINGERPRINT;
-        use rtci::stun::integrity::MessageIntegrity;
-        use rtci::stun::message::{
-            CLASS_ERROR_RESPONSE, CLASS_REQUEST, CLASS_SUCCESS_RESPONSE, METHOD_ALLOCATE,
-            METHOD_REFRESH, MessageClass, MessageType, Setter,
-        };
-        use rtci::stun::textattrs::{Nonce, Realm};
-        use rtci::turn::proto::lifetime::Lifetime;
-        use rtci::turn::proto::relayaddr::RelayedAddress;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-        pub(super) const USERNAME: &str = "user";
-        pub(super) const PASSWORD: &str = "pass";
-        const REALM: &str = "rmd-test";
-        /// The relayed address the fake hands out (TEST-NET-1; never routed).
-        pub(super) const RELAYED: &str = "192.0.2.15:50000";
-
-        pub(super) struct FakeTurn {
-            pub(super) addr: SocketAddr,
-            /// Allocates refused with 437 so far.
-            pub(super) rejected: Arc<AtomicUsize>,
-            /// Signed Allocates granted so far.
-            pub(super) allocated: Arc<AtomicUsize>,
-            /// Whether a Refresh with LIFETIME 0 (a release) arrived.
-            pub(super) released: Arc<AtomicBool>,
-            stop: Arc<AtomicBool>,
-            thread: Option<std::thread::JoinHandle<()>>,
-        }
-
-        impl FakeTurn {
-            pub(super) fn spawn(reject_first: usize) -> Self {
-                let socket = UdpSocket::bind("127.0.0.1:0").expect("bind fake TURN");
-                socket
-                    .set_read_timeout(Some(Duration::from_millis(20)))
-                    .expect("read timeout");
-                let addr = socket.local_addr().expect("fake TURN addr");
-                let rejected = Arc::new(AtomicUsize::new(0));
-                let allocated = Arc::new(AtomicUsize::new(0));
-                let released = Arc::new(AtomicBool::new(false));
-                let stop = Arc::new(AtomicBool::new(false));
-                let (r, a, rel, st) = (
-                    rejected.clone(),
-                    allocated.clone(),
-                    released.clone(),
-                    stop.clone(),
-                );
-                let thread = std::thread::spawn(move || {
-                    serve(&socket, reject_first, &r, &a, &rel, &st);
-                });
-                Self {
-                    addr,
-                    rejected,
-                    allocated,
-                    released,
-                    stop,
-                    thread: Some(thread),
-                }
-            }
-
-            /// ICE config pointing at this server with its credential.
-            pub(super) fn ice_servers(&self) -> Vec<IceServer> {
-                vec![IceServer {
-                    urls: vec![format!("turn:{}?transport=udp", self.addr)],
-                    username: Some(USERNAME.to_owned()),
-                    credential: Some(PASSWORD.to_owned()),
-                }]
-            }
-        }
-
-        impl Drop for FakeTurn {
-            fn drop(&mut self) {
-                self.stop.store(true, Ordering::Relaxed);
-                if let Some(t) = self.thread.take() {
-                    let _ = t.join();
-                }
-            }
-        }
-
-        fn serve(
-            socket: &UdpSocket,
-            reject_first: usize,
-            rejected: &AtomicUsize,
-            allocated: &AtomicUsize,
-            released: &AtomicBool,
-            stop: &AtomicBool,
-        ) {
-            let provider = rtci::crypto::default_provider().expect("crypto provider");
-            let key = MessageIntegrity::long_term_integrity_key(
-                USERNAME.to_owned(),
-                REALM.to_owned(),
-                PASSWORD.to_owned(),
-                provider.crypto(),
-            )
-            .expect("long-term key");
-            let relayed: SocketAddr = RELAYED.parse().unwrap();
-            let mut buf = vec![0u8; 2048];
-            while !stop.load(Ordering::Relaxed) {
-                let Ok((n, from)) = socket.recv_from(&mut buf) else {
-                    continue;
-                };
-                let mut req = Message::new();
-                if req.write(&buf[..n]).is_err() || req.typ.class != CLASS_REQUEST {
-                    continue; // indications / ChannelData / junk
-                }
-                let signed = req.contains(ATTR_MESSAGE_INTEGRITY);
-                let error = |code: ErrorCode, extra: Vec<Box<dyn Setter>>| {
-                    let mut attrs: Vec<Box<dyn Setter>> = vec![Box::new(ErrorCodeAttribute {
-                        code,
-                        reason: b"test".to_vec(),
-                    })];
-                    attrs.extend(extra);
-                    (CLASS_ERROR_RESPONSE, attrs, false)
-                };
-                let (class, attrs, sign): (MessageClass, Vec<Box<dyn Setter>>, bool) =
-                    if req.typ.method == METHOD_ALLOCATE && !signed {
-                        if rejected.load(Ordering::Relaxed) < reject_first {
-                            rejected.fetch_add(1, Ordering::Relaxed);
-                            error(CODE_ALLOC_MISMATCH, vec![])
-                        } else {
-                            error(
-                                CODE_UNAUTHORIZED,
-                                vec![
-                                    Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
-                                    Box::new(Realm::new(ATTR_REALM, REALM.to_owned())),
-                                ],
-                            )
-                        }
-                    } else if req.typ.method == METHOD_ALLOCATE {
-                        allocated.fetch_add(1, Ordering::Relaxed);
-                        (
-                            CLASS_SUCCESS_RESPONSE,
-                            vec![
-                                Box::new(RelayedAddress {
-                                    ip: relayed.ip(),
-                                    port: relayed.port(),
-                                }),
-                                Box::new(XorMappedAddress {
-                                    ip: from.ip(),
-                                    port: from.port(),
-                                }),
-                                Box::new(Lifetime(Duration::from_secs(600))),
-                            ],
-                            true,
-                        )
-                    } else if req.typ.method == METHOD_REFRESH {
-                        let mut lifetime = Lifetime::default();
-                        let _ = lifetime.get_from(&req);
-                        if lifetime.0.is_zero() {
-                            released.store(true, Ordering::Relaxed);
-                        }
-                        (
-                            CLASS_SUCCESS_RESPONSE,
-                            vec![Box::new(lifetime) as Box<dyn Setter>],
-                            true,
-                        )
-                    } else {
-                        (CLASS_SUCCESS_RESPONSE, vec![], true) // CreatePermission etc.
-                    };
-                let mut setters: Vec<Box<dyn Setter + '_>> = vec![
-                    Box::new(req.transaction_id),
-                    Box::new(MessageType::new(req.typ.method, class)),
-                ];
-                setters.extend(attrs);
-                if sign {
-                    setters.push(Box::new(MessageIntegrity::new_raw_integrity_with_provider(
-                        key.clone(),
-                        provider.crypto(),
-                    )));
-                }
-                setters.push(Box::new(FINGERPRINT));
-                let mut reply = Message::new();
-                if reply.build(&setters).is_ok() {
-                    let _ = socket.send_to(&reply.raw, from);
-                }
-            }
-        }
-    }
-
-    /// A host whose startup Allocate is refused with 437 schedules an idle retry,
-    /// defers it while a session is on the socket, recovers the relay once idle,
-    /// and releases the allocation (Refresh lifetime=0, confirmed) at exit.
-    #[test]
-    fn host_turn_retries_after_437_then_releases() {
-        let server = fake_turn::FakeTurn::spawn(1);
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind host socket");
-        let local_addr = socket.local_addr().unwrap();
-
-        let mut turn = HostTurn::start(&socket, local_addr, &server.ice_servers());
-        assert_eq!(server.rejected.load(Ordering::Relaxed), 1);
-        assert!(turn.relay.is_none() && turn.cand.is_none());
-        assert_eq!(turn.attempts, 1);
-        let due = turn.retry_at.expect("a retry is scheduled after the 437");
-
-        // Not yet due: nothing happens.
-        assert!(
-            turn.maybe_retry(&socket, local_addr, due - Duration::from_secs(1), true)
-                .is_none()
-        );
-        assert_eq!(turn.retry_at, Some(due));
-
-        // Due but a session is on the socket: pushed back a full interval, no Allocate.
-        assert!(turn.maybe_retry(&socket, local_addr, due, false).is_none());
-        assert_eq!(turn.retry_at, Some(due + TURN_RETRY_INTERVAL));
-        assert_eq!(server.allocated.load(Ordering::Relaxed), 0);
-
-        // Due and idle: recovers, and the relay is stored for later sessions.
-        let due = turn.retry_at.unwrap();
-        let cand = turn
-            .maybe_retry(&socket, local_addr, due, true)
-            .expect("relay recovered on the idle retry");
-        assert!(cand.candidate.contains("typ relay"), "{}", cand.candidate);
-        assert!(
-            cand.candidate.contains("192.0.2.15 50000"),
-            "{}",
-            cand.candidate
-        );
-        assert_eq!(server.allocated.load(Ordering::Relaxed), 1);
-        assert!(turn.relay.is_some());
-        assert_eq!(turn.cand.as_ref(), Some(&cand));
-        assert_eq!(turn.retry_at, None, "no retry once allocated");
-
-        // Exit: the allocation is released on the server and confirmed.
-        assert!(turn.release(&socket, local_addr), "release confirmed");
-        assert!(server.released.load(Ordering::Relaxed));
-        assert!(turn.relay.is_none() && turn.cand.is_none() && turn.retry_at.is_none());
-    }
-
-    /// No credentialed TURN server: nothing to retry.
-    #[test]
-    fn host_turn_without_turn_server_never_retries() {
-        let socket = UdpSocket::bind("127.0.0.1:0").expect("bind host socket");
-        let local_addr = socket.local_addr().unwrap();
-        let stun_only = vec![IceServer::urls(vec!["stun:127.0.0.1:9".to_owned()])];
-        let turn = HostTurn::start(&socket, local_addr, &stun_only);
-        assert!(turn.relay.is_none() && turn.retry_at.is_none());
-    }
-
-    /// `release_turn_allocations` reaches a live host driver through the global
-    /// registry and blocks until its allocation is released on the server.
-    #[test]
-    fn release_turn_allocations_releases_live_host() {
-        let server = fake_turn::FakeTurn::spawn(0);
-        let transport = crate::Transport::spawn(TransportConfig {
-            role: TransportRole::Host,
-            ice_servers: server.ice_servers(),
-            bind_addr: "127.0.0.1:0".parse().unwrap(),
-            video_bitrate_bps: 1_000_000,
-            video_codec: VideoCodec::H264,
-        })
-        .expect("spawn host transport");
-        // The driver allocates during startup; wait for it.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while server.allocated.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(server.allocated.load(Ordering::Relaxed), 1);
-        // Let the event loop take over the socket (the offer is emitted first).
-        let _ = transport.recv_event_timeout(Duration::from_secs(2));
-
-        crate::release_turn_allocations(Duration::from_millis(1500));
-        assert!(
-            server.released.load(Ordering::Relaxed),
-            "allocation released"
-        );
-        drop(transport);
-    }
-}
+mod tests;

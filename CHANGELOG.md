@@ -5,6 +5,35 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 ## [Unreleased]
 
 ### Changed
+- **The transport runs on rtci's shared driver, `rtci-stream-driver`'s `PeerDriver`**
+  (0.6.1), on a current-thread tokio runtime on the transport thread. The driver owns the
+  sockets, the timers and gathering; the transport keeps the H.264/AV1 media path, the data
+  channel, the roles and the session rebuilds. Removed: our own STUN client, our own TURN client
+  (`HostTurn`: the one allocation kept across sessions, the idle retry after a 437, the release
+  on exit) and the wildcard-socket address guess (`LocalAddrResolver`). What changes:
+  - **STUN and TURN are the engine's**, for both roles: server-reflexive candidates from the
+    `stun:` servers, relay candidates from the `turn:` servers over UDP *and TCP* (the
+    rendezvous offers both), with TURN names resolved asynchronously instead of a blocking
+    lookup on the transport thread. A native viewer now gathers relay candidates too.
+  - **Every session ends in order**: a rebuild, `Transport` drop, `release_turn_allocations`
+    (SIGTERM/SIGINT, re-exec) shut the session's driver down, which deletes its TURN
+    allocations (Refresh with lifetime 0, RFC 8656 section 8) and waits up to 1 s for the
+    answers before closing its sockets. Each session allocates its own relay; with the
+    default port 0 every session binds fresh ports (a new 5-tuple), so the next Allocate is
+    not refused with 437. `release_turn_allocations` now ends the transports (both roles)
+    instead of leaving them running relay-less.
+  - **Addresses**: one socket per local address instead of one wildcard socket. A wildcard
+    `RMD_BIND` (the default) gathers on every interface's addresses, IPv4 and IPv6, chosen
+    again for each session (RFC 8828 Mode 1: a viewer often reaches the host over a VPN or a
+    second LAN), and never on loopback (RFC 8445 section 5.1.1.1; before, every IPv4 address
+    including 127.0.0.1). A concrete IP gathers on that address only; a non-zero port pins
+    every socket to it. The driver's interface monitor stays off: the host rebuilds the session
+    itself on a network change.
+  - Unchanged: mDNS stays off, ICE "failed" without end-of-candidates, SCTP's own congestion
+    control for the data channel, the signalling messages.
+  - Tests: the driver's tests run whole sessions on the driver's `MockRuntime` (virtual
+    clock, in-memory network): video and data both ways, the wildcard address selection, and
+    the TURN allocation advertised and released at each rebuild and on shutdown.
 - **WebRTC engine upgraded from rtci 0.2.1 to rtci 0.6.1** (by way of 0.4.1 and 0.5.0). No API
   change was needed in the transport. What 0.6.x changes for RMD:
   - The host's `control` data channel opens (and takes messages) once its

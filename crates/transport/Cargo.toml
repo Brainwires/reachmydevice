@@ -20,16 +20,20 @@ serde_json.workspace = true
 # Random SSRC generation for the video send track.
 rand = "0.9"
 
-# Enumerate local network interfaces to build multi-interface ICE host
-# candidates when the transport socket binds to the wildcard address.
-if-addrs = "0.13"
-
 # WebRTC via the sans-IO `rtci` engine (crates.io; MIT OR Apache-2.0), the
 # successor of the vendored `rtc` fork (ADR-0003). Everything we use
 # (peer_connection, rtp, media, interceptor, sansio, sdp, shared, stun, turn) is
 # re-exported from the top-level `rtci` crate. rtci needs Rust 1.89, hence this
 # crate's own `rust-version` above.
 rtci = "0.6.1"
+# rtci's shared driver: `PeerDriver` owns the UDP sockets (one per local address),
+# the datagram loop, the engine's timers and gathering (host addresses, and the
+# engine's own STUN / TURN over UDP and TCP), and releases TURN allocations on
+# shutdown. Default features: `peer` + `runtime-tokio` (the transport thread runs
+# it on a current-thread tokio runtime). Same release line as `rtci`.
+rtci-stream-driver = "0.6.1"
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }
+# `MockRuntime`: the driver loop on a virtual clock and an in-memory network.
+rtci-stream-driver = { version = "0.6.1", features = ["runtime-mock"] }

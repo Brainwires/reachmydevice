@@ -1,8 +1,9 @@
-//! ReachMyDevice transport — WebRTC over the sans-IO `rtc` fork (ADR-0003).
+//! ReachMyDevice transport — WebRTC over the sans-IO `rtci` engine (ADR-0003).
 //!
-//! The `rtc` `RTCPeerConnection` is `!Send` and `&mut self`-driven, so it lives
-//! on a dedicated OS thread running the sans-IO driver loop ([`driver`]). The
-//! rest of the app talks to it through this `Send` [`Transport`] handle:
+//! The `rtci` `RTCPeerConnection` is `&mut self`-driven, so it lives on a
+//! dedicated OS thread that runs `rtci-stream-driver`'s `PeerDriver` (sockets,
+//! timers, STUN/TURN gathering) on a current-thread tokio runtime ([`driver`]).
+//! The rest of the app talks to it through this `Send` [`Transport`] handle:
 //! commands go in over a channel, [`TransportEvent`]s come out over another.
 //!
 //! Signaling is transport-agnostic: the driver surfaces local SDP/ICE as
@@ -18,6 +19,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 pub mod driver;
 
@@ -78,7 +80,10 @@ pub struct TransportConfig {
     pub role: TransportRole,
     /// ICE servers (STUN + optional credentialed TURN). See [`IceServer`].
     pub ice_servers: Vec<IceServer>,
-    /// Local UDP bind address (use port 0 to let the OS choose).
+    /// Local UDP bind address. A wildcard IP (`0.0.0.0`, the default) gathers on
+    /// every interface's addresses, both families, loopback excluded; a concrete
+    /// IP gathers on that address only. Port 0 lets the OS choose a fresh port
+    /// per session; a non-zero port pins every socket to it.
     pub bind_addr: SocketAddr,
     /// Initial encoder bitrate target (bits/sec); GCC adjusts from here.
     pub video_bitrate_bps: u32,
@@ -130,35 +135,34 @@ pub(crate) enum DriverCmd {
     Data(Bytes),
     /// Signaling received from the peer.
     Signal(SignalMsg),
-    /// Request an ICE restart (host initiates renegotiation to recover the
-    /// connection after a network change).
+    /// Request a session rebuild (host only): a fresh peer connection and offer, to
+    /// recover the connection after a network change or a viewer switch.
     IceRestart,
-    /// Release the host's TURN allocation now (Refresh with lifetime 0) and ack on
-    /// the sender once done (or given up). The driver keeps running relay-less and
-    /// stops retrying the allocation: the process is about to exit or `exec`.
-    ReleaseTurn(mpsc::Sender<()>),
-    /// Tear down and exit the driver loop.
-    Shutdown,
+    /// End the session in order (the driver's shutdown: the engine's TURN
+    /// allocations are released, RFC 8656 section 8) and exit the driver loop,
+    /// then ack on the sender, if any.
+    Shutdown(Option<mpsc::Sender<()>>),
 }
 
-/// Command senders of every live host driver, so [`release_turn_allocations`] can
+/// Command senders of every live driver, so [`release_turn_allocations`] can
 /// reach them from anywhere in the process. Keyed by a per-driver id; a driver
 /// removes itself when its thread exits.
-static HOST_DRIVERS: Mutex<Vec<(u64, mpsc::Sender<DriverCmd>)>> = Mutex::new(Vec::new());
-/// Source of [`HOST_DRIVERS`] ids.
+static DRIVERS: Mutex<Vec<(u64, UnboundedSender<DriverCmd>)>> = Mutex::new(Vec::new());
+/// Source of [`DRIVERS`] ids.
 static NEXT_DRIVER_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Ask every live host transport driver to release its TURN allocation, and block
-/// until all of them confirm or `timeout` passes (best effort; never hangs longer).
+/// End every live transport in order and block until all of them confirm or
+/// `timeout` passes (best effort; never hangs longer).
 ///
-/// Call this before the process exits or `exec`s itself (no destructors run on an
-/// `exec`), so coturn drops the allocation now instead of holding it for its full
-/// lifetime. Otherwise the next process, which allocates from the same 5-tuple, is
-/// answered 437 (Allocation Mismatch) and runs relay-less. After the release a
-/// driver keeps running, just without a relay.
+/// Each driver shuts its peer connection down: the engine deletes its TURN
+/// allocations (a Refresh with lifetime 0, RFC 8656 section 8) and the driver
+/// waits up to 1 s for the answers before it closes its sockets. Call this before
+/// the process exits or `exec`s itself (no destructors run on an `exec`), so
+/// coturn drops the allocations now instead of holding them for their full
+/// lifetime. The transports are stopped afterwards: the process is about to go.
 pub fn release_turn_allocations(timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    let senders: Vec<mpsc::Sender<DriverCmd>> = match HOST_DRIVERS.lock() {
+    let senders: Vec<UnboundedSender<DriverCmd>> = match DRIVERS.lock() {
         Ok(drivers) => drivers.iter().map(|(_, tx)| tx.clone()).collect(),
         Err(poisoned) => poisoned
             .into_inner()
@@ -169,7 +173,7 @@ pub fn release_turn_allocations(timeout: Duration) {
     let (ack_tx, ack_rx) = mpsc::channel();
     let pending = senders
         .iter()
-        .filter(|tx| tx.send(DriverCmd::ReleaseTurn(ack_tx.clone())).is_ok())
+        .filter(|tx| tx.send(DriverCmd::Shutdown(Some(ack_tx.clone()))).is_ok())
         .count();
     drop(ack_tx);
     for _ in 0..pending {
@@ -181,19 +185,19 @@ pub fn release_turn_allocations(timeout: Duration) {
     }
 }
 
-/// Add a host driver's command sender to [`HOST_DRIVERS`]; returns its id.
-fn register_host_driver(tx: mpsc::Sender<DriverCmd>) -> u64 {
+/// Add a driver's command sender to [`DRIVERS`]; returns its id.
+fn register_driver(tx: UnboundedSender<DriverCmd>) -> u64 {
     let id = NEXT_DRIVER_ID.fetch_add(1, Ordering::Relaxed);
-    match HOST_DRIVERS.lock() {
+    match DRIVERS.lock() {
         Ok(mut drivers) => drivers.push((id, tx)),
         Err(poisoned) => poisoned.into_inner().push((id, tx)),
     }
     id
 }
 
-/// Remove a host driver from [`HOST_DRIVERS`] (its thread is exiting).
-fn unregister_host_driver(id: u64) {
-    match HOST_DRIVERS.lock() {
+/// Remove a driver from [`DRIVERS`] (its thread is exiting).
+fn unregister_driver(id: u64) {
+    match DRIVERS.lock() {
         Ok(mut drivers) => drivers.retain(|(i, _)| *i != id),
         Err(poisoned) => poisoned.into_inner().retain(|(i, _)| *i != id),
     }
@@ -206,7 +210,7 @@ fn unregister_host_driver(id: u64) {
 /// GCC bitrate. The event *consumer* side lives on a single [`Transport`].
 #[derive(Clone)]
 pub struct TransportSender {
-    cmd_tx: mpsc::Sender<DriverCmd>,
+    cmd_tx: UnboundedSender<DriverCmd>,
     bitrate_bps: Arc<AtomicU32>,
 }
 
@@ -230,7 +234,7 @@ impl TransportSender {
         let _ = self.cmd_tx.send(DriverCmd::Signal(msg));
     }
 
-    /// Request an ICE restart (host only) to recover the connection after a
+    /// Request a session rebuild (host only) to recover the connection after a
     /// network change. No-op on the viewer, which recovers via the host's offer.
     pub fn request_ice_restart(&self) {
         let _ = self.cmd_tx.send(DriverCmd::IceRestart);
@@ -257,14 +261,14 @@ pub struct Transport {
 impl Transport {
     /// Spawn the driver thread and return the owning handle.
     pub fn spawn(config: TransportConfig) -> anyhow::Result<Self> {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = unbounded_channel();
         let (event_tx, event_rx) = mpsc::channel();
         let bitrate_bps = Arc::new(AtomicU32::new(config.video_bitrate_bps));
         let driver_bitrate = bitrate_bps.clone();
-        // Host drivers hold a TURN allocation: register them so the process can
-        // release it before it exits or re-execs (see `release_turn_allocations`).
-        let registry_id =
-            (config.role == TransportRole::Host).then(|| register_host_driver(cmd_tx.clone()));
+        // Either role may hold TURN allocations (the engine gathers relay
+        // candidates from its ICE servers): register every driver so the process can
+        // release them before it exits or re-execs (see `release_turn_allocations`).
+        let registry_id = register_driver(cmd_tx.clone());
 
         let spawned = std::thread::Builder::new()
             .name("rmd-transport".into())
@@ -272,16 +276,12 @@ impl Transport {
                 if let Err(e) = driver::run(config, cmd_rx, event_tx, driver_bitrate) {
                     tracing::error!("transport driver exited with error: {e:?}");
                 }
-                if let Some(id) = registry_id {
-                    unregister_host_driver(id);
-                }
+                unregister_driver(registry_id);
             });
         let handle = match spawned {
             Ok(h) => h,
             Err(e) => {
-                if let Some(id) = registry_id {
-                    unregister_host_driver(id);
-                }
+                unregister_driver(registry_id);
                 return Err(e.into());
             }
         };
@@ -328,7 +328,7 @@ impl Transport {
         self.sender.feed_signal(msg);
     }
 
-    /// Request an ICE restart (host only) to recover after a network change.
+    /// Request a session rebuild (host only) to recover after a network change.
     pub fn request_ice_restart(&self) {
         self.sender.request_ice_restart();
     }
@@ -341,7 +341,7 @@ impl Transport {
 
 impl Drop for Transport {
     fn drop(&mut self) {
-        let _ = self.sender.cmd_tx.send(DriverCmd::Shutdown);
+        let _ = self.sender.cmd_tx.send(DriverCmd::Shutdown(None));
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
