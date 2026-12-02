@@ -83,7 +83,10 @@ jobs:
         run: |
           cargo build -p rmd-capture --example capture_smoke -p rmd-input --example input_smoke
           Xvfb :99 -screen 0 1280x720x24 >/tmp/xvfb.log 2>&1 &
-          sleep 2
+          # Wait until Xvfb listens (its socket exists) rather than a fixed sleep:
+          # a 2 s sleep lost the race once ("Connection reset by peer").
+          for _ in $(seq 1 60); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
+          [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb did not start"; cat /tmp/xvfb.log; exit 1; }
           DISPLAY=:99 cargo run -q -p rmd-capture --example capture_smoke
           DISPLAY=:99 cargo run -q -p rmd-input --example input_smoke
 
