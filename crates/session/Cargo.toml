@@ -70,9 +70,11 @@ futures = { workspace = true }
 # Blocking REST client for the rendezvous account/device API (account.rs). Kept
 # light: ureq is a small synchronous HTTP client; base64 is only for Basic auth.
 ureq = { version = "2", features = ["json", "tls"] }
-# The one rustls client configuration both of the above use (tls.rs): the ring
-# provider (the one already in the tree) plus our pure-Rust X25519MLKEM768 hybrid
-# group, offered first. Same features tokio-tungstenite and ureq already enable.
+# The one rustls client configuration both of the above use (tls.rs): the WebRTC
+# engine's rustls provider on ring (rtci-dtls, same version as rmd-transport's
+# rtci), which offers the pure-Rust X25519MLKEM768 hybrid first. rustls: the same
+# features tokio-tungstenite and ureq already enable.
+rtci-dtls = "0.6.5"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
 base64 = "0.22"

@@ -5796,6 +5796,7 @@ dependencies = [
  "rmd-protocol",
  "rmd-rendezvous",
  "rmd-transport",
+ "rtci-dtls",
  "rustls",
  "serde",
  "serde_json",
