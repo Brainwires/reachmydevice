@@ -33,8 +33,11 @@ use rmd_protocol::{KeyEvent, MouseButton, MouseMove, MouseScroll};
 use rmd_session::rendezvous::RendezvousClient;
 use rmd_session::{
     AccountClient, DeviceIdentity, DeviceInfo, FileEvent, SignalClient, Signaling, ViewerConfig,
-    ViewerSession, ViewerUpdate, identity::known_peers, pairing::generate_pairing_code,
-    pairing_client::pair_pake,
+    ViewerSession, ViewerUpdate,
+    identity::known_peers,
+    pairing::generate_pairing_code,
+    pairing_client::{PairingPolicy, pair_pake_with},
+    settings::{self as rmd_settings, SettingsStore},
 };
 use rmd_transport::IceServer;
 
@@ -161,8 +164,9 @@ enum Job {
     ThisDevice(Result<String, String>),
     /// A device was deleted — carries the removed device_id.
     Deleted(Result<String, String>),
-    /// Direct pairing finished — `(device_id, public_key_hex, name)` or an error.
-    Paired(Result<(String, String, String), String>),
+    /// Direct pairing finished — `(device_id, public_key_hex, name, post_quantum)`
+    /// or an error.
+    Paired(Result<(String, String, String, bool), String>),
 }
 
 /// The winit application: window/GPU (created on `resumed`), egui state, the app
@@ -200,6 +204,11 @@ struct App {
     /// True when we generated the code (and are showing it); false when entering one.
     pair_generated: bool,
     pair_status: Option<String>,
+    /// The `allow_classical_pairing` setting: also pair with a v1 (not
+    /// post-quantum) device. Off by default; persisted in `settings_path`.
+    allow_classical_pairing: bool,
+    /// This viewer's encrypted settings store (`<config_dir>/settings.enc`).
+    settings_path: PathBuf,
     bind_addr: String,
 
     // connecting / session
@@ -265,6 +274,11 @@ impl App {
             }
         };
         let this_device_id = identity.device_id();
+        let settings_path = config_dir.join("settings.enc");
+        // Post-quantum pairing is required unless the user turned this on.
+        let allow_classical_pairing = SettingsStore::load(&identity, &settings_path)
+            .map(|s| rmd_settings::allow_classical_pairing(&s))
+            .unwrap_or(false);
 
         let device_name = std::env::var("RMD_NAME").unwrap_or_else(|_| "rmd-viewer".into());
         let ice_servers: Vec<IceServer> = std::env::var("RMD_ICE")
@@ -303,6 +317,8 @@ impl App {
             pair_code: String::new(),
             pair_generated: false,
             pair_status: None,
+            allow_classical_pairing,
+            settings_path,
             bind_addr,
             selected_host: None,
             conn: ConnState::Establishing,
@@ -590,17 +606,26 @@ impl App {
                 self.info = Some("device removed".into());
             }
             Job::Deleted(Err(e)) => self.error = Some(e),
-            Job::Paired(Ok((device_id, public_key_hex, name))) => {
+            Job::Paired(Ok((device_id, public_key_hex, name, post_quantum))) => {
                 // Pin the newly-paired peer (TOFU); a later key change is refused.
-                match known_peers::trust_on_first_use(
+                // A classical (v1) pairing is marked as such in the pin.
+                match known_peers::trust_paired(
                     &self.known_peers_path,
                     &device_id,
                     &public_key_hex,
+                    post_quantum,
                 ) {
                     Ok(_) => {
-                        self.pair_status =
-                            Some(format!("✓ paired with {name} ({})", short(&device_id)));
-                        self.info = Some(format!("paired with {name}"));
+                        let kind = if post_quantum {
+                            "post-quantum"
+                        } else {
+                            "CLASSICAL, not post-quantum"
+                        };
+                        self.pair_status = Some(format!(
+                            "✓ paired with {name} ({}) — {kind}",
+                            short(&device_id)
+                        ));
+                        self.info = Some(format!("paired with {name} ({kind})"));
                     }
                     Err(e) => self.pair_status = Some(format!("paired, but pinning failed: {e}")),
                 }
@@ -633,6 +658,9 @@ impl App {
         let base = ws_base(&self.server_url);
         let identity = self.identity.clone();
         let name = self.device_name.clone();
+        let policy = PairingPolicy {
+            allow_classical: self.allow_classical_pairing,
+        };
         self.pair_status = Some("waiting for the other device…".into());
         self.spawn("pairing", move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -642,12 +670,38 @@ impl App {
                 Ok(rt) => rt,
                 Err(e) => return Job::Paired(Err(format!("runtime: {e}"))),
             };
-            let res = rt.block_on(pair_pake(&base, &code, &identity, &name));
+            let res = rt.block_on(pair_pake_with(&base, &code, &identity, &name, policy));
             Job::Paired(
-                res.map(|p| (p.device_id, hex::encode(p.public_key), p.name))
-                    .map_err(|e| e.to_string()),
+                res.map(|p| {
+                    (
+                        p.device_id,
+                        hex::encode(p.public_key),
+                        p.name,
+                        p.post_quantum,
+                    )
+                })
+                .map_err(|e| e.to_string()),
             )
         });
+    }
+
+    /// Persist the `allow_classical_pairing` setting in this viewer's encrypted
+    /// settings store.
+    fn set_allow_classical_pairing(&mut self, allow: bool) {
+        let path = self.settings_path.clone();
+        let res = (|| -> anyhow::Result<()> {
+            let _lock = rmd_settings::lock(&path)?;
+            let mut store = SettingsStore::load(&self.identity, &path)?;
+            store.set(
+                rmd_settings::KEY_ALLOW_CLASSICAL_PAIRING,
+                if allow { "true" } else { "false" },
+            );
+            store.save(&self.identity, &path)
+        })();
+        match res {
+            Ok(()) => self.allow_classical_pairing = allow,
+            Err(e) => self.pair_status = Some(format!("could not save the setting: {e}")),
+        }
     }
 
     /// The "Pair a device" screen: generate or enter a one-time code, then pair.
@@ -684,6 +738,23 @@ impl App {
                 ui.add_space(8.0);
                 ui.label("Share this code with the other device:");
                 ui.heading(&self.pair_code);
+            }
+
+            ui.add_space(8.0);
+            let mut allow = self.allow_classical_pairing;
+            if ui
+                .checkbox(
+                    &mut allow,
+                    "Allow classical pairing (older devices, not post-quantum)",
+                )
+                .on_hover_text(
+                    "Pairing is post-quantum (SPAKE2 + ML-KEM-768) and required by default. \
+                     Turn this on only to pair with a device running an older ReachMyDevice; \
+                     such a pairing is marked classical.",
+                )
+                .changed()
+            {
+                self.set_allow_classical_pairing(allow);
             }
 
             ui.add_space(12.0);
@@ -1087,6 +1158,16 @@ impl App {
                             );
                         });
                         ui.horizontal_wrapped(|ui| {
+                            if known_peers::is_classical(&self.known_peers_path, &d.device_id) {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(230, 170, 60),
+                                    "classical pairing (not post-quantum)",
+                                )
+                                .on_hover_text(
+                                    "Paired with the older v1 protocol. Pair again once both \
+                                     devices are updated to make it post-quantum.",
+                                );
+                            }
                             ui.weak("id");
                             ui.monospace(short(&d.device_id));
                             ui.weak("key");

@@ -43,6 +43,13 @@ zeroize = "1"
 # pairing ticket (terminal QR for headless hosts; the viewer renders an image).
 spake2 = "0.4"
 hkdf = "0.12"
+# Post-quantum pairing (protocol v2): ML-KEM-768 (FIPS 203),
+# RustCrypto, pure Rust; `zeroize` wipes the decapsulation key on drop. `rand_core`
+# 0.10 is the RNG trait generation ml-kem encapsulates with (fed from getrandom).
+# HMAC-SHA256 authenticates the pairing encapsulation key under the SPAKE2 output.
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
+rand_core_010 = { package = "rand_core", version = "0.10" }
+hmac = "0.12"
 qrcode = { version = "0.14", default-features = false }
 
 # Cross-platform clipboard (macOS NSPasteboard, Linux X11) for clipboard sync.
