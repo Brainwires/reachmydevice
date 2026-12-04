@@ -63,7 +63,8 @@ curl -X POST https://rmd.example.com/api/admin/registration \
 Leave `RMD_RZ_ADMIN_TOKEN` unset to disable the admin API entirely.
 
 ## Security posture (hardened defaults)
-- **TLS everywhere** via Caddy/ACME; port 80 is ACME/redirect only.
+- **TLS everywhere** via Caddy/ACME; port 80 is ACME/redirect only. The apps offer
+  the post-quantum hybrid X25519MLKEM768 first (see "Post-quantum TLS" below).
 - **Argon2** password hashing (bounded by a concurrency semaphore so an auth flood
   can't OOM a small box); device tokens stored only as SHA-256 hashes, with an
   expiry (`RMD_RZ_TOKEN_TTL`, default 90d) and rotation on re-registration.
@@ -100,6 +101,45 @@ run **only** the `rmd-rendezvous` container (bound to loopback, e.g.
 at the existing coturn (its `--static-auth-secret` **must equal** `RMD_TURN_SECRET`).
 Set `RMD_TRUSTED_PROXY_HEADER` to whatever that ingress sets (`cf-connecting-ip` for
 Cloudflare), and strip query strings from its access logs.
+
+### Post-quantum TLS
+The host and the native viewer offer the hybrid key exchange **X25519MLKEM768**
+first on every TLS connection (`crates/session/src/tls.rs`); browsers that run the web
+viewer offer it too in current releases. A connection is post-quantum only if the
+**server end** also has it, and the rendezvous itself speaks plain HTTP behind
+whatever terminates TLS, so that is where it is configured:
+
+- **Packaged Caddy** (`deploy/docker-compose.yml`, `caddy:2`): Caddy 2.10 and later
+  (Go 1.24's `crypto/tls`) enable X25519MLKEM768 by default. Nothing to set; make
+  sure the image is ≥ 2.10 (`docker compose pull caddy`). Do not pin `curves` in the
+  Caddyfile without it.
+- **nginx** (OpenSSL 3.5 or later):
+  `ssl_ecdh_curve X25519MLKEM768:X25519:prime256v1;` (with `ssl_protocols TLSv1.2
+  TLSv1.3;`; the hybrid is TLS 1.3 only). Older OpenSSL has no ML-KEM.
+- **Cloudflare in front** (proxied DNS or a tunnel): Cloudflare's edge negotiates
+  X25519MLKEM768 with clients that offer it. The hop from Cloudflare to the origin is
+  separate: with a **cloudflared tunnel**, use cloudflared **≥ 2026.5.0**, which prefers
+  X25519MLKEM768 by default (post-quantum has been its default since 2023.12);
+  `--post-quantum` / `TUNNEL_POST_QUANTUM=true` makes it **strict** (post-quantum only,
+  refuses a classical fallback), optional. A proxied origin reached over HTTPS without
+  a tunnel needs the origin server itself configured as above.
+- **coturn TLS (TURNS, 5349)**: coturn built with OpenSSL ≥ 3.5 negotiates
+  X25519MLKEM768 by default; with older OpenSSL set its groups/curves explicitly or
+  upgrade. The packaged coturn exposes no TLS at all (UDP/TCP 3478 only). TURN only
+  ever carries DTLS ciphertext, so TURNS protects metadata, not session content.
+
+Check from any machine with OpenSSL 3.5+:
+`openssl s_client -connect rmd.example.com:443 -groups X25519MLKEM768 </dev/null 2>&1 | grep -i group`
+should print `Negotiated TLS1.3 group: X25519MLKEM768`.
+
+**reachmy.dev, as deployed (verified 2026-12-04):** TLS terminates at Cloudflare's
+edge, which negotiates X25519MLKEM768; Cloudflare reaches the origin (`biscuits`)
+through a cloudflared tunnel, 2026.12.0, running strict post-quantum
+(`TUNNEL_POST_QUANTUM=true`; its log reports curve preferences
+`[X25519MLKEM768]`, all four connections over QUIC); the rendezvous container listens
+on `127.0.0.1:8090` in plain HTTP behind it. coturn 4.14.0 (OpenSSL 3.5.6) serves
+TURNS on 5349 and negotiates X25519MLKEM768. So the whole path browser / app →
+Cloudflare → tunnel → origin is post-quantum.
 
 ## Backups
 State is `rendezvous_data:/data/rmd.db` (SQLite). Snapshot the volume or
