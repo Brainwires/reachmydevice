@@ -15,8 +15,10 @@ SPAKE2 messages, `ek` and `ct`). The confirmation tags are computed from that ke
 The Hello carries `v: 2`; a peer without it (v1) is **refused** unless the
 `allow_classical_pairing` setting is on, in which case v1 runs and the pin is marked
 `classical`. (2) Every TLS client connection offers X25519MLKEM768 first, built in
-`rmd-session` (`tls.rs`) from ring's X25519 and the same ML-KEM-768. (3) Media DTLS
-picks up X25519MLKEM768 from the engine (rtci 0.6.5) without app configuration.
+`rmd-session` (`tls.rs`) on the WebRTC engine's rustls provider
+(`rtci_dtls::rustls_provider::ring_crypto_provider`: ring plus the pure-Rust
+X25519MLKEM768, KAT-tested in rtci). (3) Media DTLS picks up DTLS 1.3 with
+X25519MLKEM768 from the engine (rtci 0.6.5) without app configuration.
 **Context.** The adversary is "harvest now, decrypt later". The pairing key is the
 long-lived trust anchor and its SPAKE2 transcript crosses an untrusted relay. The
 other key agreements in the app layer: none (grep for x25519 / ecdh / Diffie-Hellman /
@@ -30,13 +32,19 @@ ciphertext a confirmation failure. Requiring v2 by default (pre-launch, no insta
 base to protect) keeps a relay from forcing a downgrade: stripping `v` only works
 against a user who turned on `allow_classical_pairing`. For TLS, rustls's ring
 provider has no post-quantum group and switching to aws-lc-rs would add a C/CMake
-crypto build to every target; `rustls-post-quantum` also needs aws-lc-rs. The hybrid
-is ~150 lines over two audited primitives, follows the draft's layout and is tested
-against rustls in both directions.
+crypto build to every target; `rustls-post-quantum` also needs aws-lc-rs. rtci 0.6.5
+ships the hybrid on ring for its own TLS (TURN over TLS) and DTLS 1.3, tested against
+the NIST ACVP vectors and other providers, so RMD takes that one group instead of
+keeping its own (the first version of this change carried a local copy). One rustls
+version in the tree. (3) needs no app setting: rtci offers DTLS 1.2-1.3 with the
+hybrid first; RMD's engine policy sets no version, suites or groups.
 **Consequences.** A new release cannot pair with an older one unless the setting is
 on. The pairing exchange gains 1184 + 1088 bytes (hex on the wire) and one round
 trip. The TLS ClientHello grows by ~1.2 KB. The rendezvous normally sits behind a
-TLS proxy, which must offer the group too (`docs/vps-deployment.md`).
+TLS proxy, which must offer the group too (`docs/vps-deployment.md`). rtci's stats
+report the DTLS version, not the group, so RMD's test asserts DTLS 1.3 and relies on
+the engine's tests for the group. A browser viewer's media is as post-quantum as the
+browser makes it.
 
 ## ADR-0001 — Language & workspace: Rust, single cargo workspace
 

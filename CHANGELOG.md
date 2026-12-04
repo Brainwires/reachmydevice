@@ -20,14 +20,21 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   (256-bit secret) and unchanged. A peer that leaves mid-exchange now ends the
   exchange with an error instead of a wait.
 - **Post-quantum TLS.** The rendezvous WebSocket, the pairing mailbox and the account
-  API now share one rustls client config that offers **X25519MLKEM768** first
-  (pure-Rust ML-KEM-768 + ring's X25519; rustls's ring provider has none), then
-  X25519 / P-256 / P-384. `docs/vps-deployment.md` gains "Post-quantum TLS": what the
+  API now share one rustls client config that offers **X25519MLKEM768** first, then
+  X25519 / P-256 / P-384: the WebRTC engine's rustls provider on ring
+  (`rtci_dtls::rustls_provider`, pure-Rust ML-KEM-768 + ring's X25519; rustls's own
+  ring provider has no post-quantum group).
+- **Post-quantum media between native endpoints.** WebRTC engine upgraded from rtci
+  0.6.1 to **0.6.5**, whose ring backend adds X25519MLKEM768 to DTLS 1.3 (and to TURN
+  over TLS). Host ↔ native viewer sessions negotiate DTLS 1.3 with the hybrid group by
+  default, with no RMD setting; a new driver test asserts both sides report DTLS 1.3
+  (`FEFC`). The browser viewer's DTLS is the browser's and is not claimed. `docs/vps-deployment.md` gains "Post-quantum TLS": what the
   TLS proxy (Caddy ≥ 2.10, nginx + OpenSSL 3.5, Cloudflare + cloudflared ≥ 2026.5.0)
   and coturn TURNS (OpenSSL ≥ 3.5) need, and the state of reachmy.dev.
 - New dependencies, all pure Rust and MIT/Apache: `ml-kem` 0.3.4 (`zeroize`), `hmac`
-  0.12, `rand_core` 0.10; `rustls` and `webpki-roots` become direct dependencies (same
-  versions as before); `rcgen` for a test only.
+  0.12, `rand_core` 0.10; `rtci-dtls` (same 0.6.5 as the engine), `rustls` and
+  `webpki-roots` become direct dependencies of `rmd-session` (same versions as before);
+  `rcgen` for a test only.
 
 ### Changed
 - **The transport runs on rtci's shared driver, `rtci-stream-driver`'s `PeerDriver`**

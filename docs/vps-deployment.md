@@ -104,7 +104,8 @@ Cloudflare), and strip query strings from its access logs.
 
 ### Post-quantum TLS
 The host and the native viewer offer the hybrid key exchange **X25519MLKEM768**
-first on every TLS connection (`crates/session/src/tls.rs`); browsers that run the web
+first on every TLS connection (`crates/session/src/tls.rs`; the engine's TURN over TLS
+too); browsers that run the web
 viewer offer it too in current releases. A connection is post-quantum only if the
 **server end** also has it, and the rendezvous itself speaks plain HTTP behind
 whatever terminates TLS, so that is where it is configured:
