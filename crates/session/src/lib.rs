@@ -25,6 +25,7 @@ pub mod power;
 pub mod rendezvous;
 pub mod settings;
 pub mod signal;
+pub mod tls;
 pub mod viewer;
 
 pub use account::{AccountClient, DeviceInfo};

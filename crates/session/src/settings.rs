@@ -46,6 +46,22 @@ pub const KEY_SCREENCAST_RESTORE_TOKEN: &str = "screencast_restore_token";
 /// survives with no physical display). Ignored on X11/macOS. Default `monitor`.
 pub const KEY_CAPTURE_SOURCE: &str = "capture_source";
 
+/// Direct pairing: also pair with a device that speaks only the classical v1
+/// protocol (SPAKE2 alone, not post-quantum). Off by default: such a device is
+/// refused, and a pairing made with it on is marked classical. Read with
+/// [`allow_classical_pairing`]; `true`/`1`/`yes`/`on` turn it on.
+pub const KEY_ALLOW_CLASSICAL_PAIRING: &str = "allow_classical_pairing";
+
+/// Whether [`KEY_ALLOW_CLASSICAL_PAIRING`] is on in `store` (default off).
+pub fn allow_classical_pairing(store: &SettingsStore) -> bool {
+    store.get(KEY_ALLOW_CLASSICAL_PAIRING).is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
+}
+
 /// In-memory view of the settings, persisted as one encrypted blob.
 #[derive(Default)]
 pub struct SettingsStore {
@@ -219,6 +235,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let mut s = SettingsStore::default();
+        assert!(
+            !allow_classical_pairing(&s),
+            "classical pairing is off by default"
+        );
+        s.set(KEY_ALLOW_CLASSICAL_PAIRING, "true");
+        assert!(allow_classical_pairing(&s));
+        s.set(KEY_ALLOW_CLASSICAL_PAIRING, "false");
+        assert!(!allow_classical_pairing(&s));
+        s.remove(KEY_ALLOW_CLASSICAL_PAIRING);
         s.set(KEY_TOKEN, "tok-123");
         s.set(KEY_PASSWORD, "taco");
         s.save(&id, &path).unwrap();

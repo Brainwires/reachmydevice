@@ -752,6 +752,22 @@ fn handle_command(
             }
         }
         DriverCmd::Shutdown(done) => return CommandOutcome::Shutdown(done),
+        #[cfg(test)]
+        DriverCmd::TlsVersion(reply) => {
+            use rtci::statistics::StatsSelector;
+            use rtci::statistics::report::RTCStatsReportEntry;
+            let report = driver.pc_mut().get_stats(now, StatsSelector::None);
+            let version = report
+                .iter()
+                .find_map(|entry| match entry {
+                    RTCStatsReportEntry::Transport(t) if !t.tls_version.is_empty() => {
+                        Some(t.tls_version.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let _ = reply.send(version);
+        }
     }
     CommandOutcome::Continue
 }

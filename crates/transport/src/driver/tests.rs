@@ -338,6 +338,72 @@ fn host_and_viewer_carry_video_and_data_on_virtual_time() {
     assert_eq!(ended, (true, true), "both shut down and confirm");
 }
 
+/// The negotiated DTLS version of `peer`'s transport, as its stats report it.
+async fn tls_version(runtime: &MockRuntime, peer: &Peer) -> String {
+    let (tx, rx) = mpsc::channel();
+    let _ = peer.cmd.send(DriverCmd::TlsVersion(tx));
+    for _ in 0..100 {
+        if let Ok(version) = rx.try_recv() {
+            return version;
+        }
+        tick(runtime).await;
+    }
+    String::new()
+}
+
+/// Host and native viewer negotiate DTLS 1.3 by default (rtci 0.6.5 offers
+/// 1.2-1.3 and RMD sets no version), which is where the engine's ring backend
+/// offers the post-quantum hybrid X25519MLKEM768 first. rtci's stats report the
+/// version ("FEFC") but not the key exchange group, so the group is covered by
+/// the engine's own tests (and rmd-session's tls.rs tests of the same group).
+#[test]
+fn host_and_viewer_negotiate_dtls_1_3() {
+    let runtime = MockRuntime::new();
+    runtime.net().set_links(
+        HOST_IP,
+        VIEWER_IP,
+        LinkConfig::new().with_delay(Duration::from_millis(10)),
+    );
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        vec![],
+    );
+    let (viewer, viewer_loop) = peer(
+        &runtime,
+        TransportRole::Viewer,
+        SocketAddr::new(VIEWER_IP, 0),
+        vec![],
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        for _ in 0..2_000 {
+            bridge.pump(&host, Some(&viewer));
+            if bridge.connected() {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let versions = (
+            tls_version(&runtime, &host).await,
+            tls_version(&runtime, &viewer).await,
+        );
+        let host_done = shut_down(&host);
+        let viewer_done = shut_down(&viewer);
+        confirmed(&runtime, &host_done, 1_000).await;
+        confirmed(&runtime, &viewer_done, 1_000).await;
+        (bridge.connected(), versions)
+    };
+    let ((connected, (host_version, viewer_version)), host_result, viewer_result) =
+        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    host_result.expect("host loop");
+    viewer_result.expect("viewer loop");
+    assert!(connected, "both peers connect");
+    assert_eq!(host_version, "FEFC", "host negotiated DTLS 1.3");
+    assert_eq!(viewer_version, "FEFC", "viewer negotiated DTLS 1.3");
+}
+
 /// A wildcard bind offers a host candidate on every interface's address, the
 /// pinned port on each, and none on loopback (RFC 8445 section 5.1.1.1).
 #[test]

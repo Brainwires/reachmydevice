@@ -98,11 +98,67 @@ trust boundaries, the guarantees the design provides, and residual risks.
 ## Cryptography summary
 - **Transport:** DTLS 1.2+ with SRTP (media) and SCTP-over-DTLS (data channel) —
   keys negotiated per session, never shared with relays.
+- **Pairing:** SPAKE2 (Ed25519) + ML-KEM-768, HKDF-SHA256 over both secrets and the
+  transcript (protocol v2; see "Post-quantum"). **TLS (clients):** X25519MLKEM768
+  first, then X25519 / P-256 / P-384.
 - **Passwords:** Argon2id, pinned 64 MiB/t=3/p=1 (PHC). **Tokens:** random 256-bit,
   stored as SHA-256.
 - **Device identity:** ed25519, encrypted at rest (Argon2id + XChaCha20-Poly1305) when
   a passphrase is set. **SAS:** SHA-256 over the sorted key pair → 6 digits. **Identity
   proofs** (both directions) are ed25519 signatures bound to the session DTLS fingerprint.
+
+## Post-quantum
+
+The adversary here **records traffic today and decrypts it once a large quantum
+computer exists** ("harvest now, decrypt later"). Key agreement is what such an
+adversary breaks after the fact; signatures it would have to break *during* the
+session, so they are out of this section's reach.
+
+**Post-quantum (on by default):**
+- **Pairing anchors (SPAKE2 path).** SPAKE2 is a Diffie-Hellman over Ed25519, so a
+  recorded exchange would give up the pairing key. Pairing protocol v2 runs an
+  ML-KEM-768 (FIPS 203) exchange after SPAKE2: the initiator's encapsulation key is
+  HMAC'd under a key derived from the SPAKE2 output (the relay cannot swap it), the
+  responder runs the FIPS 203 section 7.2 modulus check before encapsulating, and the
+  pairing key is HKDF-SHA256 over `spake_key ‖ kem_shared_secret` with the sorted
+  identity keys and a hash of the whole transcript (both encapsulation key and
+  ciphertext) as info. The key holds while either SPAKE2 or ML-KEM-768 holds.
+  v2 is **required**: a v1 peer is refused unless `allow_classical_pairing` is on,
+  and a pairing made that way is marked *classical* in `known_peers` and in the
+  viewer's device list. See `crates/session/src/pairing.rs`, ADR-0008.
+- **QR seed-transfer.** The trust root is a 256-bit secret carried in the QR pixels,
+  a symmetric value: a quantum computer gains at most Grover's square root (128-bit
+  security). Post-quantum already; unchanged.
+- **TLS from the apps.** Every TLS connection the host and the native viewer open
+  (rendezvous signaling `wss://`, the pairing mailbox, the account API) offers the
+  hybrid group **X25519MLKEM768** first (`crates/session/src/tls.rs`, the WebRTC
+  engine's rustls provider on ring), falling back to X25519 with a server that lacks it. Whether the hybrid is negotiated depends on the
+  server end, which is normally the operator's TLS proxy (see
+  `docs/vps-deployment.md`, "Post-quantum TLS"). On reachmy.dev the public edge
+  (Cloudflare) and the tunnel to the origin both negotiate it.
+- **Media DTLS between native endpoints.** With rtci 0.6.5 the engine offers DTLS 1.3
+  by default and, on its ring backend, X25519MLKEM768 as the first DTLS 1.3 group, so a
+  host ↔ native viewer session negotiates DTLS 1.3 with the hybrid; RMD sets nothing
+  for it. The DTLS-SRTP keys (media) and the SCTP-over-DTLS keys (data channel, input,
+  clipboard, files) are then post-quantum. Tested: `host_and_viewer_negotiate_dtls_1_3`
+  (crates/transport) asserts both sides report DTLS 1.3 (`tlsVersion` `FEFC`); the
+  engine's stats do not name the group, which the engine's own tests and
+  `rmd-session`'s `tls.rs` tests (same group) cover. The engine's TURN-over-TLS uses
+  the same provider.
+
+**Not post-quantum:**
+- **Identity and proofs.** Device identities, the access proofs and the host's
+  identity proof are **ed25519** signatures. Forging one needs a quantum computer
+  *at the time of the session*; a recording does not help later. They stay classical
+  until a standard post-quantum signature is practical here.
+- **The browser web viewer's DTLS** is the browser's own; RMD does not configure it.
+  The host offers DTLS 1.3 with the hybrid first, but whether a browser session ends up
+  post-quantum depends on the browser accepting DTLS 1.3 and that group, which RMD
+  does not control and does not claim.
+- **TLS ends RMD does not run**: a self-hosted proxy without X25519MLKEM768, or coturn
+  TLS (TURNS) on OpenSSL older than 3.5, negotiates classical ECDHE. TURN carries
+  only DTLS ciphertext either way, so this affects metadata, not session content.
+- **Classical pairings** made with `allow_classical_pairing`, until re-paired.
 
 ## Non-goals / assumptions
 - Endpoints are not hardened against a fully compromised host OS (kernel-level malware

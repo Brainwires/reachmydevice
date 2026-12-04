@@ -2,6 +2,50 @@
 
 Each entry: decision, context, rationale, and consequences. Newest concerns first.
 
+## ADR-0008 — Post-quantum key agreement: hybrid pairing (v2, required) and TLS
+
+**Decision.** (1) Direct PAKE pairing becomes protocol v2: SPAKE2 then ML-KEM-768
+(RustCrypto `ml-kem` 0.3.4, pure Rust, `zeroize`). The initiator (the smaller identity
+key) sends a fresh encapsulation key HMAC-SHA256'd under
+HKDF(salt `rmd-pairing-v2-pq-ek-mac`, ikm spake_key, info sorted keys); the responder
+verifies the MAC, applies the FIPS 203 section 7.2 check, encapsulates and returns the
+ciphertext; the key is HKDF-SHA256(salt `rmd-pairing-v2-pq`, ikm `spake_key ‖
+kem_ss`, info sorted identity keys ‖ SHA-256 transcript of both identities, names,
+SPAKE2 messages, `ek` and `ct`). The confirmation tags are computed from that key.
+The Hello carries `v: 2`; a peer without it (v1) is **refused** unless the
+`allow_classical_pairing` setting is on, in which case v1 runs and the pin is marked
+`classical`. (2) Every TLS client connection offers X25519MLKEM768 first, built in
+`rmd-session` (`tls.rs`) on the WebRTC engine's rustls provider
+(`rtci_dtls::rustls_provider::ring_crypto_provider`: ring plus the pure-Rust
+X25519MLKEM768, KAT-tested in rtci). (3) Media DTLS picks up DTLS 1.3 with
+X25519MLKEM768 from the engine (rtci 0.6.5) without app configuration.
+**Context.** The adversary is "harvest now, decrypt later". The pairing key is the
+long-lived trust anchor and its SPAKE2 transcript crosses an untrusted relay. The
+other key agreements in the app layer: none (grep for x25519 / ecdh / Diffie-Hellman /
+`Ed25519Group`: only SPAKE2; the settings store and the identity file use symmetric
+keys derived by HKDF / Argon2id). ed25519 signatures stay classical: forging one needs
+a quantum computer during the session, not after it.
+**Rationale.** A hybrid keeps today's security if ML-KEM fails and adds post-quantum
+security if Ed25519 falls. MAC'ing the encapsulation key under the SPAKE2 output
+keeps the relay from substituting its own; binding the transcript makes a swapped
+ciphertext a confirmation failure. Requiring v2 by default (pre-launch, no installed
+base to protect) keeps a relay from forcing a downgrade: stripping `v` only works
+against a user who turned on `allow_classical_pairing`. For TLS, rustls's ring
+provider has no post-quantum group and switching to aws-lc-rs would add a C/CMake
+crypto build to every target; `rustls-post-quantum` also needs aws-lc-rs. rtci 0.6.5
+ships the hybrid on ring for its own TLS (TURN over TLS) and DTLS 1.3, tested against
+the NIST ACVP vectors and other providers, so RMD takes that one group instead of
+keeping its own (the first version of this change carried a local copy). One rustls
+version in the tree. (3) needs no app setting: rtci offers DTLS 1.2-1.3 with the
+hybrid first; RMD's engine policy sets no version, suites or groups.
+**Consequences.** A new release cannot pair with an older one unless the setting is
+on. The pairing exchange gains 1184 + 1088 bytes (hex on the wire) and one round
+trip. The TLS ClientHello grows by ~1.2 KB. The rendezvous normally sits behind a
+TLS proxy, which must offer the group too (`docs/vps-deployment.md`). rtci's stats
+report the DTLS version, not the group, so RMD's test asserts DTLS 1.3 and relies on
+the engine's tests for the group. A browser viewer's media is as post-quantum as the
+browser makes it.
+
 ## ADR-0001 — Language & workspace: Rust, single cargo workspace
 
 **Decision.** Host, viewer, and (later) rendezvous are Rust, in one workspace with shared crates

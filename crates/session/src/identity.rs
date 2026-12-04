@@ -697,24 +697,54 @@ impl DeviceIdentity {
 }
 
 /// A simple TOFU trust store (a `known_peers` file: `device_id public_key_hex`).
+///
+/// A line may carry a third token, [`CLASSICAL_MARK`], when the peer was paired
+/// with the classical (v1, not post-quantum) protocol under the
+/// `allow_classical_pairing` setting; see [`trust_paired`] and [`is_classical`].
 pub mod known_peers {
     use std::path::Path;
 
+    /// The third token of a line pinned by a classical (not post-quantum) pairing.
+    pub const CLASSICAL_MARK: &str = "classical";
+
+    /// `(device_id, public_key_hex, classical)` of one line.
+    fn parse(line: &str) -> Option<(&str, &str, bool)> {
+        let mut parts = line.split_whitespace();
+        let id = parts.next()?;
+        let key = parts.next()?;
+        let classical = parts.any(|t| t == CLASSICAL_MARK);
+        Some((id, key, classical))
+    }
+
+    fn find(path: &Path, device_id: &str) -> Option<(String, bool)> {
+        let content = std::fs::read_to_string(path).ok()?;
+        content.lines().find_map(|line| match parse(line) {
+            Some((id, key, classical)) if id == device_id => Some((key.to_string(), classical)),
+            _ => None,
+        })
+    }
+
     /// Look up a previously-trusted peer's public key.
     pub fn get(path: &Path, device_id: &str) -> Option<String> {
-        let content = std::fs::read_to_string(path).ok()?;
-        for line in content.lines() {
-            if let Some((id, key)) = line.split_once(' ') {
-                if id == device_id {
-                    return Some(key.trim().to_string());
-                }
-            }
-        }
-        None
+        find(path, device_id).map(|(key, _)| key)
+    }
+
+    /// Whether the peer was pinned by a classical (not post-quantum) pairing.
+    pub fn is_classical(path: &Path, device_id: &str) -> bool {
+        find(path, device_id).is_some_and(|(_, classical)| classical)
     }
 
     /// Remember a peer (appends). Returns whether it was newly added.
     pub fn add(path: &Path, device_id: &str, public_key_hex: &str) -> anyhow::Result<bool> {
+        add_line(path, device_id, public_key_hex, false)
+    }
+
+    fn add_line(
+        path: &Path,
+        device_id: &str,
+        public_key_hex: &str,
+        classical: bool,
+    ) -> anyhow::Result<bool> {
         if get(path, device_id).is_some() {
             return Ok(false);
         }
@@ -726,7 +756,11 @@ pub mod known_peers {
             .create(true)
             .append(true)
             .open(path)?;
-        writeln!(f, "{device_id} {public_key_hex}")?;
+        if classical {
+            writeln!(f, "{device_id} {public_key_hex} {CLASSICAL_MARK}")?;
+        } else {
+            writeln!(f, "{device_id} {public_key_hex}")?;
+        }
         Ok(true)
     }
 
@@ -743,6 +777,46 @@ pub mod known_peers {
                 "device {device_id} presented a DIFFERENT key than remembered — refusing (possible MITM)"
             ),
             None => add(path, device_id, public_key_hex),
+        }
+    }
+
+    /// Pin a peer learned from a direct pairing, recording whether the pairing was
+    /// post-quantum. As [`trust_on_first_use`] for the key; for a known, matching
+    /// peer the mark follows the latest pairing (a post-quantum re-pairing clears
+    /// a classical mark, a classical one sets it).
+    pub fn trust_paired(
+        path: &Path,
+        device_id: &str,
+        public_key_hex: &str,
+        post_quantum: bool,
+    ) -> anyhow::Result<bool> {
+        match find(path, device_id) {
+            Some((known, _)) if known != public_key_hex => anyhow::bail!(
+                "device {device_id} presented a DIFFERENT key than remembered — refusing (possible MITM)"
+            ),
+            Some((_, classical)) if classical != post_quantum => Ok(false),
+            Some(_) => {
+                let content = std::fs::read_to_string(path)?;
+                let mut out = String::with_capacity(content.len() + 16);
+                for line in content.lines() {
+                    match parse(line) {
+                        Some((id, key, _)) if id == device_id => {
+                            out.push_str(id);
+                            out.push(' ');
+                            out.push_str(key);
+                            if !post_quantum {
+                                out.push(' ');
+                                out.push_str(CLASSICAL_MARK);
+                            }
+                        }
+                        _ => out.push_str(line),
+                    }
+                    out.push('\n');
+                }
+                std::fs::write(path, out)?;
+                Ok(false)
+            }
+            None => add_line(path, device_id, public_key_hex, !post_quantum),
         }
     }
 }
@@ -1183,6 +1257,28 @@ mod tests {
         for d in [&dir, &legacy_dir, &headless_dir] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn paired_peers_record_whether_the_pairing_was_post_quantum() {
+        let dir = std::env::temp_dir().join(format!("or-tofu-pq-{}", std::process::id()));
+        let path = dir.join("known_peers");
+        let _ = std::fs::remove_file(&path);
+        // A post-quantum pairing: no mark.
+        assert!(known_peers::trust_paired(&path, "devA", "keyA", true).unwrap());
+        assert!(!known_peers::is_classical(&path, "devA"));
+        // A classical pairing (allow_classical_pairing): marked, key still readable.
+        assert!(known_peers::trust_paired(&path, "devB", "keyB", false).unwrap());
+        assert!(known_peers::is_classical(&path, "devB"));
+        assert_eq!(known_peers::get(&path, "devB").as_deref(), Some("keyB"));
+        assert!(!known_peers::trust_on_first_use(&path, "devB", "keyB").unwrap());
+        // Re-pairing devB post-quantum clears the mark; devA is untouched.
+        assert!(!known_peers::trust_paired(&path, "devB", "keyB", true).unwrap());
+        assert!(!known_peers::is_classical(&path, "devB"));
+        assert_eq!(known_peers::get(&path, "devA").as_deref(), Some("keyA"));
+        // A changed key is still refused.
+        assert!(known_peers::trust_paired(&path, "devB", "keyX", true).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

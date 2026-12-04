@@ -142,6 +142,11 @@ pub(crate) enum DriverCmd {
     /// allocations are released, RFC 8656 section 8) and exit the driver loop,
     /// then ack on the sender, if any.
     Shutdown(Option<mpsc::Sender<()>>),
+    /// Test only: report the transport stats' negotiated DTLS version
+    /// (`RTCTransportStats::tls_version`, hex: "FEFC" is DTLS 1.3, "FEFD" 1.2;
+    /// empty before the handshake).
+    #[cfg(test)]
+    TlsVersion(mpsc::Sender<String>),
 }
 
 /// Command senders of every live driver, so [`release_turn_allocations`] can

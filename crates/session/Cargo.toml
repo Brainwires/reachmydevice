@@ -43,6 +43,13 @@ zeroize = "1"
 # pairing ticket (terminal QR for headless hosts; the viewer renders an image).
 spake2 = "0.4"
 hkdf = "0.12"
+# Post-quantum pairing (protocol v2) and the TLS hybrid group: ML-KEM-768 (FIPS 203),
+# RustCrypto, pure Rust; `zeroize` wipes the decapsulation key on drop. `rand_core`
+# 0.10 is the RNG trait generation ml-kem encapsulates with (fed from getrandom).
+# HMAC-SHA256 authenticates the pairing encapsulation key under the SPAKE2 output.
+ml-kem = { version = "0.3.4", features = ["zeroize"] }
+rand_core_010 = { package = "rand_core", version = "0.10" }
+hmac = "0.12"
 qrcode = { version = "0.14", default-features = false }
 
 # Cross-platform clipboard (macOS NSPasteboard, Linux X11) for clipboard sync.
@@ -63,6 +70,13 @@ futures = { workspace = true }
 # Blocking REST client for the rendezvous account/device API (account.rs). Kept
 # light: ureq is a small synchronous HTTP client; base64 is only for Basic auth.
 ureq = { version = "2", features = ["json", "tls"] }
+# The one rustls client configuration both of the above use (tls.rs): the WebRTC
+# engine's rustls provider on ring (rtci-dtls, same version as rmd-transport's
+# rtci), which offers the pure-Rust X25519MLKEM768 hybrid first. rustls: the same
+# features tokio-tungstenite and ureq already enable.
+rtci-dtls = "0.6.5"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
 base64 = "0.22"
 
 # Advisory file locking (flock) for the settings load-modify-save critical
@@ -101,3 +115,5 @@ path = "examples/rzv_relay_check.rs"
 # Start the rendezvous server in-process for the end-to-end signaling test.
 rmd-rendezvous = { path = "../../apps/rendezvous" }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+# A self-signed certificate for the in-memory TLS handshake test (tls.rs).
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }

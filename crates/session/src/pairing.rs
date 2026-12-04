@@ -13,16 +13,53 @@
 //! lets the two sides detect a mismatch (wrong code / wrong seed) before trusting
 //! it. The key then authenticates the subsequent session and/or issues the
 //! minimal stored anchor for unattended reconnection.
+//!
+//! ## Post-quantum pairing (protocol v2)
+//!
+//! SPAKE2 is a Diffie-Hellman over Ed25519: a relay that records the exchange
+//! today could recover the key once a large quantum computer exists. Protocol v2
+//! (the default, and required unless `allow_classical_pairing` is set) makes the
+//! PAKE path hybrid:
+//!
+//! 1. SPAKE2 as before → `spake_key`.
+//! 2. The **initiator** (the smaller identity key, [`role_labels`]) sends a fresh
+//!    ML-KEM-768 encapsulation key, MAC'd with [`ek_mac`] under a key derived
+//!    from `spake_key` ([`ek_mac_key`]), so the relay cannot swap it.
+//! 3. The responder verifies the MAC, runs the FIPS 203 section 7.2 check on the
+//!    key ([`kem_encapsulate`]), encapsulates and returns the ciphertext.
+//! 4. Both derive the key with [`derive_key_v2`]: HKDF-SHA256 with salt
+//!    [`PAIR_TAG_V2`], ikm `spake_key ‖ kem_shared_secret`, info the sorted
+//!    identity keys ‖ [`transcript_hash`] (every message, `ek` and `ct` included).
+//!
+//! The pairing key, and so the confirmation tags, then hold unless *both* SPAKE2
+//! and ML-KEM-768 fall. The QR seed-transfer path needs no change: its secret is a
+//! 256-bit symmetric value carried in the QR pixels, which a quantum computer does
+//! not recover (Grover leaves 128-bit security).
 
 use hkdf::Hkdf;
-use sha2::Sha256;
+use hmac::{Hmac, Mac};
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{DecapsulationKey, EncapsulationKey, MlKem768, Seed};
+use sha2::{Digest, Sha256};
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Ticket format magic ("ReachMyDevice Pairing v1").
 const TICKET_MAGIC: &[u8; 4] = b"ORP1";
 /// Domain-separation tag for all pairing key derivations.
 const PAIR_TAG: &[u8] = b"rmd-pairing-v1";
+/// The salt of the v2 (post-quantum hybrid) pairing key.
+pub const PAIR_TAG_V2: &[u8] = b"rmd-pairing-v2-pq";
+/// The salt of the key that MACs the v2 encapsulation key.
+const EK_MAC_TAG: &[u8] = b"rmd-pairing-v2-pq-ek-mac";
+/// The domain tag that starts the v2 transcript hash.
+const TRANSCRIPT_TAG: &[u8] = b"rmd-pairing-v2-pq-transcript";
+/// The pairing protocol version this build speaks: 2, SPAKE2 + ML-KEM-768.
+pub const PAIRING_VERSION: u8 = 2;
+/// Length of an ML-KEM-768 encapsulation key (FIPS 203 Table 3).
+pub const ML_KEM_768_EK_LEN: usize = 1184;
+/// Length of an ML-KEM-768 ciphertext (FIPS 203 Table 3).
+pub const ML_KEM_768_CT_LEN: usize = 1088;
 
 /// A QR pairing ticket: everything a scanner needs to derive the shared key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,17 +272,223 @@ pub fn pake_start(code: &str) -> (PakeExchange, Vec<u8>) {
 /// Finish the SPAKE2 exchange with the peer's message, then bind the result to
 /// both identity keys → the shared pairing key. (SPAKE2 alone yields a key even
 /// on a wrong code; use [`confirmation`] to detect that before trusting it.)
+///
+/// This is the **classical** (v1) pairing key; v2 uses [`pake_finish_raw`] and
+/// [`derive_key_v2`].
 pub fn pake_finish(
     exchange: PakeExchange,
     peer_msg: &[u8],
     pubkey_a: &[u8; 32],
     pubkey_b: &[u8; 32],
 ) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-    let key = exchange
+    let key = pake_finish_raw(exchange, peer_msg)?;
+    Ok(kdf(&key, pubkey_a, pubkey_b))
+}
+
+/// Finish the SPAKE2 exchange and return its raw output (`spake_key`), the first
+/// input of the v2 key ([`derive_key_v2`]) and of [`ek_mac_key`].
+pub fn pake_finish_raw(
+    exchange: PakeExchange,
+    peer_msg: &[u8],
+) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    exchange
         .0
         .finish(peer_msg)
-        .map_err(|e| anyhow::anyhow!("PAKE failed: {e:?}"))?;
-    Ok(kdf(&key, pubkey_a, pubkey_b))
+        .map(Zeroizing::new)
+        .map_err(|e| anyhow::anyhow!("PAKE failed: {e:?}"))
+}
+
+/// The sorted identity keys, `min ‖ max` (both sides compute the same bytes).
+fn sorted_keys(pubkey_a: &[u8; 32], pubkey_b: &[u8; 32]) -> [u8; 64] {
+    let mut keys = [pubkey_a, pubkey_b];
+    keys.sort();
+    let mut out = [0u8; 64];
+    out[..32].copy_from_slice(keys[0]);
+    out[32..].copy_from_slice(keys[1]);
+    out
+}
+
+/// The key that MACs the initiator's encapsulation key:
+/// HKDF-SHA256(salt = `rmd-pairing-v2-pq-ek-mac`, ikm = `spake_key`, info = sorted
+/// identity keys). Only the holders of the SPAKE2 output (the two devices that know
+/// the code) have it, so the relay can neither forge nor swap the key.
+pub fn ek_mac_key(
+    spake_key: &[u8],
+    pubkey_a: &[u8; 32],
+    pubkey_b: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(Some(EK_MAC_TAG), spake_key);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&sorted_keys(pubkey_a, pubkey_b), okm.as_mut())
+        .expect("32 is a valid HKDF length");
+    okm
+}
+
+/// HMAC-SHA256 of the encapsulation key under [`ek_mac_key`].
+pub fn ek_mac(mac_key: &[u8; 32], ek: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key).expect("HMAC takes any key");
+    mac.update(ek);
+    mac.finalize().into_bytes().into()
+}
+
+/// Verify [`ek_mac`] in constant time.
+pub fn ek_mac_verify(mac_key: &[u8; 32], ek: &[u8], tag: &[u8]) -> bool {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(mac_key).expect("HMAC takes any key");
+    mac.update(ek);
+    mac.verify_slice(tag).is_ok()
+}
+
+/// `getrandom` (the crate's CSPRNG everywhere else) seen through the `rand_core`
+/// 0.10 traits ml-kem encapsulates and generates with. A failed OS generator is a
+/// panic, never a predictable key.
+pub(crate) struct OsRng010;
+
+impl rand_core_010::TryRng for OsRng010 {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        getrandom::getrandom(dst).expect("the OS random number generator failed");
+        Ok(())
+    }
+}
+
+impl rand_core_010::TryCryptoRng for OsRng010 {}
+
+/// The initiator's side of the v2 KEM: a fresh ML-KEM-768 key pair, held as its
+/// 64-byte seed `d ‖ z` (FIPS 203 section 7.1) and zeroized on drop.
+pub struct KemOffer {
+    seed: Zeroizing<[u8; 64]>,
+    ek: Vec<u8>,
+}
+
+impl KemOffer {
+    /// `ML-KEM.KeyGen` (FIPS 203 Algorithm 19) from a fresh OS seed.
+    pub fn generate() -> anyhow::Result<Self> {
+        let mut seed = Zeroizing::new([0u8; 64]);
+        getrandom::getrandom(seed.as_mut()).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
+        let dk = Self::expand(&seed);
+        let ek = dk.encapsulation_key().to_bytes().to_vec();
+        Ok(Self { seed, ek })
+    }
+
+    fn expand(seed: &[u8; 64]) -> DecapsulationKey<MlKem768> {
+        // The expanded key zeroizes itself on drop (`ml-kem/zeroize`).
+        DecapsulationKey::<MlKem768>::from_seed(Seed::from(*seed))
+    }
+
+    /// The encapsulation key (1184 bytes) to send to the responder.
+    pub fn encapsulation_key(&self) -> &[u8] {
+        &self.ek
+    }
+
+    /// `ML-KEM.Decaps` (FIPS 203 Algorithm 21) after the ciphertext length check
+    /// (section 7.3). A ciphertext made for another key gives an unrelated secret
+    /// (implicit rejection); the confirmation tags are the check.
+    pub fn decapsulate(&self, ct: &[u8]) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+        let ct: [u8; ML_KEM_768_CT_LEN] = ct
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("ML-KEM ciphertext must be {ML_KEM_768_CT_LEN} bytes"))?;
+        let dk = Self::expand(&self.seed);
+        let mut ss = dk.decapsulate(&ct.into());
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(ss.as_slice());
+        AsMut::<[u8]>::as_mut(&mut ss).zeroize();
+        Ok(out)
+    }
+}
+
+/// The FIPS 203 section 7.2 encapsulation key check: the type check (exactly 1184
+/// bytes) and the modulus check (`ByteEncode12(ByteDecode12(ek[0..1152]))` equals
+/// `ek[0..1152]`, i.e. every coefficient is below q = 3329).
+pub fn kem_check_encapsulation_key(ek: &[u8]) -> anyhow::Result<EncapsulationKey<MlKem768>> {
+    let ek: [u8; ML_KEM_768_EK_LEN] = ek.try_into().map_err(|_| {
+        anyhow::anyhow!("ML-KEM encapsulation key must be {ML_KEM_768_EK_LEN} bytes")
+    })?;
+    EncapsulationKey::<MlKem768>::new(&ek.into())
+        .map_err(|_| anyhow::anyhow!("ML-KEM encapsulation key failed the modulus check"))
+}
+
+/// The responder's side of the v2 KEM: check the initiator's encapsulation key
+/// ([`kem_check_encapsulation_key`]), then `ML-KEM.Encaps` (FIPS 203 Algorithm 20)
+/// with fresh randomness. Returns `(ciphertext, shared_secret)`.
+pub fn kem_encapsulate(ek: &[u8]) -> anyhow::Result<(Vec<u8>, Zeroizing<[u8; 32]>)> {
+    let ek = kem_check_encapsulation_key(ek)?;
+    let (ct, mut ss) = ek.encapsulate_with_rng(&mut OsRng010);
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(ss.as_slice());
+    AsMut::<[u8]>::as_mut(&mut ss).zeroize();
+    Ok((ct.to_vec(), out))
+}
+
+/// Everything both sides saw in a v2 exchange, in role order (the initiator is
+/// the smaller identity key). [`transcript_hash`] binds it into the key.
+pub struct TranscriptV2<'a> {
+    pub initiator_pubkey: &'a [u8; 32],
+    pub responder_pubkey: &'a [u8; 32],
+    pub initiator_name: &'a str,
+    pub responder_name: &'a str,
+    pub initiator_spake_msg: &'a [u8],
+    pub responder_spake_msg: &'a [u8],
+    pub ek: &'a [u8],
+    pub ct: &'a [u8],
+}
+
+/// SHA-256 over the domain tag, the protocol version and each transcript field,
+/// each length-prefixed (u32, big-endian) so no two transcripts encode alike.
+pub fn transcript_hash(t: &TranscriptV2<'_>) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(TRANSCRIPT_TAG);
+    h.update([PAIRING_VERSION]);
+    for field in [
+        &t.initiator_pubkey[..],
+        &t.responder_pubkey[..],
+        t.initiator_name.as_bytes(),
+        t.responder_name.as_bytes(),
+        t.initiator_spake_msg,
+        t.responder_spake_msg,
+        t.ek,
+        t.ct,
+    ] {
+        h.update((field.len() as u32).to_be_bytes());
+        h.update(field);
+    }
+    h.finalize().into()
+}
+
+/// The v2 (post-quantum hybrid) pairing key:
+/// HKDF-SHA256(salt = [`PAIR_TAG_V2`], ikm = `spake_key ‖ kem_shared_secret`,
+/// info = sorted identity keys ‖ `transcript_hash`). It stays secret while either
+/// SPAKE2 or ML-KEM-768 does.
+pub fn derive_key_v2(
+    spake_key: &[u8],
+    kem_shared_secret: &[u8; 32],
+    pubkey_a: &[u8; 32],
+    pubkey_b: &[u8; 32],
+    transcript_hash: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
+    let mut ikm = Zeroizing::new(Vec::with_capacity(spake_key.len() + 32));
+    ikm.extend_from_slice(spake_key);
+    ikm.extend_from_slice(kem_shared_secret);
+    let mut info = [0u8; 96];
+    info[..64].copy_from_slice(&sorted_keys(pubkey_a, pubkey_b));
+    info[64..].copy_from_slice(transcript_hash);
+    let hk = Hkdf::<Sha256>::new(Some(PAIR_TAG_V2), &ikm);
+    let mut okm = Zeroizing::new([0u8; 32]);
+    hk.expand(&info, okm.as_mut())
+        .expect("32 is a valid HKDF length");
+    okm
 }
 
 #[cfg(test)]
@@ -342,6 +585,225 @@ mod tests {
             &confirmation(&kc, a_role),
             &confirmation(&kd, a_role)
         ));
+    }
+
+    /// Stands in for the relay replacing the ciphertext: `(ek, ct) -> ct'`.
+    type CtTamper<'a> = &'a dyn Fn(&[u8], &[u8]) -> Vec<u8>;
+    type KeyPair = (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>);
+
+    /// One v2 exchange run with the primitives, both sides in memory. Returns
+    /// `(initiator_key, responder_key)`. `tamper_ct` lets a test stand in for a
+    /// relay that replaces the ciphertext on its way to the initiator.
+    fn v2_exchange(
+        code_a: &str,
+        code_b: &str,
+        tamper_ct: Option<CtTamper<'_>>,
+    ) -> anyhow::Result<KeyPair> {
+        let (pi, pr) = ([1u8; 32], [2u8; 32]); // initiator = smaller key
+        let (si, mi) = pake_start(code_a);
+        let (sr, mr) = pake_start(code_b);
+        let spake_i = pake_finish_raw(si, &mr)?;
+        let spake_r = pake_finish_raw(sr, &mi)?;
+
+        // Initiator: fresh ML-KEM key, MAC'd under the SPAKE2 output.
+        let offer = KemOffer::generate()?;
+        let ek = offer.encapsulation_key().to_vec();
+        let tag = ek_mac(&ek_mac_key(&spake_i, &pi, &pr), &ek);
+
+        // Responder: verify the MAC, check + encapsulate.
+        anyhow::ensure!(
+            ek_mac_verify(&ek_mac_key(&spake_r, &pr, &pi), &ek, &tag),
+            "ek MAC"
+        );
+        let (ct, ss_r) = kem_encapsulate(&ek)?;
+
+        // On the wire to the initiator (maybe replaced).
+        let ct_seen = match tamper_ct {
+            Some(f) => f(&ek, &ct),
+            None => ct.clone(),
+        };
+        let ss_i = offer.decapsulate(&ct_seen)?;
+
+        let t = |ct: &[u8]| {
+            transcript_hash(&TranscriptV2 {
+                initiator_pubkey: &pi,
+                responder_pubkey: &pr,
+                initiator_name: "a",
+                responder_name: "b",
+                initiator_spake_msg: &mi,
+                responder_spake_msg: &mr,
+                ek: &ek,
+                ct,
+            })
+        };
+        let ki = derive_key_v2(&spake_i, &ss_i, &pi, &pr, &t(&ct_seen));
+        let kr = derive_key_v2(&spake_r, &ss_r, &pr, &pi, &t(&ct));
+        Ok((ki, kr))
+    }
+
+    #[test]
+    fn v2_round_trip_agrees_and_confirms() {
+        let (ki, kr) = v2_exchange("7-crossbow", "7-crossbow", None).unwrap();
+        assert_eq!(*ki, *kr, "matching code must agree");
+        let (i_role, r_role) = role_labels(&[1u8; 32], &[2u8; 32]);
+        assert!(tags_equal(
+            &confirmation(&ki, i_role),
+            &confirmation(&kr, i_role)
+        ));
+        assert!(tags_equal(
+            &confirmation(&ki, r_role),
+            &confirmation(&kr, r_role)
+        ));
+    }
+
+    #[test]
+    fn v2_wrong_code_fails_at_the_ek_mac() {
+        // A mistyped code gives different SPAKE2 outputs, so the responder's MAC key
+        // differs and the encapsulation key is refused before any KEM work.
+        assert!(v2_exchange("7-crossbow", "7-crossbaw", None).is_err());
+    }
+
+    #[test]
+    fn ek_mac_detects_tampering() {
+        let (pa, pb) = ([1u8; 32], [2u8; 32]);
+        let (sa, ma) = pake_start("9-secret");
+        let (sb, mb) = pake_start("9-secret");
+        let ka = pake_finish_raw(sa, &mb).unwrap();
+        let kb = pake_finish_raw(sb, &ma).unwrap();
+        let offer = KemOffer::generate().unwrap();
+        let ek = offer.encapsulation_key().to_vec();
+        let tag = ek_mac(&ek_mac_key(&ka, &pa, &pb), &ek);
+        let mac_b = ek_mac_key(&kb, &pb, &pa);
+        assert!(ek_mac_verify(&mac_b, &ek, &tag), "untampered key verifies");
+
+        // One flipped bit in the key.
+        let mut flipped = ek.clone();
+        flipped[100] ^= 0x01;
+        assert!(!ek_mac_verify(&mac_b, &flipped, &tag));
+
+        // The relay swaps in its own key, MAC'd under a key it can make (a SPAKE2
+        // run of its own with a guessed code): refused.
+        let relay_offer = KemOffer::generate().unwrap();
+        let (sx, _mx) = pake_start("9-guess");
+        let kx = pake_finish_raw(sx, &ma).unwrap();
+        let relay_ek = relay_offer.encapsulation_key().to_vec();
+        let relay_tag = ek_mac(&ek_mac_key(&kx, &pa, &pb), &relay_ek);
+        assert!(!ek_mac_verify(&mac_b, &relay_ek, &relay_tag));
+        // ...and our tag on the relay's key fails too.
+        assert!(!ek_mac_verify(&mac_b, &relay_ek, &tag));
+        // A truncated tag fails.
+        assert!(!ek_mac_verify(&mac_b, &ek, &tag[..16]));
+    }
+
+    #[test]
+    fn ek_modulus_check_rejects_out_of_range_coefficients() {
+        let offer = KemOffer::generate().unwrap();
+        let ek = offer.encapsulation_key().to_vec();
+        assert_eq!(ek.len(), ML_KEM_768_EK_LEN);
+        assert!(kem_check_encapsulation_key(&ek).is_ok());
+        assert!(kem_encapsulate(&ek).is_ok());
+
+        // ByteDecode12 of ek[0..3] gives two coefficients; make the first 0xFFF
+        // (4095 >= q = 3329). The type check passes, the modulus check must not.
+        let mut bad = ek.clone();
+        bad[0] = 0xFF;
+        bad[1] |= 0x0F;
+        assert!(kem_check_encapsulation_key(&bad).is_err());
+        assert!(kem_encapsulate(&bad).is_err());
+
+        // Exactly q (3329 = 0xD01) is out of range as well.
+        let mut at_q = ek.clone();
+        at_q[0] = 0x01;
+        at_q[1] = (at_q[1] & 0xF0) | 0x0D;
+        assert!(kem_encapsulate(&at_q).is_err());
+
+        // The type check: wrong lengths.
+        assert!(kem_encapsulate(&ek[..ML_KEM_768_EK_LEN - 1]).is_err());
+        let mut long = ek.clone();
+        long.push(0);
+        assert!(kem_encapsulate(&long).is_err());
+        // And the ciphertext length check on the other side.
+        assert!(offer.decapsulate(&[0u8; ML_KEM_768_CT_LEN - 1]).is_err());
+    }
+
+    #[test]
+    fn swapped_ciphertext_breaks_the_confirmation() {
+        // The relay encapsulates its own secret to the (public) encapsulation key
+        // and hands the initiator that ciphertext instead of the responder's. It
+        // knows the KEM secret the initiator now holds, but the key still differs
+        // between the two devices (other KEM secret, other transcript), so the
+        // confirmation tags cannot match.
+        let swap = |ek: &[u8], _ct: &[u8]| -> Vec<u8> {
+            let (relay_ct, _relay_knows_this_secret) = kem_encapsulate(ek).unwrap();
+            relay_ct
+        };
+        let (ki, kr) = v2_exchange("5-same", "5-same", Some(&swap)).unwrap();
+        assert_ne!(*ki, *kr);
+        let (i_role, _) = role_labels(&[1u8; 32], &[2u8; 32]);
+        assert!(!tags_equal(
+            &confirmation(&ki, i_role),
+            &confirmation(&kr, i_role)
+        ));
+    }
+
+    #[test]
+    fn transcript_hash_binds_every_field() {
+        let base = TranscriptV2 {
+            initiator_pubkey: &[1u8; 32],
+            responder_pubkey: &[2u8; 32],
+            initiator_name: "a",
+            responder_name: "b",
+            initiator_spake_msg: b"mi",
+            responder_spake_msg: b"mr",
+            ek: b"ek",
+            ct: b"ct",
+        };
+        let h = transcript_hash(&base);
+        let other_ct = TranscriptV2 { ct: b"cu", ..base };
+        assert_ne!(h, transcript_hash(&other_ct));
+        let other_ek = TranscriptV2 { ek: b"el", ..base };
+        assert_ne!(h, transcript_hash(&other_ek));
+        let other_name = TranscriptV2 {
+            responder_name: "c",
+            ..base
+        };
+        assert_ne!(h, transcript_hash(&other_name));
+        // Length prefixes: moving a byte between adjacent fields changes the hash.
+        let shifted = TranscriptV2 {
+            ek: b"ekc",
+            ct: b"t",
+            ..base
+        };
+        assert_ne!(h, transcript_hash(&shifted));
+    }
+
+    #[test]
+    fn v2_key_is_hkdf_of_both_secrets() {
+        let spake = [7u8; 32];
+        let ss = [9u8; 32];
+        let (pa, pb) = ([3u8; 32], [4u8; 32]);
+        let th = [5u8; 32];
+        let key = derive_key_v2(&spake, &ss, &pb, &pa, &th);
+
+        // Recompute from the definition: HKDF-SHA256(salt = "rmd-pairing-v2-pq",
+        // ikm = spake_key ‖ kem_ss, info = sorted keys ‖ transcript hash).
+        let mut ikm = spake.to_vec();
+        ikm.extend_from_slice(&ss);
+        let mut info = pa.to_vec();
+        info.extend_from_slice(&pb);
+        info.extend_from_slice(&th);
+        let mut expected = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(b"rmd-pairing-v2-pq"), &ikm)
+            .expand(&info, &mut expected)
+            .unwrap();
+        assert_eq!(*key, expected);
+
+        // Each secret on its own changes the key: neither input is dropped.
+        assert_ne!(*key, *derive_key_v2(&spake, &[10u8; 32], &pa, &pb, &th));
+        assert_ne!(*key, *derive_key_v2(&[8u8; 32], &ss, &pa, &pb, &th));
+        assert_ne!(*key, *derive_key_v2(&spake, &ss, &pa, &pb, &[6u8; 32]));
+        // And it is not the classical key of the same SPAKE2 output.
+        assert_ne!(*key, *kdf(&spake, &pa, &pb));
     }
 
     #[test]
