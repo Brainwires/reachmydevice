@@ -480,7 +480,9 @@ pub fn derive_key_v2(
 ) -> Zeroizing<[u8; 32]> {
     let mut ikm = Zeroizing::new(Vec::with_capacity(spake_key.len() + 32));
     ikm.extend_from_slice(spake_key);
-    ikm.extend_from_slice(kem_shared_secret);
+    // MUTANT: the KEM secret is dropped from the key (must fail
+    // pairing::tests::v2_key_is_hkdf_of_both_secrets).
+    let _ = kem_shared_secret;
     let mut info = [0u8; 96];
     info[..64].copy_from_slice(&sorted_keys(pubkey_a, pubkey_b));
     info[64..].copy_from_slice(transcript_hash);
