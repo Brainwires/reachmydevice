@@ -257,8 +257,17 @@ async fn run(
         // resolver can't hang the loop indefinitely (see CONNECT_TIMEOUT); a timeout
         // is treated as a connect failure so it counts toward the watchdog.
         let url = format!("{ws_url}?token={token}");
-        let attempt =
-            tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&url)).await;
+        // TLS: the app's client config (X25519MLKEM768 offered first; tls.rs).
+        let attempt = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            tokio_tungstenite::connect_async_tls_with_config(
+                &url,
+                None,
+                false,
+                Some(crate::tls::ws_connector()),
+            ),
+        )
+        .await;
         let ws = match attempt {
             Ok(Ok((ws, _resp))) => ws,
             failed => {

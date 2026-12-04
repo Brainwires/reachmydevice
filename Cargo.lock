@@ -5788,6 +5788,7 @@ dependencies = [
  "ml-kem",
  "qrcode",
  "rand_core 0.10.1",
+ "rcgen",
  "rmd-capture",
  "rmd-codec",
  "rmd-input",
@@ -5795,6 +5796,7 @@ dependencies = [
  "rmd-protocol",
  "rmd-rendezvous",
  "rmd-transport",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -5804,6 +5806,7 @@ dependencies = [
  "tokio-tungstenite",
  "tracing",
  "ureq",
+ "webpki-roots 0.26.11",
  "zeroize",
 ]
 

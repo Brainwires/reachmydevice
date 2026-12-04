@@ -100,7 +100,13 @@ pub async fn pair_pake_with(
         relay_ws_base.trim_end_matches('/'),
         channel
     );
-    let (ws, _) = tokio_tungstenite::connect_async(&url).await?;
+    let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        &url,
+        None,
+        false,
+        Some(crate::tls::ws_connector()),
+    )
+    .await?;
     let (mut sink, mut stream) = ws.split();
 
     // Send one of our PairMsgs, relay-wrapped.

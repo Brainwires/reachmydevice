@@ -84,7 +84,9 @@ impl AccountClient {
     pub fn new(base_url: &str) -> Self {
         Self {
             base: base_url.trim_end_matches('/').to_string(),
+            // TLS: the app's client config (X25519MLKEM768 offered first; tls.rs).
             agent: ureq::AgentBuilder::new()
+                .tls_config(crate::tls::client_config())
                 .timeout_connect(std::time::Duration::from_secs(10))
                 .timeout(std::time::Duration::from_secs(20))
                 .build(),
