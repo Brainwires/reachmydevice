@@ -4,6 +4,11 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-04
+
+Post-quantum, on by default. **Breaking for pairing:** a device on 0.8.x pairs over a
+code only with `allow_classical_pairing` turned on (see Security). QR pairing is unchanged.
+
 ### Security
 - **Post-quantum pairing, on by default and required.** PAKE pairing is now protocol
   v2: after SPAKE2 the initiator (smaller identity key) sends a fresh ML-KEM-768
