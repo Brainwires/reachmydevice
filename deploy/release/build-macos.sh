@@ -9,8 +9,16 @@
 #   - SHA256SUMS + a .minisig for every artifact
 # then creates/updates the GitHub Release v<version> and uploads them.
 #
-# Artifacts are UNSIGNED (no Apple Developer ID). First launch: right-click ->
-# Open, or `xattr -dr com.apple.quarantine "/Applications/ReachMyDevice Viewer.app"`.
+# Apple code signing: every binary, the .app and the .dmg are signed with a
+# "Developer ID Application" identity from the keychain (hardened runtime, secure
+# timestamp, a stable identifier per program), so macOS keeps a user's Local Network,
+# Accessibility and Screen Recording grants across upgrades (an ad-hoc signature
+# changes every build, and macOS then treats each release as a new app).
+#   RMD_CODESIGN_IDENTITY  the identity (default: the first "Developer ID Application")
+#   RMD_NO_CODESIGN=1      skip Apple signing (artifacts ad-hoc signed, as before)
+#   RMD_NOTARY_PROFILE     a notarytool keychain profile (`xcrun notarytool
+#                          store-credentials <name>`); when set, the .dmg and the
+#                          binaries are notarized and the .dmg stapled
 #
 # Usage:
 #   deploy/release/build-macos.sh [VERSION]
@@ -57,6 +65,27 @@ rustup target add "$TARGET" >/dev/null 2>&1 || true
 PKGARGS=(); for b in "${BINS[@]}"; do PKGARGS+=(-p "$b"); done
 cargo build --release --target "$TARGET" "${PKGARGS[@]}"
 BINDIR="target/$TARGET/release"
+
+# --- 1b. Apple code signing -------------------------------------------------
+CODESIGN_ID=""
+if [[ -z "${RMD_NO_CODESIGN:-}" ]]; then
+  CODESIGN_ID="${RMD_CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+    | sed -nE 's/.*"(Developer ID Application: [^"]+)".*/\1/p' | head -1)}"
+  [[ -n "$CODESIGN_ID" ]] || warn "no Developer ID Application identity — artifacts stay ad-hoc signed"
+fi
+# apple_sign <path> <identifier> [entitlements]
+apple_sign() {
+  [[ -n "$CODESIGN_ID" ]] || return 0
+  local args=(--force --options runtime --timestamp --identifier "$2" --sign "$CODESIGN_ID")
+  [[ -n "${3:-}" ]] && args+=(--entitlements "$3")
+  codesign "${args[@]}" "$1" || die "codesign failed: $1"
+  codesign --verify --strict --verbose=1 "$1" || die "signature does not verify: $1"
+}
+if [[ -n "$CODESIGN_ID" ]]; then
+  log "Signing with: $CODESIGN_ID"
+  apple_sign "$BINDIR/rmdd" dev.reachmy.rmdd "$REL_DIR/rmdd.entitlements"
+  apple_sign "$BINDIR/rmd" dev.reachmy.rmd
+fi
 
 # --- 2. Raw binaries -------------------------------------------------------
 for b in "${BINS[@]}"; do
@@ -108,6 +137,8 @@ cat > "$APPDIR/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# The bundle signature seals Info.plist and the executable (re-signed as the bundle).
+apple_sign "$APPDIR" dev.reachmy.viewer
 
 # --- 5. DMG ----------------------------------------------------------------
 DMGROOT="$(mktemp -d)"
@@ -118,6 +149,25 @@ log "Building DMG"
 hdiutil create -volname "ReachMyDevice $VERSION" -srcfolder "$DMGROOT" \
   -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$DMGROOT" "$(dirname "$APPDIR")"
+apple_sign "$DMG" "dev.reachmy.viewer.dmg"
+
+# --- 5b. Notarization (optional) ---------------------------------------------
+if [[ -n "$CODESIGN_ID" && -n "${RMD_NOTARY_PROFILE:-}" ]]; then
+  log "Notarizing the .dmg"
+  xcrun notarytool submit "$DMG" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \
+    || die "notarization of the .dmg failed"
+  xcrun stapler staple "$DMG" || die "stapling the .dmg failed"
+  # A bare binary cannot be stapled; notarizing it lets Gatekeeper's online check pass.
+  NZIP="$(mktemp -d)/rmd-binaries.zip"
+  ditto -c -k --keepParent "$BINDIR/rmdd" "$NZIP"
+  ditto -c -k "$BINDIR/rmd" "$NZIP.rmd.zip"
+  xcrun notarytool submit "$NZIP" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \
+    || die "notarization of rmdd failed"
+  xcrun notarytool submit "$NZIP.rmd.zip" --keychain-profile "$RMD_NOTARY_PROFILE" --wait \
+    || die "notarization of rmd failed"
+elif [[ -n "$CODESIGN_ID" ]]; then
+  warn "RMD_NOTARY_PROFILE not set — signed but not notarized (a downloaded .dmg still meets Gatekeeper's warning)"
+fi
 
 # --- 6. Optional SBOM ------------------------------------------------------
 if command -v cargo-cyclonedx >/dev/null 2>&1; then
