@@ -164,9 +164,10 @@ enum Job {
     ThisDevice(Result<String, String>),
     /// A device was deleted — carries the removed device_id.
     Deleted(Result<String, String>),
-    /// Direct pairing finished — `(device_id, public_key_hex, name, post_quantum)`
-    /// or an error.
-    Paired(Result<(String, String, String, bool), String>),
+    /// Direct pairing finished — `(device_id, public_key_hex, name, post_quantum,
+    /// kem)` (`kem` the ML-KEM parameter set's name; `None` for a classical
+    /// pairing) or an error.
+    Paired(Result<(String, String, String, bool, Option<&'static str>), String>),
 }
 
 /// The winit application: window/GPU (created on `resumed`), egui state, the app
@@ -606,20 +607,22 @@ impl App {
                 self.info = Some("device removed".into());
             }
             Job::Deleted(Err(e)) => self.error = Some(e),
-            Job::Paired(Ok((device_id, public_key_hex, name, post_quantum))) => {
+            Job::Paired(Ok((device_id, public_key_hex, name, post_quantum, kem))) => {
                 // Pin the newly-paired peer (TOFU); a later key change is refused.
-                // A classical (v1) pairing is marked as such in the pin.
+                // A classical (v1) pairing is marked as such in the pin; a
+                // post-quantum one records its KEM (ML-KEM-768 / ML-KEM-1024).
                 match known_peers::trust_paired(
                     &self.known_peers_path,
                     &device_id,
                     &public_key_hex,
                     post_quantum,
+                    kem,
                 ) {
                     Ok(_) => {
-                        let kind = if post_quantum {
-                            "post-quantum"
-                        } else {
-                            "CLASSICAL, not post-quantum"
+                        let kind = match (post_quantum, kem) {
+                            (true, Some(kem)) => format!("post-quantum, {kem}"),
+                            (true, None) => "post-quantum".to_string(),
+                            (false, _) => "CLASSICAL, not post-quantum".to_string(),
                         };
                         self.pair_status = Some(format!(
                             "✓ paired with {name} ({}) — {kind}",
@@ -678,6 +681,7 @@ impl App {
                         hex::encode(p.public_key),
                         p.name,
                         p.post_quantum,
+                        p.kem.map(|k| k.name()),
                     )
                 })
                 .map_err(|e| e.to_string()),
@@ -748,7 +752,8 @@ impl App {
                     "Allow classical pairing (older devices, not post-quantum)",
                 )
                 .on_hover_text(
-                    "Pairing is post-quantum (SPAKE2 + ML-KEM-768) and required by default. \
+                    "Pairing is post-quantum (SPAKE2 + ML-KEM-1024, or ML-KEM-768 with a \
+                     0.9 device) and required by default. \
                      Turn this on only to pair with a device running an older ReachMyDevice; \
                      such a pairing is marked classical.",
                 )
@@ -1167,6 +1172,12 @@ impl App {
                                     "Paired with the older v1 protocol. Pair again once both \
                                      devices are updated to make it post-quantum.",
                                 );
+                            } else if let Some(kem) =
+                                known_peers::kem(&self.known_peers_path, &d.device_id)
+                            {
+                                ui.weak("paired")
+                                    .on_hover_text("The key exchange of this device's pairing");
+                                ui.monospace(kem);
                             }
                             ui.weak("id");
                             ui.monospace(short(&d.device_id));

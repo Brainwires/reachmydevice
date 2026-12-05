@@ -698,45 +698,95 @@ impl DeviceIdentity {
 
 /// A simple TOFU trust store (a `known_peers` file: `device_id public_key_hex`).
 ///
-/// A line may carry a third token, [`CLASSICAL_MARK`], when the peer was paired
-/// with the classical (v1, not post-quantum) protocol under the
-/// `allow_classical_pairing` setting; see [`trust_paired`] and [`is_classical`].
+/// A line may carry more tokens after the key:
+/// [`CLASSICAL_MARK`](known_peers::CLASSICAL_MARK) when the peer was paired with the
+/// classical (v1, not post-quantum) protocol under the `allow_classical_pairing`
+/// setting, or `kem=<name>` ([`KEM_PREFIX`](known_peers::KEM_PREFIX)) naming the
+/// ML-KEM parameter set of a post-quantum pairing (`ML-KEM-768` for v2,
+/// `ML-KEM-1024` for v3). See [`trust_paired`](known_peers::trust_paired),
+/// [`is_classical`](known_peers::is_classical) and [`kem`](known_peers::kem). A line
+/// pinned by TOFU, or by a 0.9.x pairing, has neither.
 pub mod known_peers {
     use std::path::Path;
 
     /// The third token of a line pinned by a classical (not post-quantum) pairing.
     pub const CLASSICAL_MARK: &str = "classical";
+    /// The prefix of the token naming a post-quantum pairing's KEM.
+    pub const KEM_PREFIX: &str = "kem=";
 
-    /// `(device_id, public_key_hex, classical)` of one line.
-    fn parse(line: &str) -> Option<(&str, &str, bool)> {
+    /// One parsed line.
+    struct Entry<'a> {
+        id: &'a str,
+        key: &'a str,
+        classical: bool,
+        kem: Option<&'a str>,
+    }
+
+    fn parse(line: &str) -> Option<Entry<'_>> {
         let mut parts = line.split_whitespace();
         let id = parts.next()?;
         let key = parts.next()?;
-        let classical = parts.any(|t| t == CLASSICAL_MARK);
-        Some((id, key, classical))
+        let (mut classical, mut kem) = (false, None);
+        for t in parts {
+            if t == CLASSICAL_MARK {
+                classical = true;
+            } else if let Some(name) = t.strip_prefix(KEM_PREFIX) {
+                kem = Some(name);
+            }
+        }
+        Some(Entry {
+            id,
+            key,
+            classical,
+            kem,
+        })
     }
 
-    fn find(path: &Path, device_id: &str) -> Option<(String, bool)> {
+    /// `(public_key_hex, classical, kem)` of a peer.
+    fn find(path: &Path, device_id: &str) -> Option<(String, bool, Option<String>)> {
         let content = std::fs::read_to_string(path).ok()?;
         content.lines().find_map(|line| match parse(line) {
-            Some((id, key, classical)) if id == device_id => Some((key.to_string(), classical)),
+            Some(e) if e.id == device_id => {
+                Some((e.key.to_string(), e.classical, e.kem.map(str::to_string)))
+            }
             _ => None,
         })
     }
 
     /// Look up a previously-trusted peer's public key.
     pub fn get(path: &Path, device_id: &str) -> Option<String> {
-        find(path, device_id).map(|(key, _)| key)
+        find(path, device_id).map(|(key, _, _)| key)
     }
 
     /// Whether the peer was pinned by a classical (not post-quantum) pairing.
     pub fn is_classical(path: &Path, device_id: &str) -> bool {
-        find(path, device_id).is_some_and(|(_, classical)| classical)
+        find(path, device_id).is_some_and(|(_, classical, _)| classical)
+    }
+
+    /// The ML-KEM parameter set that keyed the peer's post-quantum pairing
+    /// (`"ML-KEM-768"` or `"ML-KEM-1024"`), if the pin records one.
+    pub fn kem(path: &Path, device_id: &str) -> Option<String> {
+        find(path, device_id).and_then(|(_, _, kem)| kem)
     }
 
     /// Remember a peer (appends). Returns whether it was newly added.
     pub fn add(path: &Path, device_id: &str, public_key_hex: &str) -> anyhow::Result<bool> {
-        add_line(path, device_id, public_key_hex, false)
+        add_line(path, device_id, public_key_hex, false, None)
+    }
+
+    /// `device_id key [classical] [kem=<name>]`.
+    fn line(device_id: &str, public_key_hex: &str, classical: bool, kem: Option<&str>) -> String {
+        let mut out = format!("{device_id} {public_key_hex}");
+        if classical {
+            out.push(' ');
+            out.push_str(CLASSICAL_MARK);
+        }
+        if let Some(kem) = kem {
+            out.push(' ');
+            out.push_str(KEM_PREFIX);
+            out.push_str(kem);
+        }
+        out
     }
 
     fn add_line(
@@ -744,6 +794,7 @@ pub mod known_peers {
         device_id: &str,
         public_key_hex: &str,
         classical: bool,
+        kem: Option<&str>,
     ) -> anyhow::Result<bool> {
         if get(path, device_id).is_some() {
             return Ok(false);
@@ -756,11 +807,7 @@ pub mod known_peers {
             .create(true)
             .append(true)
             .open(path)?;
-        if classical {
-            writeln!(f, "{device_id} {public_key_hex} {CLASSICAL_MARK}")?;
-        } else {
-            writeln!(f, "{device_id} {public_key_hex}")?;
-        }
+        writeln!(f, "{}", line(device_id, public_key_hex, classical, kem))?;
         Ok(true)
     }
 
@@ -781,42 +828,50 @@ pub mod known_peers {
     }
 
     /// Pin a peer learned from a direct pairing, recording whether the pairing was
-    /// post-quantum. As [`trust_on_first_use`] for the key; for a known, matching
-    /// peer the mark follows the latest pairing (a post-quantum re-pairing clears
-    /// a classical mark, a classical one sets it).
+    /// post-quantum and, if so, its KEM (`kem`, e.g. `"ML-KEM-1024"`; ignored for
+    /// a classical pairing). As [`trust_on_first_use`] for the key; for a known,
+    /// matching peer the marks follow the latest pairing (a post-quantum
+    /// re-pairing clears a classical mark and records its KEM, a classical one sets
+    /// the mark and drops the KEM).
     pub fn trust_paired(
         path: &Path,
         device_id: &str,
         public_key_hex: &str,
         post_quantum: bool,
+        kem: Option<&str>,
     ) -> anyhow::Result<bool> {
+        let kem = if post_quantum { kem } else { None };
+        if let Some(name) = kem {
+            anyhow::ensure!(
+                !name.is_empty() && !name.contains(char::is_whitespace),
+                "invalid KEM name {name:?}"
+            );
+        }
         match find(path, device_id) {
-            Some((known, _)) if known != public_key_hex => anyhow::bail!(
+            Some((known, _, _)) if known != public_key_hex => anyhow::bail!(
                 "device {device_id} presented a DIFFERENT key than remembered — refusing (possible MITM)"
             ),
-            Some((_, classical)) if classical != post_quantum => Ok(false),
+            Some((_, classical, known_kem))
+                if classical != post_quantum && known_kem.as_deref() == kem =>
+            {
+                Ok(false)
+            }
             Some(_) => {
                 let content = std::fs::read_to_string(path)?;
-                let mut out = String::with_capacity(content.len() + 16);
-                for line in content.lines() {
-                    match parse(line) {
-                        Some((id, key, _)) if id == device_id => {
-                            out.push_str(id);
-                            out.push(' ');
-                            out.push_str(key);
-                            if !post_quantum {
-                                out.push(' ');
-                                out.push_str(CLASSICAL_MARK);
-                            }
+                let mut out = String::with_capacity(content.len() + 32);
+                for l in content.lines() {
+                    match parse(l) {
+                        Some(e) if e.id == device_id => {
+                            out.push_str(&line(e.id, e.key, !post_quantum, kem));
                         }
-                        _ => out.push_str(line),
+                        _ => out.push_str(l),
                     }
                     out.push('\n');
                 }
                 std::fs::write(path, out)?;
                 Ok(false)
             }
-            None => add_line(path, device_id, public_key_hex, !post_quantum),
+            None => add_line(path, device_id, public_key_hex, !post_quantum, kem),
         }
     }
 }
@@ -1265,19 +1320,64 @@ mod tests {
         let path = dir.join("known_peers");
         let _ = std::fs::remove_file(&path);
         // A post-quantum pairing: no mark.
-        assert!(known_peers::trust_paired(&path, "devA", "keyA", true).unwrap());
+        assert!(known_peers::trust_paired(&path, "devA", "keyA", true, None).unwrap());
         assert!(!known_peers::is_classical(&path, "devA"));
         // A classical pairing (allow_classical_pairing): marked, key still readable.
-        assert!(known_peers::trust_paired(&path, "devB", "keyB", false).unwrap());
+        assert!(known_peers::trust_paired(&path, "devB", "keyB", false, None).unwrap());
         assert!(known_peers::is_classical(&path, "devB"));
         assert_eq!(known_peers::get(&path, "devB").as_deref(), Some("keyB"));
         assert!(!known_peers::trust_on_first_use(&path, "devB", "keyB").unwrap());
         // Re-pairing devB post-quantum clears the mark; devA is untouched.
-        assert!(!known_peers::trust_paired(&path, "devB", "keyB", true).unwrap());
+        assert!(!known_peers::trust_paired(&path, "devB", "keyB", true, None).unwrap());
         assert!(!known_peers::is_classical(&path, "devB"));
         assert_eq!(known_peers::get(&path, "devA").as_deref(), Some("keyA"));
         // A changed key is still refused.
-        assert!(known_peers::trust_paired(&path, "devB", "keyX", true).is_err());
+        assert!(known_peers::trust_paired(&path, "devB", "keyX", true, None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paired_peers_record_the_kem() {
+        let dir = std::env::temp_dir().join(format!("or-tofu-kem-{}", std::process::id()));
+        let path = dir.join("known_peers");
+        let _ = std::fs::remove_file(&path);
+        // v3 and v2 pairings record their KEM; both are post-quantum.
+        let k1024 = Some("ML-KEM-1024");
+        let k768 = Some("ML-KEM-768");
+        assert!(known_peers::trust_paired(&path, "devA", "keyA", true, k1024).unwrap());
+        assert!(known_peers::trust_paired(&path, "devB", "keyB", true, k768).unwrap());
+        assert_eq!(
+            known_peers::kem(&path, "devA").as_deref(),
+            Some("ML-KEM-1024")
+        );
+        assert_eq!(
+            known_peers::kem(&path, "devB").as_deref(),
+            Some("ML-KEM-768")
+        );
+        assert!(!known_peers::is_classical(&path, "devA"));
+        assert!(!known_peers::is_classical(&path, "devB"));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("devA keyA kem=ML-KEM-1024\n"), "{text}");
+        // Re-pairing devB as v3 updates its KEM; devA is untouched.
+        assert!(!known_peers::trust_paired(&path, "devB", "keyB", true, k1024).unwrap());
+        assert_eq!(
+            known_peers::kem(&path, "devB").as_deref(),
+            Some("ML-KEM-1024")
+        );
+        assert_eq!(
+            known_peers::kem(&path, "devA").as_deref(),
+            Some("ML-KEM-1024")
+        );
+        // A classical re-pairing marks it and drops the KEM (none was used).
+        assert!(!known_peers::trust_paired(&path, "devB", "keyB", false, k1024).unwrap());
+        assert!(known_peers::is_classical(&path, "devB"));
+        assert_eq!(known_peers::kem(&path, "devB"), None);
+        // A 0.9.x line (no KEM token) and a TOFU pin read as "not recorded".
+        std::fs::write(&path, "devC keyC\n").unwrap();
+        assert_eq!(known_peers::kem(&path, "devC"), None);
+        assert_eq!(known_peers::get(&path, "devC").as_deref(), Some("keyC"));
+        // A KEM name with whitespace would break the line format: refused.
+        assert!(known_peers::trust_paired(&path, "devD", "keyD", true, Some("ML KEM")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

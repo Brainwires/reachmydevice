@@ -6,9 +6,11 @@
 //! On success both sides learn each other's authenticated device identity, which
 //! the caller pins (TOFU) or turns into the minimal unattended anchor.
 //!
-//! Protocol v2 (the default) adds an ML-KEM-768 exchange after SPAKE2, so the
+//! Protocol v3 (the default) adds an ML-KEM-1024 exchange after SPAKE2, so the
 //! pairing key resists a recorded-transcript quantum attack (see
-//! [`crate::pairing`]). A peer that offers only v1 is refused unless
+//! [`crate::pairing`]). Each Hello lists the versions its sender speaks and the
+//! highest common one runs: a 0.9.x device (v2, ML-KEM-768, no list) pairs as v2,
+//! which is post-quantum too. A peer that offers only v1 is refused unless
 //! [`PairingPolicy::allow_classical`] is set; a pairing made that way is reported
 //! as classical ([`PairedPeer::post_quantum`] false).
 
@@ -24,9 +26,14 @@ pub struct PairedPeer {
     pub device_id: String,
     pub public_key: [u8; 32],
     pub name: String,
-    /// True for a v2 (SPAKE2 + ML-KEM-768) pairing; false for a classical v1
-    /// pairing, which only [`PairingPolicy::allow_classical`] permits.
+    /// True for a v2 (SPAKE2 + ML-KEM-768) or v3 (SPAKE2 + ML-KEM-1024) pairing;
+    /// false for a classical v1 pairing, which only
+    /// [`PairingPolicy::allow_classical`] permits.
     pub post_quantum: bool,
+    /// The pairing protocol version that keyed this pairing: 1, 2 or 3.
+    pub version: u8,
+    /// The ML-KEM parameter set of a post-quantum pairing (`None` for v1).
+    pub kem: Option<pairing::Kem>,
 }
 
 /// What a pairing accepts from the other device.
@@ -38,7 +45,7 @@ pub struct PairingPolicy {
     pub allow_classical: bool,
 }
 
-/// The error a v2-only pairing gives when the other device speaks only v1.
+/// The error a pairing gives when the other device speaks only v1.
 pub const CLASSICAL_REFUSED: &str = "the other device offers only classical pairing \
 (an older ReachMyDevice without post-quantum protection). Update ReachMyDevice on it, \
 or turn on \"Allow classical pairing\" to pair anyway";
@@ -50,26 +57,34 @@ enum PairMsg {
     /// SPAKE2 message + our identity (exchanged before key derivation, since the
     /// key is bound to both public keys).
     ///
-    /// `v` is the highest pairing protocol version the sender speaks (2 for
-    /// SPAKE2 + ML-KEM-768). A v1 device sends no `v` and ignores ours.
+    /// `v` is the highest pairing protocol version the sender speaks (3 for
+    /// SPAKE2 + ML-KEM-1024). A v1 device sends no `v` and ignores ours; a 0.9.x
+    /// device sends `v: 2` and reads any `v >= 2` as "speaks v2".
+    ///
+    /// `vs` lists every version the sender speaks (from 0.10: `[3, 2]`). A 0.9.x
+    /// device sends none and ignores ours. When both Hellos carry one, both lists
+    /// are bound into the transcript, so a relay that edits them fails the
+    /// confirmation.
     Hello {
         m: String,      // hex SPAKE2 message
         pubkey: String, // hex ed25519 public key
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vs: Option<Vec<u8>>,
     },
-    /// v2, initiator → responder: a fresh ML-KEM-768 encapsulation key and its
-    /// HMAC-SHA256 under a key derived from the SPAKE2 output.
+    /// v2/v3, initiator → responder: a fresh ML-KEM encapsulation key (768 or
+    /// 1024) and its HMAC-SHA256 under a key derived from the SPAKE2 output.
     Ek { ek: String, mac: String },
-    /// v2, responder → initiator: the ML-KEM-768 ciphertext.
+    /// v2/v3, responder → initiator: the ML-KEM ciphertext.
     Ct { ct: String },
     /// Key-confirmation tag (detects a mistyped code before trusting the key).
     Confirm { tag: String },
 }
 
 /// Pair with a peer over `relay_ws_base` (e.g. `ws://host:port`) using `code`,
-/// with the default policy: post-quantum (v2) required.
+/// with the default policy: post-quantum (v2 or v3) required.
 pub async fn pair_pake(
     relay_ws_base: &str,
     code: &str,
@@ -178,9 +193,10 @@ pub async fn pair_pake_with(
     //    forwards our first frame instead of dropping it into an empty room.
     wait_for_peer(&mut stream).await?;
 
-    // 1. Start SPAKE2 and announce ourselves (msg + identity + version).
+    // 1. Start SPAKE2 and announce ourselves (msg + identity + versions).
     let (exchange, pake_msg) = pairing::pake_start(&secret);
     let our_pubkey = identity.public_key_bytes();
+    let our_versions = pairing::SUPPORTED_VERSIONS;
     send(
         &mut sink,
         &PairMsg::Hello {
@@ -188,18 +204,25 @@ pub async fn pair_pake_with(
             pubkey: hex::encode(our_pubkey),
             name: device_name.to_string(),
             v: Some(pairing::PAIRING_VERSION),
+            vs: Some(our_versions.to_vec()),
         },
     )
     .await?;
 
     // 2. Receive the peer's Hello.
-    let (peer_msg, peer_pubkey, peer_name, peer_version) = loop {
+    let (peer_msg, peer_pubkey, peer_name, peer_v, peer_vs) = loop {
         match recv(&mut stream).await? {
-            PairMsg::Hello { m, pubkey, name, v } => {
+            PairMsg::Hello {
+                m,
+                pubkey,
+                name,
+                v,
+                vs,
+            } => {
                 let pk: [u8; 32] = hex::decode(&pubkey)?
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("peer public key must be 32 bytes"))?;
-                break (hex::decode(&m)?, pk, name, v.unwrap_or(1));
+                break (hex::decode(&m)?, pk, name, v, vs);
             }
             _ => continue,
         }
@@ -208,18 +231,28 @@ pub async fn pair_pake_with(
         peer_pubkey != our_pubkey,
         "the other device presented our own identity key"
     );
+    if let Some(vs) = &peer_vs {
+        anyhow::ensure!(
+            !vs.is_empty() && vs.len() <= MAX_VERSIONS,
+            "the other device sent a malformed version list"
+        );
+    }
 
-    // 3. Derive the shared key (bound to both identities): v2 when the peer speaks
-    //    it, v1 only when the policy allows a classical pairing.
+    // 3. Negotiate: the highest version in both lists. A device without a list is
+    //    0.9.x (`v: 2`, speaks v2 only) or older (no `v`, v1 only).
+    let version = negotiate_version(peer_v, peer_vs.as_deref())?;
+
+    // 4. Derive the shared key (bound to both identities): v3 or v2 when the peer
+    //    speaks it, v1 only when the policy allows a classical pairing.
     let (our_role, peer_role) = pairing::role_labels(&our_pubkey, &peer_pubkey);
-    let post_quantum = peer_version >= 2;
-    let key = if post_quantum {
+    let kem = pairing::Kem::for_version(version);
+    let key = if let Some(kem) = kem {
         let spake_key = pairing::pake_finish_raw(exchange, &peer_msg)?;
-        let mac_key = pairing::ek_mac_key(&spake_key, &our_pubkey, &peer_pubkey);
+        let mac_key = pairing::ek_mac_key(kem, &spake_key, &our_pubkey, &peer_pubkey);
         let we_initiate = our_pubkey < peer_pubkey;
         let (ek, ct, kem_secret) = if we_initiate {
-            // Initiator: offer a fresh ML-KEM-768 key, MAC'd under the SPAKE2 output.
-            let offer = pairing::KemOffer::generate()?;
+            // Initiator: offer a fresh ML-KEM key, MAC'd under the SPAKE2 output.
+            let offer = pairing::KemOffer::generate(kem)?;
             let ek = offer.encapsulation_key().to_vec();
             let mac = pairing::ek_mac(&mac_key, &ek);
             send(
@@ -251,7 +284,7 @@ pub async fn pair_pake_with(
                 pairing::ek_mac_verify(&mac_key, &ek, &mac),
                 "pairing confirmation failed — codes did not match (or a MITM attempt)"
             );
-            let (ct, secret) = pairing::kem_encapsulate(&ek)?;
+            let (ct, secret) = pairing::kem_encapsulate(kem, &ek)?;
             send(
                 &mut sink,
                 &PairMsg::Ct {
@@ -280,7 +313,19 @@ pub async fn pair_pake_with(
                 &pake_msg[..],
             )
         };
-        let th = pairing::transcript_hash(&pairing::TranscriptV2 {
+        // The version lists, in role order, as we sent and received them. Bound
+        // only when the peer sent one: a 0.9.x device computes the v2 transcript
+        // without them.
+        let offered_versions = peer_vs.as_deref().map(|theirs| {
+            if we_initiate {
+                (our_versions, theirs)
+            } else {
+                (theirs, our_versions)
+            }
+        });
+        let th = pairing::transcript_hash(&pairing::Transcript {
+            version,
+            offered_versions,
             initiator_pubkey: i_pub,
             responder_pubkey: r_pub,
             initiator_name: i_name,
@@ -290,7 +335,7 @@ pub async fn pair_pake_with(
             ek: &ek,
             ct: &ct,
         });
-        pairing::derive_key_v2(&spake_key, &kem_secret, &our_pubkey, &peer_pubkey, &th)
+        pairing::derive_key_pq(kem, &spake_key, &kem_secret, &our_pubkey, &peer_pubkey, &th)
     } else {
         if !policy.allow_classical {
             anyhow::bail!(CLASSICAL_REFUSED);
@@ -302,10 +347,11 @@ pub async fn pair_pake_with(
         pairing::pake_finish(exchange, &peer_msg, &our_pubkey, &peer_pubkey)?
     };
 
-    // 4. Exchange **directional** confirmation tags. We send the tag for our role
+    // 5. Exchange **directional** confirmation tags. We send the tag for our role
     //    and require the peer's tag for *their* role — so an attacker who doesn't
-    //    hold the key cannot pass by reflecting the tag we sent. In v2 the key, and
-    //    so the tags, cover the encapsulation key, the ciphertext and both secrets.
+    //    hold the key cannot pass by reflecting the tag we sent. In v2 and v3 the
+    //    key, and so the tags, cover the encapsulation key, the ciphertext, both
+    //    secrets and (when both sent one) both version lists.
     let our_tag = pairing::confirmation(&key, our_role);
     let expected_peer_tag = pairing::confirmation(&key, peer_role);
     send(
@@ -330,6 +376,79 @@ pub async fn pair_pake_with(
         device_id: crate::identity::device_id_from_public_key(&peer_pubkey),
         public_key: peer_pubkey,
         name: peer_name,
-        post_quantum,
+        post_quantum: kem.is_some(),
+        version,
+        kem,
     })
+}
+
+/// The longest version list accepted from a peer.
+const MAX_VERSIONS: usize = 16;
+
+/// The version to run with a peer that sent `v` and, from 0.10, the list `vs`.
+///
+/// With a list: the highest version in both lists, or v1 if the list offers only
+/// that. Without one the peer is 0.9.x (`v >= 2`: v2 only) or older (v1 only).
+/// v1 is returned only when nothing post-quantum is common; the caller applies
+/// [`PairingPolicy::allow_classical`].
+fn negotiate_version(v: Option<u8>, vs: Option<&[u8]>) -> anyhow::Result<u8> {
+    let legacy;
+    let theirs = match vs {
+        Some(vs) => vs,
+        None => {
+            legacy = [if v.unwrap_or(1) >= 2 { 2 } else { 1 }];
+            &legacy[..]
+        }
+    };
+    if let Some(version) = pairing::negotiate(pairing::SUPPORTED_VERSIONS, theirs) {
+        return Ok(version);
+    }
+    anyhow::ensure!(
+        theirs.contains(&1),
+        "the other device speaks no pairing protocol version this one does ({theirs:?})"
+    );
+    Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_negotiation() {
+        // Two 0.10 devices: v3.
+        assert_eq!(negotiate_version(Some(3), Some(&[3, 2])).unwrap(), 3);
+        // A 0.9.x device: `v: 2`, no list → v2.
+        assert_eq!(negotiate_version(Some(2), None).unwrap(), 2);
+        // A list wins over `v`.
+        assert_eq!(negotiate_version(Some(3), Some(&[2])).unwrap(), 2);
+        // A device before 0.9 (no `v`, no list) → v1, left to the policy.
+        assert_eq!(negotiate_version(None, None).unwrap(), 1);
+        assert_eq!(negotiate_version(Some(1), Some(&[1])).unwrap(), 1);
+        // Nothing in common.
+        assert!(negotiate_version(Some(9), Some(&[9])).is_err());
+    }
+
+    #[test]
+    fn hello_serializes_the_version_list_and_reads_a_0_9_hello() {
+        let hello = PairMsg::Hello {
+            m: "00".into(),
+            pubkey: "11".into(),
+            name: "a".into(),
+            v: Some(3),
+            vs: Some(vec![3, 2]),
+        };
+        let json = serde_json::to_value(&hello).unwrap();
+        assert_eq!(json["v"], 3);
+        assert_eq!(json["vs"], serde_json::json!([3, 2]));
+        // A 0.9.x Hello has `v: 2` and no `vs`.
+        let old: PairMsg = serde_json::from_value(
+            serde_json::json!({"t": "Hello", "m": "00", "pubkey": "11", "name": "b", "v": 2}),
+        )
+        .unwrap();
+        let PairMsg::Hello { v, vs, .. } = old else {
+            panic!("not a Hello")
+        };
+        assert_eq!((v, vs), (Some(2), None));
+    }
 }
