@@ -338,24 +338,26 @@ fn host_and_viewer_carry_video_and_data_on_virtual_time() {
     assert_eq!(ended, (true, true), "both shut down and confirm");
 }
 
-/// The negotiated DTLS version of `peer`'s transport, as its stats report it.
-async fn tls_version(runtime: &MockRuntime, peer: &Peer) -> String {
+/// The negotiated DTLS version and key exchange group of `peer`'s transport, as
+/// its stats report them.
+async fn tls_params(runtime: &MockRuntime, peer: &Peer) -> (String, String) {
     let (tx, rx) = mpsc::channel();
-    let _ = peer.cmd.send(DriverCmd::TlsVersion(tx));
+    let _ = peer.cmd.send(DriverCmd::TlsParams(tx));
     for _ in 0..100 {
-        if let Ok(version) = rx.try_recv() {
-            return version;
+        if let Ok(params) = rx.try_recv() {
+            return params;
         }
         tick(runtime).await;
     }
-    String::new()
+    (String::new(), String::new())
 }
 
-/// Host and native viewer negotiate DTLS 1.3 by default (rtci 0.6.5 offers
-/// 1.2-1.3 and RMD sets no version), which is where the engine's ring backend
-/// offers the post-quantum hybrid X25519MLKEM768 first. rtci's stats report the
-/// version ("FEFC") but not the key exchange group, so the group is covered by
-/// the engine's own tests (and rmd-session's tls.rs tests of the same group).
+/// Host and native viewer negotiate DTLS 1.3 by default (rtci offers 1.2-1.3
+/// and RMD sets no version) and key with the post-quantum hybrid
+/// SecP384r1MLKEM1024 (RFC 10024), which `app_engine_policy` has the host offer
+/// first as the DTLS client (`with_prefer_post_quantum_1024`). Without that
+/// setting the pair would key with X25519MLKEM768, the engine's default first
+/// group.
 #[test]
 fn host_and_viewer_negotiate_dtls_1_3() {
     let runtime = MockRuntime::new();
@@ -385,23 +387,34 @@ fn host_and_viewer_negotiate_dtls_1_3() {
             }
             tick(&runtime).await;
         }
-        let versions = (
-            tls_version(&runtime, &host).await,
-            tls_version(&runtime, &viewer).await,
+        let params = (
+            tls_params(&runtime, &host).await,
+            tls_params(&runtime, &viewer).await,
         );
         let host_done = shut_down(&host);
         let viewer_done = shut_down(&viewer);
         confirmed(&runtime, &host_done, 1_000).await;
         confirmed(&runtime, &viewer_done, 1_000).await;
-        (bridge.connected(), versions)
+        (bridge.connected(), params)
     };
-    let ((connected, (host_version, viewer_version)), host_result, viewer_result) =
-        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    let (
+        (connected, ((host_version, host_group), (viewer_version, viewer_group))),
+        host_result,
+        viewer_result,
+    ) = runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
     host_result.expect("host loop");
     viewer_result.expect("viewer loop");
     assert!(connected, "both peers connect");
     assert_eq!(host_version, "FEFC", "host negotiated DTLS 1.3");
     assert_eq!(viewer_version, "FEFC", "viewer negotiated DTLS 1.3");
+    assert_eq!(
+        host_group, "SecP384r1MLKEM1024",
+        "host keyed with the ML-KEM-1024 hybrid"
+    );
+    assert_eq!(
+        viewer_group, "SecP384r1MLKEM1024",
+        "viewer keyed with the ML-KEM-1024 hybrid"
+    );
 }
 
 /// A wildcard bind offers a host candidate on every interface's address, the

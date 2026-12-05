@@ -4,6 +4,24 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- **WebRTC engine rtci 0.6.6 → 0.6.7** (rtci, rtci-stream-driver, rtci-dtls). Adds the
+  SecP384r1MLKEM1024 group (RFC 10024) and reports the negotiated DTLS group in the stats
+  (`RTCStatsReport::tls_group`).
+
+### Security
+- **Media DTLS between native endpoints keys with SecP384r1MLKEM1024** (P-384 ECDH +
+  ML-KEM-1024). The transport's engine policy sets `with_prefer_post_quantum_1024`, so
+  the host, the DTLS client towards a native viewer, offers it first; media and data
+  channel keys of a host ↔ native viewer session are post-quantum at the ML-KEM-1024
+  level. Cost: a ClientHello 1600 bytes larger (three datagrams instead of two) once per
+  session. A browser viewer is the DTLS client and still keys with X25519MLKEM768, with
+  no HelloRetryRequest. `host_and_viewer_negotiate_dtls_1_3` asserts the group on both
+  sides. The engine's TURN over TLS / DTLS offers the same order.
+- The rendezvous TLS keeps X25519MLKEM768 first: the reachmy.dev edge (Cloudflare)
+  refuses SecP384r1MLKEM1024 (OpenSSL 4.1.1 check, 2026-12-05), so preferring it would
+  add 1.6 KB to every ClientHello for nothing (ADR-0008 addendum, 2026-12-05).
+
 ## [0.9.2] - 2026-12-05
 
 Pairing protocol v3 (SPAKE2 + ML-KEM-1024), with 0.9.x devices still pairing as v2; WebRTC

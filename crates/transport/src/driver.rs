@@ -488,6 +488,16 @@ fn viewer_session(
 ///   three; the setting's own docs). `true` writes the form browsers accept, which
 ///   the cells "max-bundle: Rust offers ... (Chrome profile)" pass on all three.
 ///
+/// - Post-quantum 1024: as the DTLS 1.3 client, offer SecP384r1MLKEM1024 (RFC
+///   10024: P-384 ECDH and ML-KEM-1024) first, with X25519MLKEM768's key share
+///   second. A DTLS 1.3 server takes the first of the client's groups it holds a
+///   share for. The host offers and a native viewer answers as the DTLS server
+///   (`with_answering_dtls_role`), so the host is the client and the pair keys
+///   with SecP384r1MLKEM1024. A browser viewer answers as the DTLS client (its
+///   default `a=setup:active`) and offers X25519MLKEM768, which the host lists and
+///   takes with no HelloRetryRequest. The cost is a ClientHello 1600 bytes larger
+///   (three datagrams at the default MTU instead of two), once per session.
+///
 /// STUN and TURN gathering are the engine's defaults (`Engine`): it gathers from
 /// the configured servers through the driver's sockets.
 fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
@@ -496,6 +506,7 @@ fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
         .with_ice_failed_without_end_of_candidates(true)
         .with_data_channel_congestion_coupling(false)
         .with_bundle_only_sections_in_browser_form(true)
+        .with_prefer_post_quantum_1024(true)
 }
 
 /// Log the video m-section's payload types (m=, rtpmap, fmtp) of a description,
@@ -753,20 +764,21 @@ fn handle_command(
         }
         DriverCmd::Shutdown(done) => return CommandOutcome::Shutdown(done),
         #[cfg(test)]
-        DriverCmd::TlsVersion(reply) => {
+        DriverCmd::TlsParams(reply) => {
             use rtci::statistics::StatsSelector;
             use rtci::statistics::report::RTCStatsReportEntry;
             let report = driver.pc_mut().get_stats(now, StatsSelector::None);
-            let version = report
+            let params = report
                 .iter()
                 .find_map(|entry| match entry {
                     RTCStatsReportEntry::Transport(t) if !t.tls_version.is_empty() => {
-                        Some(t.tls_version.clone())
+                        let group = report.tls_group(&t.stats.id).unwrap_or_default();
+                        Some((t.tls_version.clone(), group.to_owned()))
                     }
                     _ => None,
                 })
                 .unwrap_or_default();
-            let _ = reply.send(version);
+            let _ = reply.send(params);
         }
     }
     CommandOutcome::Continue

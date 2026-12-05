@@ -143,10 +143,11 @@ pub(crate) enum DriverCmd {
     /// then ack on the sender, if any.
     Shutdown(Option<mpsc::Sender<()>>),
     /// Test only: report the transport stats' negotiated DTLS version
-    /// (`RTCTransportStats::tls_version`, hex: "FEFC" is DTLS 1.3, "FEFD" 1.2;
-    /// empty before the handshake).
+    /// (`RTCTransportStats::tls_version`, hex: "FEFC" is DTLS 1.3, "FEFD" 1.2)
+    /// and key exchange group (`RTCStatsReport::tls_group`, by its IANA name,
+    /// such as "SecP384r1MLKEM1024"); each empty before the handshake.
     #[cfg(test)]
-    TlsVersion(mpsc::Sender<String>),
+    TlsParams(mpsc::Sender<(String, String)>),
 }
 
 /// Command senders of every live driver, so [`release_turn_allocations`] can
