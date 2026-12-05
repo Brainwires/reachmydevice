@@ -506,7 +506,7 @@ fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
         .with_ice_failed_without_end_of_candidates(true)
         .with_data_channel_congestion_coupling(false)
         .with_bundle_only_sections_in_browser_form(true)
-        .with_prefer_post_quantum_1024(true)
+        .with_prefer_post_quantum_1024(false)
 }
 
 /// Log the video m-section's payload types (m=, rtpmap, fmtp) of a description,
