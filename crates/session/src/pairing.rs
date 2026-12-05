@@ -623,9 +623,10 @@ pub fn transcript_hash(t: &Transcript<'_>) -> [u8; 32] {
             h.update(TRANSCRIPT_TAG);
             &[]
         }
-        Some((initiator, responder)) => {
+        Some(_) => {
+            // MUTANT: the version lists are left out of the transcript.
             h.update(TRANSCRIPT_TAG_V3);
-            &[*initiator, *responder]
+            &[]
         }
     };
     h.update([t.version]);
