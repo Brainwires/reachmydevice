@@ -5,23 +5,28 @@
 //! rustls 0.23's own ring provider offers only X25519, P-256 and P-384: a
 //! recorded handshake is open to a future quantum computer. The provider here is
 //! the WebRTC engine's (`rtci_dtls::rustls_provider::ring_crypto_provider`, rtci
-//! 0.6.5): ring's cipher suites and verifiers with the key exchange groups
-//! `[X25519MLKEM768, X25519, secp256r1, secp384r1]`. X25519MLKEM768
+//! 0.6.7): ring's cipher suites and verifiers with the key exchange groups
+//! `[X25519MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]`. X25519MLKEM768
 //! (draft-ietf-tls-ecdhe-mlkem, code point `0x11ec`) is ring's X25519 beside
 //! RustCrypto's pure-Rust ML-KEM-768, tested in rtci against the NIST ACVP vectors
 //! and other providers; it is the same group the engine's DTLS 1.3 uses for media.
 //!
-//! rustls sends one key share, the hybrid's: a server without the group answers
-//! with a HelloRetryRequest for X25519 and the handshake completes on that
-//! (RFC 8446 section 4.1.4).
+//! SecP384r1MLKEM1024 (RFC 10024, code point `0x11ed`: P-384 ECDH and ML-KEM-1024)
+//! is listed second without a key share, so a server that prefers it can pick it
+//! (after a HelloRetryRequest); it stays second because the reachmy.dev edge does
+//! not negotiate it (ADR-0008 addendum, 2026-12-05).
+//!
+//! rustls sends two key shares, X25519MLKEM768's and X25519's (the hybrid's own
+//! X25519 key, since rtci 0.6.6): a server without the hybrid completes on X25519
+//! with no HelloRetryRequest.
 
 use std::sync::{Arc, OnceLock};
 
 /// The X25519MLKEM768 hybrid key exchange (the engine's, see the module docs).
 pub use rtci_dtls::rustls_provider::X25519MLKEM768;
 
-/// The engine's rustls provider on ring: X25519MLKEM768 first, then ring's
-/// X25519, P-256 and P-384.
+/// The engine's rustls provider on ring: X25519MLKEM768 first, then
+/// SecP384r1MLKEM1024, then ring's X25519, P-256 and P-384.
 pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
     rtci_dtls::rustls_provider::ring_crypto_provider()
 }
@@ -59,6 +64,8 @@ mod tests {
     use rustls::crypto::SupportedKxGroup;
 
     const X25519_LEN: usize = 32;
+    /// SecP384r1MLKEM1024 (RFC 10024): rustls has no name for it.
+    const SECP384R1MLKEM1024: u16 = 0x11ed;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use std::io::{Read, Write};
 
@@ -75,6 +82,7 @@ mod tests {
         assert_eq!(
             &groups[1..],
             &[
+                NamedGroup::from(SECP384R1MLKEM1024),
                 NamedGroup::X25519,
                 NamedGroup::secp256r1,
                 NamedGroup::secp384r1
@@ -181,8 +189,8 @@ mod tests {
 
     #[test]
     fn classical_server_still_gets_x25519() {
-        // A server without the hybrid (rustls's ring default) gets X25519 (by a
-        // HelloRetryRequest: the ClientHello carries only the hybrid's share).
+        // A server without the hybrids (rustls's ring default) gets X25519, from
+        // the X25519 share the ClientHello carries beside the hybrid's.
         let (server, cert) = server_config(rustls::crypto::ring::default_provider().kx_groups);
         assert_eq!(handshake(server, cert), NamedGroup::X25519);
     }
