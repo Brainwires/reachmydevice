@@ -65,14 +65,16 @@ build Mac's keychain (override with `RMD_CODESIGN_IDENTITY`, skip with
 `RMD_NO_CODESIGN=1`). The stable identifiers keep users' macOS privacy grants across
 upgrades. The webhook build runs in the logged-in session: the first signing asks
 once whether `codesign` may use the key — choose "Always Allow" on the build Mac.
-Notarization (removes Gatekeeper's warning on a downloaded `.dmg`) needs a notarytool
-profile on the build Mac, made once by the account holder:
+Notarization (removes Gatekeeper's warning on a downloaded `.dmg`) runs from any Mac
+whose keychain holds a notarytool profile, after the release is published, and changes
+no file (no stapling), so the checksums and minisign signatures stay valid:
 
 ```sh
-xcrun notarytool store-credentials rmd-notary --apple-id <apple-id> --team-id WT957SC7MJ
+RMD_NOTARY_PROFILE=<profile> deploy/release/notarize-published.sh <version>
 ```
 
-and `RMD_NOTARY_PROFILE=rmd-notary` in the build's environment.
+`build-macos.sh` also notarizes and staples in place when the build Mac itself has a
+profile (`RMD_NOTARY_PROFILE` in the build's environment).
 
 ## Cutting a release
 

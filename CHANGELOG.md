@@ -13,7 +13,10 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   as a new app and asked again for Local Network, Accessibility and Screen Recording.
   Grants now carry over between releases (the first signed release asks once more).
   `rmdd` declares `com.apple.security.device.audio-input` for its microphone fallback.
-  Notarization runs when `RMD_NOTARY_PROFILE` names a notarytool keychain profile.
+  Notarization: `deploy/release/notarize-published.sh` notarizes a published release's
+  macOS artifacts from any Mac with a notarytool profile, without changing them (no
+  stapling: the SHA256SUMS and minisign signatures stay valid); `build-macos.sh` also
+  notarizes and staples in place when the build Mac has `RMD_NOTARY_PROFILE`.
 
 ## [0.9.0] - 2026-12-04
 
