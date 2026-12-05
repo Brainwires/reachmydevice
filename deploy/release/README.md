@@ -58,6 +58,22 @@ git add deploy/release/rmd-minisign.pub deploy/release/install.sh
 git commit -m "release: pin minisign public key"
 ```
 
+## macOS code signing
+
+`build-macos.sh` signs with the first "Developer ID Application" identity in the
+build Mac's keychain (override with `RMD_CODESIGN_IDENTITY`, skip with
+`RMD_NO_CODESIGN=1`). The stable identifiers keep users' macOS privacy grants across
+upgrades. The webhook build runs in the logged-in session: the first signing asks
+once whether `codesign` may use the key — choose "Always Allow" on the build Mac.
+Notarization (removes Gatekeeper's warning on a downloaded `.dmg`) needs a notarytool
+profile on the build Mac, made once by the account holder:
+
+```sh
+xcrun notarytool store-credentials rmd-notary --apple-id <apple-id> --team-id WT957SC7MJ
+```
+
+and `RMD_NOTARY_PROFILE=rmd-notary` in the build's environment.
+
 ## Cutting a release
 
 ```sh

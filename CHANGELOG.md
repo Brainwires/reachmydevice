@@ -4,6 +4,17 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- **macOS releases are signed with the Developer ID** (`deploy/release/build-macos.sh`):
+  `rmdd`, `rmd`, the Viewer `.app` and the `.dmg` carry a Developer ID Application
+  signature with the hardened runtime, a secure timestamp and a stable identifier
+  (`dev.reachmy.rmdd`, `dev.reachmy.rmd`, `dev.reachmy.viewer`). Until now they were
+  ad-hoc signed, whose identity changes with every build, so macOS treated each release
+  as a new app and asked again for Local Network, Accessibility and Screen Recording.
+  Grants now carry over between releases (the first signed release asks once more).
+  `rmdd` declares `com.apple.security.device.audio-input` for its microphone fallback.
+  Notarization runs when `RMD_NOTARY_PROFILE` names a notarytool keychain profile.
+
 ## [0.9.0] - 2026-12-04
 
 Post-quantum, on by default. **Breaking for pairing:** a device on 0.8.x pairs over a
