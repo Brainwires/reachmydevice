@@ -4,6 +4,12 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-04
+
+macOS builds signed with the Developer ID and notarized: macOS keeps Local Network,
+Accessibility and Screen Recording grants across upgrades from this release on (this one asks
+once more, as its signing identity changes).
+
 ### Changed
 - **macOS releases are signed with the Developer ID** (`deploy/release/build-macos.sh`):
   `rmdd`, `rmd`, the Viewer `.app` and the `.dmg` carry a Developer ID Application
