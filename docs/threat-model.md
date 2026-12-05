@@ -101,7 +101,7 @@ trust boundaries, the guarantees the design provides, and residual risks.
 - **Pairing:** SPAKE2 (Ed25519) + ML-KEM-1024, HKDF-SHA256 over both secrets and the
   transcript (protocol v3; v2 with ML-KEM-768 against a 0.9.x device; see
   "Post-quantum"). **TLS (clients):** X25519MLKEM768
-  first, then X25519 / P-256 / P-384.
+  first, then SecP384r1MLKEM1024 (no share), X25519 / P-256 / P-384.
 - **Passwords:** Argon2id, pinned 64 MiB/t=3/p=1 (PHC). **Tokens:** random 256-bit,
   stored as SHA-256.
 - **Device identity:** ed25519, encrypted at rest (Argon2id + XChaCha20-Poly1305) when
