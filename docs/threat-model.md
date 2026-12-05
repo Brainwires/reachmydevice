@@ -98,8 +98,9 @@ trust boundaries, the guarantees the design provides, and residual risks.
 ## Cryptography summary
 - **Transport:** DTLS 1.2+ with SRTP (media) and SCTP-over-DTLS (data channel) —
   keys negotiated per session, never shared with relays.
-- **Pairing:** SPAKE2 (Ed25519) + ML-KEM-768, HKDF-SHA256 over both secrets and the
-  transcript (protocol v2; see "Post-quantum"). **TLS (clients):** X25519MLKEM768
+- **Pairing:** SPAKE2 (Ed25519) + ML-KEM-1024, HKDF-SHA256 over both secrets and the
+  transcript (protocol v3; v2 with ML-KEM-768 against a 0.9.x device; see
+  "Post-quantum"). **TLS (clients):** X25519MLKEM768
   first, then X25519 / P-256 / P-384.
 - **Passwords:** Argon2id, pinned 64 MiB/t=3/p=1 (PHC). **Tokens:** random 256-bit,
   stored as SHA-256.
@@ -116,16 +117,33 @@ session, so they are out of this section's reach.
 
 **Post-quantum (on by default):**
 - **Pairing anchors (SPAKE2 path).** SPAKE2 is a Diffie-Hellman over Ed25519, so a
-  recorded exchange would give up the pairing key. Pairing protocol v2 runs an
-  ML-KEM-768 (FIPS 203) exchange after SPAKE2: the initiator's encapsulation key is
+  recorded exchange would give up the pairing key. Pairing protocol v3 runs an
+  ML-KEM-1024 (FIPS 203) exchange after SPAKE2: the initiator's encapsulation key is
   HMAC'd under a key derived from the SPAKE2 output (the relay cannot swap it), the
   responder runs the FIPS 203 section 7.2 modulus check before encapsulating, and the
   pairing key is HKDF-SHA256 over `spake_key ‖ kem_shared_secret` with the sorted
   identity keys and a hash of the whole transcript (both encapsulation key and
-  ciphertext) as info. The key holds while either SPAKE2 or ML-KEM-768 holds.
-  v2 is **required**: a v1 peer is refused unless `allow_classical_pairing` is on,
-  and a pairing made that way is marked *classical* in `known_peers` and in the
-  viewer's device list. See `crates/session/src/pairing.rs`, ADR-0008.
+  ciphertext) as info. The key holds while either SPAKE2 or ML-KEM-1024 holds.
+  A post-quantum version is **required**: a v1 peer is refused unless
+  `allow_classical_pairing` is on, and a pairing made that way is marked *classical*
+  in `known_peers` and in the viewer's device list. See
+  `crates/session/src/pairing.rs`, ADR-0008 and its addendum.
+- **Why ML-KEM-1024 (v3), not 768.** Anthropic's quantum module-lattice result of 30
+  November 2026 and the classical results derived from OpenAI and ETH's work are far
+  from practical against ML-KEM-768, but CIRG (cirg.org/statements/1) advises the
+  highest security level each application can support. Pairing is rare and the
+  pairing key is a long-lived trust anchor, so the ~900 extra bytes once per pairing
+  cost nothing. TLS and media DTLS stay on X25519MLKEM768 (per-session keys, the
+  standard hybrid groups).
+- **Version negotiation and downgrade.** Each Hello lists the versions its sender
+  speaks; the highest common one runs. A 0.9.x device (v2 only, ML-KEM-768, no list)
+  pairs as v2, which is post-quantum. When both Hellos carry a list, both lists and
+  the negotiated version are in the transcript hash that keys the pairing, so a relay
+  that removes 3 from a list to force v2 makes the confirmation fail. **Residual:** a
+  relay that deletes the lists entirely makes both devices look like 0.9.x devices,
+  and they pair as v2 (ML-KEM-768, still post-quantum). `known_peers` records the KEM
+  (`kem=ML-KEM-768` / `kem=ML-KEM-1024`) and the viewer's device list shows it, so a
+  v2 pairing between two current devices is visible; pair again to get v3.
 - **QR seed-transfer.** The trust root is a 256-bit secret carried in the QR pixels,
   a symmetric value: a quantum computer gains at most Grover's square root (128-bit
   security). Post-quantum already; unchanged.

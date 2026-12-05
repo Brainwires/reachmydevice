@@ -72,8 +72,9 @@ the adversary model and residual risks.
 - **Direct QR/PAKE pairing** (no account): establish trust device-to-device via a **QR seed-transfer** (when
   co-located) or a **SPAKE2 short code** (remote), exchanged over a stateless relay mailbox. The code's
   secret never reaches the relay, and confirmation is directional + constant-time (reflection-safe).
-- **Post-quantum by default:** PAKE pairing is a **SPAKE2 + ML-KEM-768 hybrid** (protocol v2, required
-  unless `allow_classical_pairing` is on), and every TLS connection the apps make offers
+- **Post-quantum by default:** PAKE pairing is a **SPAKE2 + ML-KEM-1024 hybrid** (protocol v3; a 0.9.x
+  device pairs as v2 with ML-KEM-768; a post-quantum version is required unless `allow_classical_pairing`
+  is on), and every TLS connection the apps make offers
   **X25519MLKEM768** first. ed25519 signatures stay classical; see
   [`docs/threat-model.md`](docs/threat-model.md#post-quantum).
 
