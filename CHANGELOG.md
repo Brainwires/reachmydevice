@@ -4,6 +4,18 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-05
+
+Pairing protocol v3 (SPAKE2 + ML-KEM-1024), with 0.9.x devices still pairing as v2; WebRTC
+engine rtci 0.6.6 (TLS hybrid also offers its X25519 share, P-384 keys accepted, DTLS 1.2
+ECDSA verification fixed).
+
+### Changed
+- **WebRTC engine rtci 0.6.5 → 0.6.6.** The X25519MLKEM768 group in the rustls provider (the
+  rendezvous TLS) also sends its X25519 share, so a classical-only server needs no
+  HelloRetryRequest; ECDSA P-384 key import; DTLS 1.2 ECDSA verification takes the curve from
+  the certificate.
+
 ### Security
 - **Pairing protocol v3: ML-KEM-1024.** PAKE pairing now runs SPAKE2 + ML-KEM-1024
   (encapsulation key and ciphertext 1568 bytes; FIPS 203 section 7.2 modulus check for
