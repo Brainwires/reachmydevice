@@ -4,6 +4,11 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-05
+
+Media between the host and the native viewer keyed with SecP384r1MLKEM1024 (ML-KEM-1024 hybrid,
+RFC 10024) on rtci 0.6.7; browser viewers and the rendezvous TLS stay on X25519MLKEM768.
+
 ### Changed
 - **WebRTC engine rtci 0.6.6 → 0.6.7** (rtci, rtci-stream-driver, rtci-dtls). Adds the
   SecP384r1MLKEM1024 group (RFC 10024) and reports the negotiated DTLS group in the stats
