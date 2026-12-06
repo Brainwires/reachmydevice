@@ -4,6 +4,22 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- **WebRTC engine rtci 0.6.7 → 0.6.8** (rtci, rtci-stream-driver, rtci-dtls; lock: the 19
+  rtci crates only). No API change; the post-quantum defaults and `with_prefer_post_quantum_1024`
+  are as before. NACK: the first request for a gap leaves on the packet that reveals it
+  (was up to 100 ms later), the generator looks every 20 ms and repeats a request at most every
+  100 ms, with a 100 ms round trip assumed until one is measured. A PLI or FIR drops the NACK
+  responder's repairs still waiting for room, so the key frame is not queued behind them.
+  rtci-shared gains a deterministic random source and wall clock for `MockRuntime::deterministic(seed)`
+  (tests only, off by default).
+
+### Fixed
+- **NACKs no longer go silent for about ten seconds after a late retransmission** (rtci 0.6.8):
+  the engine's NACK generator took a retransmission that arrived after the receiver gave its
+  gap up for path reordering, held every first request back by up to 500 ms, and so asked for
+  no gap until the entry aged out; every loss became a key-frame request meanwhile.
+
 ## [0.9.3] - 2026-12-05
 
 Media between the host and the native viewer keyed with SecP384r1MLKEM1024 (ML-KEM-1024 hybrid,
