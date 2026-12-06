@@ -5,7 +5,7 @@
 //! rustls 0.23's own ring provider offers only X25519, P-256 and P-384: a
 //! recorded handshake is open to a future quantum computer. The provider here is
 //! the WebRTC engine's (`rtci_dtls::rustls_provider::ring_crypto_provider`, rtci
-//! 0.6.7): ring's cipher suites and verifiers with the key exchange groups
+//! 0.6.8): ring's cipher suites and verifiers with the key exchange groups
 //! `[X25519MLKEM768, SecP384r1MLKEM1024, X25519, secp256r1, secp384r1]`. X25519MLKEM768
 //! (draft-ietf-tls-ecdhe-mlkem, code point `0x11ec`) is ring's X25519 beside
 //! RustCrypto's pure-Rust ML-KEM-768, tested in rtci against the NIST ACVP vectors
