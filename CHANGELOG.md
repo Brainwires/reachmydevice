@@ -4,6 +4,11 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-06
+
+rtci 0.6.8: a lost packet is asked for at once, and a bug that could silence the viewer's
+requests for lost packets for about ten seconds is fixed.
+
 ### Changed
 - **WebRTC engine rtci 0.6.7 → 0.6.8** (rtci, rtci-stream-driver, rtci-dtls; lock: the 19
   rtci crates only). No API change; the post-quantum defaults and `with_prefer_post_quantum_1024`
