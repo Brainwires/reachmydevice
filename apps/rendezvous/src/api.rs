@@ -13,6 +13,7 @@
 use crate::auth;
 use crate::db::{AppState, now_unix};
 use crate::error::{AppError, AppResult};
+use crate::security::ClientIp;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -180,9 +181,10 @@ pub struct LoginBody {
 /// revoked on sign-out, unlike a durable device token.
 pub async fn login(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     Json(body): Json<LoginBody>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user_id = authenticate_user(&state, &body.username, &body.password).await?;
+    let user_id = authenticate_user(&state, &body.username, &body.password, &ip).await?;
     let session = mint_user_session(&state.pool, user_id).await?;
     Ok(Json(
         serde_json::json!({ "session": session, "username": body.username }),
@@ -233,6 +235,7 @@ pub async fn set_registration(
 /// `POST /api/devices` — register/refresh a device and issue a bearer token.
 pub async fn register_device(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(body): Json<RegisterDevice>,
 ) -> AppResult<Json<DeviceToken>> {
@@ -240,10 +243,10 @@ pub async fn register_device(
     // takes precedence; otherwise fall back to in-body username+password (the
     // native CLI clients).
     let user_id = if headers.get(axum::http::header::AUTHORIZATION).is_some() {
-        authed_user(&state, &headers).await?
+        authed_user(&state, &headers, &ip).await?
     } else {
         match (body.username.as_deref(), body.password.as_deref()) {
-            (Some(u), Some(p)) => authenticate_user(&state, u, p).await?,
+            (Some(u), Some(p)) => authenticate_user(&state, u, p, &ip).await?,
             _ => return Err(AppError::Unauthorized),
         }
     };
@@ -478,9 +481,10 @@ mod token_refresh_tests {
 /// `GET /api/devices` — list the authenticated user's devices (Basic auth).
 pub async fn list_devices(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
 ) -> AppResult<Json<Vec<DeviceRow>>> {
-    let user_id = authed_user(&state, &headers).await?;
+    let user_id = authed_user(&state, &headers, &ip).await?;
     let rows = sqlx::query_as::<_, DeviceRow>(
         "SELECT device_id, name, public_key, role, created_at, last_seen \
          FROM devices WHERE user_id = ? ORDER BY created_at",
@@ -494,10 +498,11 @@ pub async fn list_devices(
 /// `DELETE /api/devices/:device_id` — remove a device (Basic auth).
 pub async fn delete_device(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Path(device_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user_id = authed_user(&state, &headers).await?;
+    let user_id = authed_user(&state, &headers, &ip).await?;
     let res = sqlx::query("DELETE FROM devices WHERE user_id = ? AND device_id = ?")
         .bind(user_id)
         .bind(&device_id)
@@ -518,11 +523,12 @@ pub struct RenameDevice {
 /// display name changes; the token, key, and role are untouched.
 pub async fn rename_device(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Path(device_id): Path<String>,
     Json(body): Json<RenameDevice>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let user_id = authed_user(&state, &headers).await?;
+    let user_id = authed_user(&state, &headers, &ip).await?;
     let name = body.name.trim();
     if name.is_empty() {
         return Err(AppError::BadRequest("name required".into()));
@@ -732,9 +738,15 @@ pub async fn ws_ticket(
 // --- auth helpers ----------------------------------------------------------
 
 /// Resolve `(username, password)` → user id, verifying the Argon2 hash, with a
-/// per-username lockout/backoff on repeated failures.
-async fn authenticate_user(state: &AppState, username: &str, password: &str) -> AppResult<i64> {
-    if let Err(retry) = state.throttle.check(username) {
+/// lockout/backoff on repeated failures keyed per (username, client IP) plus a
+/// slower global per-username tier (see [`crate::throttle`]).
+async fn authenticate_user(
+    state: &AppState,
+    username: &str,
+    password: &str,
+    ip: &str,
+) -> AppResult<i64> {
+    if let Err(retry) = state.throttle.check(username, ip) {
         return Err(AppError::TooManyRequests(retry));
     }
     let row: Option<(i64, String)> =
@@ -767,11 +779,11 @@ async fn authenticate_user(state: &AppState, username: &str, password: &str) -> 
     drop(_permit);
     match id {
         Some(id) if ok => {
-            state.throttle.record_success(username);
+            state.throttle.record_success(username, ip);
             Ok(id)
         }
         _ => {
-            state.throttle.record_failure(username);
+            state.throttle.record_failure(username, ip);
             Err(AppError::Unauthorized)
         }
     }
@@ -876,14 +888,15 @@ pub async fn revoke_user_session(pool: &SqlitePool, token: &str) -> AppResult<()
 /// `Bearer <session>` token (from passkey login) or HTTP Basic
 /// (`username:password`). This is the single entry point for the device-management
 /// endpoints, so they work with either sign-in method.
-pub(crate) async fn authed_user(state: &AppState, headers: &HeaderMap) -> AppResult<i64> {
+/// `ip` is the trust-resolved client IP ([`ClientIp`]) for the login throttle.
+pub(crate) async fn authed_user(state: &AppState, headers: &HeaderMap, ip: &str) -> AppResult<i64> {
     if let Some(tok) = bearer_token(headers) {
         return user_id_for_session(&state.pool, &tok)
             .await?
             .ok_or(AppError::Unauthorized);
     }
     let (username, password) = basic_auth(headers)?;
-    authenticate_user(state, &username, &password).await
+    authenticate_user(state, &username, &password, ip).await
 }
 
 /// Refresh a device's `last_seen` (a heartbeat while it's connected to `/ws`), so
@@ -999,19 +1012,19 @@ mod tests {
 
         // Correct password → the user id.
         assert_eq!(
-            authenticate_user(&state, "alice", "correct horse")
+            authenticate_user(&state, "alice", "correct horse", "127.0.0.1")
                 .await
                 .unwrap(),
             uid
         );
         // Wrong password → Unauthorized.
         assert!(matches!(
-            authenticate_user(&state, "alice", "wrong").await,
+            authenticate_user(&state, "alice", "wrong", "127.0.0.1").await,
             Err(AppError::Unauthorized)
         ));
         // Unknown username → Unauthorized (runs the dummy-verify equalizer path).
         assert!(matches!(
-            authenticate_user(&state, "ghost", "whatever").await,
+            authenticate_user(&state, "ghost", "whatever", "127.0.0.1").await,
             Err(AppError::Unauthorized)
         ));
     }

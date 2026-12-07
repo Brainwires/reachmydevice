@@ -77,8 +77,10 @@ trust boundaries, the guarantees the design provides, and residual risks.
 - **Mitigation:** passwords hashed with **Argon2id** (explicitly pinned params:
   64 MiB / t=3 / p=1); device tokens stored only as **SHA-256 hashes** (a DB leak
   yields neither passwords nor live tokens). **Per-IP rate limiting** (tower_governor)
-  plus a **per-username lockout with exponential backoff** on repeated password
-  failures (defeats IP-rotating credential stuffing that per-IP limits miss).
+  plus a **login lockout with exponential backoff** on repeated password failures,
+  keyed per (username, client IP) with a slower global per-username tier (defeats
+  IP-rotating credential stuffing that per-IP limits miss, without letting one
+  address lock the owner out).
   **Registration is closed by default** (`RMD_RZ_OPEN_REGISTRATION` must be
   explicitly enabled). TLS everywhere via Caddy/Cloudflare.
 - **Residual:** no MFA yet (optional TOTP is a tracked item — but the account system
@@ -143,10 +145,14 @@ trust boundaries, the guarantees the design provides, and residual risks.
   8 sockets per client IP and a six-digit channel space; coturn runs with peer deny lists,
   `--unauthorized-ratelimit` and per-user / total / bandwidth quotas; a host drops a peer
   that stays unauthorized. The static web app is served outside the rate budget.
-- **Residual:** volumetric floods are upstream of any of this. The per-username login
-  lockout (up to an hour after repeated failures) can be triggered by anyone who knows a
-  username, locking its owner out — a deliberate trade against credential stuffing;
-  passkey login is unaffected by a password lockout only when the account uses it.
+- **Residual:** volumetric floods are upstream of any of this. The login lockout is
+  keyed per (username, client IP) — five failures, then backoff up to an hour for that
+  pair only — so an attacker on one address locks out only itself. A slower global
+  per-username tier (thirty failures across all addresses, then backoff capped at five
+  minutes) still slows IP rotation; an attacker with many addresses can trip it, but an
+  address that has signed in to the account before is exempt, and passkey login never
+  consults the throttle. A first-time sign-in from a new address can therefore be
+  delayed by at most five minutes per lock window while a distributed attack runs.
   **Registration posture:** the self-hosted default is closed registration
   (`RMD_RZ_OPEN_REGISTRATION=false`); the hosted instance **reachmy.dev runs open
   registration**, so every signed-up user can mint TURN credentials — which is why the
@@ -266,7 +272,6 @@ session, so they are out of this section's reach.
 3. TOTP MFA for the account as a second factor (the per-host connection password exists).
 4. Post-quantum identity proofs (ML-DSA) behind the `ProofAlg` tag; a signed successor-key
    statement for identity rotation first.
-5. The per-username lockout keyed on (username, client IP) with a slower global limit (A7).
 
 *(Resolved:
  — A4 unattended-access proof bound to both DTLS certificates (v3), unauthorized peers
@@ -277,4 +282,4 @@ session, so they are out of this section's reach.
  — A6 file-transfer consent, size cap, no overwrite;
  — A5 identity key encrypted at rest (Argon2id + XChaCha20-Poly1305) + zeroized + Windows ACL;
  — A3 registration closed by default, Argon2id params pinned (login and registration
-   gated), per-username login lockout.)*
+   gated), login lockout per (username, client IP) with a slower global tier.)*

@@ -4,6 +4,17 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Security
+- **L2 — the login lockout no longer lets anyone lock an account's owner out.** The
+  rendezvous locked a *username* for up to an hour after six failed passwords from
+  anywhere, so anyone who knew a username could keep its owner (or the bootstrap
+  operator) out. The throttle is now keyed per (username, client IP) — five free
+  failures, then backoff up to an hour for that pair — with a slower global per-username
+  tier (thirty failures across all addresses, backoff capped at five minutes) that an
+  address which has signed in to the account before is exempt from. Passkey login never
+  consults it. Tests: `throttle::tests::failures_from_one_address_do_not_lock_the_owner_elsewhere`,
+  `global_tier_slows_rotation_but_spares_known_good_addresses`.
+
 ## [0.10.1] - 2026-12-07
 
 The WebRTC engine moves to rtci 0.6.9 (from 0.6.8), a security patch release of the engine,
