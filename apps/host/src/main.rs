@@ -331,6 +331,12 @@ fn identity_path() -> std::path::PathBuf {
     rmd_session::settings::config_dir().join("identity.key")
 }
 
+///
+/// Fails closed: without its identity the host cannot prove itself to viewers,
+/// and an identified viewer refuses a host that presents no proof (H1), so a
+/// keyring hiccup must not silently downgrade every session. Like
+/// [`park_unconfigured`], it parks rather than exits so a supervised daemon does
+/// not restart-loop (L8).
 fn load_host_identity() -> Option<std::sync::Arc<rmd_session::DeviceIdentity>> {
     match rmd_session::DeviceIdentity::load_or_create(&identity_path()) {
         Ok(id) => {
@@ -338,8 +344,16 @@ fn load_host_identity() -> Option<std::sync::Arc<rmd_session::DeviceIdentity>> {
             Some(std::sync::Arc::new(id))
         }
         Err(e) => {
-            tracing::warn!(error=%e, "could not load host identity; viewers can't verify this host");
-            None
+            tracing::error!(
+                error = %e,
+                path = %identity_path().display(),
+                "could not load the host identity; refusing to serve without it (viewers \
+                 would see an unverifiable host). Fix the key file / keyring access \
+                 (RMD_KEY_PASSPHRASE, key.env) and restart the service. Idling."
+            );
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
     }
 }

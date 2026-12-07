@@ -10,6 +10,25 @@ changed (see Security); a 0.9.x viewer and a host of this version refuse each ot
 other way round. Update both ends.
 
 ### Security
+- **H1 — the native viewer no longer accepts a `HelloAck` without a host identity proof.**
+  A `HelloAck` with no `host_public_key` / `host_proof` used to count as "nothing to verify"
+  and the session was shown as paired; a malicious rendezvous (threat-model A2) could answer
+  the viewer's signaling itself, prompt for the connection password with a proof-less
+  `password_required` ack and receive it, plus the viewer's clipboard and files. Now
+  (`rmd_session::viewer::check_host_proof`) an identified viewer treats a missing proof as a
+  failed verification: `HostIdentity { verified: false }` and `Paired(false)`, no password
+  prompt, and the session refuses to send a password or a clipboard change until the host has
+  proved itself. The host puts its proof on **every** ack it sends — the `password_required`
+  and reject acks included — so the viewer authenticates the host before it discloses the
+  password. The viewer app opens the session screen, forwards input and sends files only with
+  `host_verified == Some(true)`; a quick-connect / LAN session (no device selected from an
+  account) pins the proven key on first use, refuses a changed one, and shows "host key
+  UNVERIFIED (trusted on first use)" in the HUD. `rmdd` fails closed when its identity cannot
+  be loaded (it parks like an unconfigured host instead of serving unverifiable sessions, L8).
+  Tests: `viewer::tests::missing_host_proof_fails_closed_for_an_identified_viewer`,
+  `host_proof_verifies_only_under_its_key_and_binding`, and the loopback
+  `tests/host_proof.rs` (`password_required_without_host_proof_is_refused_and_no_password_leaves`,
+  `accepted_ack_without_host_proof_is_not_paired`, `signed_acks_prompt_for_the_password_and_pair`).
 - **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
   lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
   marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses

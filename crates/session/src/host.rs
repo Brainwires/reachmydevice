@@ -1156,12 +1156,23 @@ fn handle_control(
             // (`password_required`), prompting the viewer to ask + retry — but only
             // once the device-identity checks passed, so we never prompt an
             // otherwise-rejected peer. Brute-force throttled per connection (M5).
+            // Every ack the host sends carries its identity proof (bound to this
+            // DTLS session), the `password_required` ones included: the viewer
+            // authenticates the host BEFORE it discloses the connection password.
+            let signed = |ack: proto::Envelope| match host_identity {
+                Some(id) => proto::with_host_proof(
+                    ack,
+                    id.public_key_bytes().to_vec(),
+                    id.access_proof(local_fingerprint).to_vec(),
+                ),
+                None => ack,
+            };
             if decision.is_ok() {
                 if pw_throttle.locked() {
                     authorized.store(false, Ordering::Relaxed);
-                    let ack = proto::hello_ack_password_required(
+                    let ack = signed(proto::hello_ack_password_required(
                         "too many password attempts; wait and retry",
-                    );
+                    ));
                     transport.send_data(Bytes::from(proto::encode(&ack)));
                     tracing::warn!(
                         viewer = %h.device_name,
@@ -1173,7 +1184,9 @@ fn handle_control(
                 if !verify_connect_password(connect_password, &h.password) {
                     pw_throttle.record_failure();
                     authorized.store(false, Ordering::Relaxed);
-                    let ack = proto::hello_ack_password_required("connection password required");
+                    let ack = signed(proto::hello_ack_password_required(
+                        "connection password required",
+                    ));
                     transport.send_data(Bytes::from(proto::encode(&ack)));
                     tracing::warn!(
                         viewer = %h.device_name,
@@ -1198,16 +1211,7 @@ fn handle_control(
                     video.resume();
                     // Prove the host's identity bound to this DTLS session so the
                     // viewer can authenticate the real endpoint (closes A2 MITM).
-                    let ack = match host_identity {
-                        Some(id) => proto::hello_ack_ok_signed(
-                            device_name,
-                            0,
-                            id.public_key_bytes().to_vec(),
-                            id.access_proof(local_fingerprint).to_vec(),
-                            host_codec,
-                        ),
-                        None => proto::hello_ack_ok(device_name, 0, host_codec),
-                    };
+                    let ack = signed(proto::hello_ack_ok(device_name, 0, host_codec));
                     transport.send_data(Bytes::from(proto::encode(&ack)));
                     // Advertise the host's displays so the viewer can switch monitors.
                     let list = proto::display_list(video.descriptors());
@@ -1218,7 +1222,7 @@ fn handle_control(
                     // Stay unauthorized: the peer's subsequent messages keep being
                     // dropped, and no screen is streamed.
                     authorized.store(false, Ordering::Relaxed);
-                    let ack = proto::hello_ack_reject(reason.clone());
+                    let ack = signed(proto::hello_ack_reject(reason.clone()));
                     transport.send_data(Bytes::from(proto::encode(&ack)));
                     tracing::warn!(%reason, viewer = %h.device_name, "rejected viewer");
                 }

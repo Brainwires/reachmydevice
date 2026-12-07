@@ -201,6 +201,22 @@ pub fn hello_ack_ok_signed(
     }))
 }
 
+/// Attach the host's identity proof to a `HelloAck` envelope (no-op on other
+/// payloads). The host puts its proof on EVERY ack it sends once DTLS is up,
+/// including `password_required`, so a viewer authenticates the host before it
+/// discloses the connection password.
+pub fn with_host_proof(
+    mut env: Envelope,
+    host_public_key: Vec<u8>,
+    host_proof: Vec<u8>,
+) -> Envelope {
+    if let Some(pb::envelope::Payload::HelloAck(a)) = env.payload.as_mut() {
+        a.host_public_key = host_public_key;
+        a.host_proof = host_proof;
+    }
+    env
+}
+
 /// A rejecting `HelloAck` carrying the reason (e.g. version mismatch).
 pub fn hello_ack_reject(reason: impl Into<String>) -> Envelope {
     envelope(pb::envelope::Payload::HelloAck(HelloAck {

@@ -247,9 +247,8 @@ fn nal_type(annexb: &[u8], range: (usize, usize)) -> Option<u8> {
 /// when nothing is dropped (the normal case).
 fn drop_svc_nal_units(annexb: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let ranges = annexb_nal_ranges(annexb);
-    let dropped = |r: &(usize, usize)| {
-        nal_type(annexb, *r).is_some_and(|t| DROPPED_NAL_TYPES.contains(&t))
-    };
+    let dropped =
+        |r: &(usize, usize)| nal_type(annexb, *r).is_some_and(|t| DROPPED_NAL_TYPES.contains(&t));
     if !ranges.iter().any(dropped) {
         return std::borrow::Cow::Borrowed(annexb);
     }
@@ -426,10 +425,22 @@ mod tests {
         let sps_a = [0u8, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0x8c, 0x8d, 0x40];
         let sps_b = [0u8, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0x8c, 0x8d, 0x41];
         let idr_only = [0u8, 0, 0, 1, 0x65, 0x88];
-        assert!(!dec.reset_on_sps_change(&sps_a).unwrap(), "first SPS: adopted");
-        assert!(!dec.reset_on_sps_change(&sps_a).unwrap(), "same SPS: no reset");
-        assert!(!dec.reset_on_sps_change(&idr_only).unwrap(), "no SPS: no reset");
-        assert!(dec.reset_on_sps_change(&sps_b).unwrap(), "changed SPS: reset");
+        assert!(
+            !dec.reset_on_sps_change(&sps_a).unwrap(),
+            "first SPS: adopted"
+        );
+        assert!(
+            !dec.reset_on_sps_change(&sps_a).unwrap(),
+            "same SPS: no reset"
+        );
+        assert!(
+            !dec.reset_on_sps_change(&idr_only).unwrap(),
+            "no SPS: no reset"
+        );
+        assert!(
+            dec.reset_on_sps_change(&sps_b).unwrap(),
+            "changed SPS: reset"
+        );
         assert_eq!(dec.active_sps.as_deref(), Some(&sps_b[4..]));
         assert!(!dec.reset_on_sps_change(&sps_b).unwrap());
     }
