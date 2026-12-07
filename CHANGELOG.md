@@ -4,6 +4,15 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+### Changed
+- **`allow_classical_pairing` is now `allow_classical_key_exchange`.** Since 0.10.1 the
+  setting also governed sessions (the native viewer's post-quantum DTLS requirement), and
+  with classical pairing removed (L10, below) sessions are all it governs. The viewer's
+  checkbox reads "Allow a classical key exchange (older hosts, not post-quantum)" and writes
+  the new key (removing the old one). The old key is still read as an alias when the new
+  one is absent, for one release. Test: `settings::tests::legacy_allow_classical_pairing_is_an_alias`.
+  See `docs/threat-model.md`, "Post-quantum".
+
 ### Security
 - **L2 — the login lockout no longer lets anyone lock an account's owner out.** The
   rendezvous locked a *username* for up to an hour after six failed passwords from

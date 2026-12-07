@@ -205,9 +205,10 @@ struct App {
     /// True when we generated the code (and are showing it); false when entering one.
     pair_generated: bool,
     pair_status: Option<String>,
-    /// The `allow_classical_pairing` setting: also pair with a v1 (not
-    /// post-quantum) device. Off by default; persisted in `settings_path`.
-    allow_classical_pairing: bool,
+    /// The `allow_classical_key_exchange` setting: also accept a classical (not
+    /// post-quantum) DTLS key exchange from a host. Off by default; persisted in
+    /// `settings_path` (the pre-rename `allow_classical_pairing` is read as an alias).
+    allow_classical_key_exchange: bool,
     /// This viewer's encrypted settings store (`<config_dir>/settings.enc`).
     settings_path: PathBuf,
     bind_addr: String,
@@ -283,9 +284,9 @@ impl App {
         };
         let this_device_id = identity.device_id();
         let settings_path = config_dir.join("settings.enc");
-        // Post-quantum pairing is required unless the user turned this on.
-        let allow_classical_pairing = SettingsStore::load(&identity, &settings_path)
-            .map(|s| rmd_settings::allow_classical_pairing(&s))
+        // Sessions require a post-quantum key exchange unless the user turned this on.
+        let allow_classical_key_exchange = SettingsStore::load(&identity, &settings_path)
+            .map(|s| rmd_settings::allow_classical_key_exchange(&s))
             .unwrap_or(false);
 
         let device_name = std::env::var("RMD_NAME").unwrap_or_else(|_| "rmd-viewer".into());
@@ -325,7 +326,7 @@ impl App {
             pair_code: String::new(),
             pair_generated: false,
             pair_status: None,
-            allow_classical_pairing,
+            allow_classical_key_exchange,
             settings_path,
             bind_addr,
             selected_host: None,
@@ -400,8 +401,8 @@ impl App {
             // to hosts that enforce unattended access.
             identity: Some(std::sync::Arc::new(self.identity.clone())),
             // Sessions take only a post-quantum hybrid DTLS key exchange unless the
-            // user allows classical peers (`allow_classical_pairing`).
-            require_post_quantum: !self.allow_classical_pairing,
+            // user allows a classical one (`allow_classical_key_exchange`).
+            require_post_quantum: !self.allow_classical_key_exchange,
         };
         match ViewerSession::start(cfg, signaling) {
             Ok(session) => {
@@ -757,21 +758,23 @@ impl App {
         });
     }
 
-    /// Persist the `allow_classical_pairing` setting in this viewer's encrypted
-    /// settings store.
-    fn set_allow_classical_pairing(&mut self, allow: bool) {
+    /// Persist the `allow_classical_key_exchange` setting in this viewer's
+    /// encrypted settings store (dropping the pre-rename key, so the two cannot
+    /// disagree).
+    fn set_allow_classical_key_exchange(&mut self, allow: bool) {
         let path = self.settings_path.clone();
         let res = (|| -> anyhow::Result<()> {
             let _lock = rmd_settings::lock(&path)?;
             let mut store = SettingsStore::load(&self.identity, &path)?;
             store.set(
-                rmd_settings::KEY_ALLOW_CLASSICAL_PAIRING,
+                rmd_settings::KEY_ALLOW_CLASSICAL_KEY_EXCHANGE,
                 if allow { "true" } else { "false" },
             );
+            store.remove(rmd_settings::LEGACY_KEY_ALLOW_CLASSICAL_PAIRING);
             store.save(&self.identity, &path)
         })();
         match res {
-            Ok(()) => self.allow_classical_pairing = allow,
+            Ok(()) => self.allow_classical_key_exchange = allow,
             Err(e) => self.pair_status = Some(format!("could not save the setting: {e}")),
         }
     }
@@ -813,24 +816,23 @@ impl App {
             }
 
             ui.add_space(8.0);
-            let mut allow = self.allow_classical_pairing;
+            let mut allow = self.allow_classical_key_exchange;
             if ui
                 .checkbox(
                     &mut allow,
-                    "Allow classical pairing (older devices, not post-quantum)",
+                    "Allow a classical key exchange (older hosts, not post-quantum)",
                 )
                 .on_hover_text(
-                    "Pairing is post-quantum (SPAKE2 + ML-KEM-1024, or ML-KEM-768 with a \
-                     0.9 device) and required by default. \
-                     Sessions are too: the viewer accepts only a post-quantum DTLS key \
-                     exchange from the host. \
-                     Turn this on only to pair with a device running an older ReachMyDevice; \
-                     such a pairing is marked classical. It also lets sessions fall back to a \
-                     classical DTLS key exchange.",
+                    "Sessions are post-quantum: the viewer accepts only a post-quantum \
+                     hybrid DTLS key exchange (SecP384r1MLKEM1024 or X25519MLKEM768) from \
+                     the host. Turn this on only to reach a host that cannot offer one; its \
+                     sessions then key classically. Pairing is always post-quantum \
+                     (SPAKE2 + ML-KEM-1024, or ML-KEM-768 with a 0.9 device) whatever \
+                     this says.",
                 )
                 .changed()
             {
-                self.set_allow_classical_pairing(allow);
+                self.set_allow_classical_key_exchange(allow);
             }
 
             ui.add_space(12.0);

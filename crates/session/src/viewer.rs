@@ -37,7 +37,7 @@ pub struct ViewerConfig {
     pub identity: Option<Arc<crate::identity::DeviceIdentity>>,
     /// Accept only a post-quantum hybrid DTLS key exchange from the host
     /// (`rmd_transport::TransportConfig::require_post_quantum`). On by default;
-    /// the viewer app turns it off with `allow_classical_pairing`.
+    /// the viewer app turns it off with `allow_classical_key_exchange`.
     pub require_post_quantum: bool,
 }
 

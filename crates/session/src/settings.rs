@@ -46,22 +46,31 @@ pub const KEY_SCREENCAST_RESTORE_TOKEN: &str = "screencast_restore_token";
 /// survives with no physical display). Ignored on X11/macOS. Default `monitor`.
 pub const KEY_CAPTURE_SOURCE: &str = "capture_source";
 
-/// Direct pairing: also pair with a device that speaks only the classical v1
-/// protocol (SPAKE2 alone, not post-quantum). Off by default: such a device is
-/// refused, and a pairing made with it on is marked classical. The native viewer
-/// also reads it for sessions: off, it accepts only a post-quantum hybrid DTLS
-/// key exchange from the host (`ViewerConfig::require_post_quantum`). Read with
-/// [`allow_classical_pairing`]; `true`/`1`/`yes`/`on` turn it on.
-pub const KEY_ALLOW_CLASSICAL_PAIRING: &str = "allow_classical_pairing";
+/// The native viewer: also accept a classical (not post-quantum) DTLS key
+/// exchange from the host. Off by default: the viewer accepts only a
+/// post-quantum hybrid (`ViewerConfig::require_post_quantum`). Read with
+/// [`allow_classical_key_exchange`]; `true`/`1`/`yes`/`on` turn it on.
+pub const KEY_ALLOW_CLASSICAL_KEY_EXCHANGE: &str = "allow_classical_key_exchange";
 
-/// Whether [`KEY_ALLOW_CLASSICAL_PAIRING`] is on in `store` (default off).
-pub fn allow_classical_pairing(store: &SettingsStore) -> bool {
-    store.get(KEY_ALLOW_CLASSICAL_PAIRING).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
+/// The setting's name until this release, when it also allowed classical v1
+/// pairing (removed, L10). Still read as an alias of
+/// [`KEY_ALLOW_CLASSICAL_KEY_EXCHANGE`] for one release when the new key is
+/// absent; writers set the new key and remove this one.
+pub const LEGACY_KEY_ALLOW_CLASSICAL_PAIRING: &str = "allow_classical_pairing";
+
+/// Whether [`KEY_ALLOW_CLASSICAL_KEY_EXCHANGE`] is on in `store` (default off).
+/// The new key wins when present; otherwise the legacy
+/// [`LEGACY_KEY_ALLOW_CLASSICAL_PAIRING`] value is used.
+pub fn allow_classical_key_exchange(store: &SettingsStore) -> bool {
+    store
+        .get(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE)
+        .or_else(|| store.get(LEGACY_KEY_ALLOW_CLASSICAL_PAIRING))
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
 }
 
 /// In-memory view of the settings, persisted as one encrypted blob.
@@ -256,14 +265,14 @@ mod tests {
 
         let mut s = SettingsStore::default();
         assert!(
-            !allow_classical_pairing(&s),
-            "classical pairing is off by default"
+            !allow_classical_key_exchange(&s),
+            "a classical key exchange is off by default"
         );
-        s.set(KEY_ALLOW_CLASSICAL_PAIRING, "true");
-        assert!(allow_classical_pairing(&s));
-        s.set(KEY_ALLOW_CLASSICAL_PAIRING, "false");
-        assert!(!allow_classical_pairing(&s));
-        s.remove(KEY_ALLOW_CLASSICAL_PAIRING);
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "true");
+        assert!(allow_classical_key_exchange(&s));
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "false");
+        assert!(!allow_classical_key_exchange(&s));
+        s.remove(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE);
         s.set(KEY_TOKEN, "tok-123");
         s.set(KEY_PASSWORD, "taco");
         s.save(&id, &path).unwrap();
@@ -297,6 +306,21 @@ mod tests {
         s.set(KEY_PASSWORD, "x");
         assert!(s.remove(KEY_PASSWORD));
         assert!(!s.remove(KEY_PASSWORD));
+    }
+
+    /// The pre-rename key `allow_classical_pairing` is still honoured when the new
+    /// key is absent, and the new key wins when both are set.
+    #[test]
+    fn legacy_allow_classical_pairing_is_an_alias() {
+        let mut s = SettingsStore::default();
+        s.set(LEGACY_KEY_ALLOW_CLASSICAL_PAIRING, "on");
+        assert!(allow_classical_key_exchange(&s), "legacy key read as alias");
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "false");
+        assert!(!allow_classical_key_exchange(&s), "the new key wins");
+        s.remove(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE);
+        s.set(LEGACY_KEY_ALLOW_CLASSICAL_PAIRING, "false");
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "yes");
+        assert!(allow_classical_key_exchange(&s), "the new key wins");
     }
 
     /// L9: values live in `Zeroizing` strings (scrubbed on overwrite, removal and

@@ -235,8 +235,9 @@ session, so they are out of this section's reach.
   DTLS 1.3 with SecP384r1MLKEM1024 or X25519MLKEM768 and refuses any other ClientHello with
   insufficient_security: a downgrade to a classical group or to DTLS 1.2 ends the session
   instead of keying it classically. On by default (`ViewerConfig::require_post_quantum`);
-  `allow_classical_pairing` on the viewer turns it off with the rest of the classical
-  fallbacks. Every host a native viewer can reach (0.10.x) offers the hybrids. The host does
+  `allow_classical_key_exchange` on the viewer (the checkbox "Allow a classical key
+  exchange"; until 0.10.1 named `allow_classical_pairing`, which is still read as an alias
+  for one release) turns it off. Every host a native viewer can reach (0.10.x) offers the hybrids. The host does
   not require it, because the same host peer connection serves the browser web viewer (below),
   and the host does not know which kind of viewer will answer when it builds it.
 - **Rendezvous TLS stays on X25519MLKEM768.** The reachmy.dev edge (Cloudflare) refuses
