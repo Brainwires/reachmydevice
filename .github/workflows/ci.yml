@@ -55,10 +55,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            nasm pkg-config xvfb clang \
+            nasm pkg-config xvfb clang minisign \
             libx11-dev libxext-dev libxtst-dev libxdamage-dev libxcb1-dev \
             libxkbcommon-dev libwayland-dev \
             libpipewire-0.3-dev libspa-0.2-dev
+      # install.sh's download verification (M2): a missing / bad / mis-named
+      # signature and a downgrade are refused; needs only sh, curl and minisign.
+      - name: Installer verification harness
+        run: sh deploy/release/tests/install-verify.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy

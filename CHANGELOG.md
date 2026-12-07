@@ -111,6 +111,20 @@ other way round. Update both ends.
   `filexfer::tests::chunk_past_the_offered_size_is_refused_without_writing`,
   `oversized_or_badly_named_offers_are_refused_before_any_write`,
   `offers_wait_for_consent_unless_auto_accept`, `received_file_never_overwrites_an_existing_one`.
+- **M2 — `install.sh` requires a signature.** It verified the minisign signature only when a
+  verifier happened to be installed, otherwise trusted a `SHA256SUMS` fetched from the same
+  release, and otherwise proceeded "on HTTPS trust only"; it took the first entry of
+  `/releases` (pre-releases included) and never checked which file a signature was made for.
+  Now a verifier (`minisign` or `rsign2`) is required and the signature's **trusted comment
+  must name the exact tarball** (releases are signed with `-t <file>`; a validly signed older
+  artifact re-uploaded under a newer tag is refused; the legacy comment is accepted only for
+  a version the user pinned with `RMD_VERSION`); `RMD_ALLOW_UNSIGNED=1` is the only way to
+  install with just the same-origin checksum, and it says so; a **downgrade** of an installed
+  newer version is refused without `RMD_FORCE=1`; the release comes from `/releases/latest`
+  (no pre-releases), falling back to the newest release that has this platform's tarball
+  when the latest is still being uploaded. `RMD_RELEASE_BASE` points the script at a local
+  release directory for tests. Test: `deploy/release/tests/install-verify.sh` (ten cases over a
+  fake release; runs in the Linux CI job with minisign).
 - **M3 — `rmdd pair <code>` enrols a viewer on the host, and the dead QR seed-transfer code
   is gone.** Pairing only ever pinned the host in the *viewer's* `known_peers`; nothing wrote
   the host's `authorized_keys`, so hosts stayed trust-on-first-use from the registry key and
