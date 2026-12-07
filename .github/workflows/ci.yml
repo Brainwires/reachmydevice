@@ -214,7 +214,7 @@ jobs:
       - name: cargo-deny
         run: cargo deny check advisories licenses bans sources
       - name: cargo-deny (web viewer lockfile)
-        run: cargo deny --manifest-path apps/web-viewer/Cargo.toml check advisories sources bans
+        run: cargo deny --manifest-path apps/web-viewer/Cargo.toml --config deny.toml check advisories sources bans
 
   # Fuzz the untrusted-input parsers (protobuf decode, file-transfer state
   # machine, signaling frame) for a short time each. Uses nightly + cargo-fuzz;
