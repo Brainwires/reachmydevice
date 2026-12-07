@@ -108,9 +108,21 @@ pub enum SignalMsg {
 pub enum TransportEvent {
     /// Local SDP/ICE to deliver to the peer via signaling.
     LocalSignal(SignalMsg),
-    /// ICE connected and DTLS established (media/data can flow).
-    Connected,
-    /// The peer connection dropped.
+    /// ICE connected and DTLS established (media/data can flow), with the DTLS
+    /// certificate fingerprints of this session in RFC 8122 form
+    /// (`"SHA-256 AB:CD:…"`, upper case): `local_fingerprint` is our own
+    /// certificate's, as the engine wrote it into our local description;
+    /// `remote_fingerprint` is computed from the peer certificate the DTLS
+    /// handshake **verified** (not from the peer's SDP, which is unauthenticated
+    /// signaling). The access proofs are bound to both (`rmd_session::identity`).
+    Connected {
+        local_fingerprint: String,
+        remote_fingerprint: String,
+    },
+    /// The peer connection dropped, or the driver is about to rebuild it (a
+    /// second answer/offer after negotiation, a requested restart): the session
+    /// that was `Connected` is over, and everything the app derived from it (its
+    /// fingerprints, its authorization) is void. Emitted once per `Connected`.
     Disconnected,
     /// A reassembled H.264 access unit from the remote track (viewer side).
     Video { annexb: Bytes, ts_hint: u64 },

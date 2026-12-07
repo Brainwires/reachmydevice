@@ -1,18 +1,14 @@
-//! Direct device pairing — a QR seed-transfer (co-located) and a SPAKE2 PAKE
-//! (remote), establishing a shared pairing key **without trusting the relay**.
+//! Direct device pairing — a SPAKE2 PAKE over a short human-transferred code,
+//! establishing a shared pairing key **without trusting the relay**.
 //!
-//! - **QR seed-transfer:** the presenter shows a [`PairingTicket`] — its identity
-//!   key + a 256-bit one-time `seed` + a relay locator + an expiry. The QR pixels
-//!   are the confidential channel, so the seed transfers MITM-free; both sides
-//!   HKDF it, bound to the sorted identity keys, into a shared key.
-//! - **SPAKE2 PAKE:** both sides run SPAKE2 over a short human-transferred code —
-//!   MITM-safe even over the untrusted relay (an attacker gets one online guess).
-//!   The result is HKDF-bound to both identity keys.
-//!
-//! Either way the output is a 32-byte pairing key. A short [`confirmation`] tag
-//! lets the two sides detect a mismatch (wrong code / wrong seed) before trusting
-//! it. The key then authenticates the subsequent session and/or issues the
-//! minimal stored anchor for unattended reconnection.
+//! Both sides run SPAKE2 over the code — MITM-safe even over the untrusted relay
+//! (an attacker gets one online guess) — and the result is HKDF-bound to both
+//! identity keys. The output is a 32-byte pairing key; a short [`confirmation`]
+//! tag lets the two sides detect a mismatch (wrong code) before trusting it. The
+//! key then authenticates the subsequent session and/or issues the minimal stored
+//! anchor for unattended reconnection. (An earlier QR seed-transfer variant was
+//! never wired to a UI and was removed; the code's secret part travels by voice,
+//! chat or by reading it off the other screen.)
 //!
 //! ## Post-quantum pairing (protocol v2)
 //!
@@ -61,7 +57,6 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Ticket format magic ("ReachMyDevice Pairing v1").
-const TICKET_MAGIC: &[u8; 4] = b"ORP1";
 /// Domain-separation tag for all pairing key derivations.
 const PAIR_TAG: &[u8] = b"rmd-pairing-v1";
 /// The salt of the v2 (post-quantum hybrid) pairing key.
@@ -152,92 +147,6 @@ pub fn negotiate(ours: &[u8], theirs: &[u8]) -> Option<u8> {
     ours.iter().copied().filter(|v| theirs.contains(v)).max()
 }
 
-/// A QR pairing ticket: everything a scanner needs to derive the shared key.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PairingTicket {
-    /// The presenter's ed25519 identity public key.
-    pub identity_pubkey: [u8; 32],
-    /// A 256-bit one-time secret — the trust root, carried in the QR pixels.
-    pub seed: [u8; 32],
-    /// Relay locator (WebSocket URL, or an ephemeral rendezvous code).
-    pub relay: String,
-    /// Expiry (seconds since the Unix epoch); scanners reject stale tickets.
-    pub expiry_unix: u64,
-}
-
-impl PairingTicket {
-    /// Create a fresh ticket with a random seed.
-    pub fn new(
-        identity_pubkey: [u8; 32],
-        relay: impl Into<String>,
-        expiry_unix: u64,
-    ) -> anyhow::Result<Self> {
-        let mut seed = [0u8; 32];
-        getrandom::getrandom(&mut seed).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
-        Ok(Self {
-            identity_pubkey,
-            seed,
-            relay: relay.into(),
-            expiry_unix,
-        })
-    }
-
-    /// Compact binary encoding (`MAGIC ‖ pubkey ‖ seed ‖ expiry ‖ relay`).
-    pub fn encode(&self) -> Vec<u8> {
-        let relay = self.relay.as_bytes();
-        let mut out = Vec::with_capacity(4 + 32 + 32 + 8 + 2 + relay.len());
-        out.extend_from_slice(TICKET_MAGIC);
-        out.extend_from_slice(&self.identity_pubkey);
-        out.extend_from_slice(&self.seed);
-        out.extend_from_slice(&self.expiry_unix.to_le_bytes());
-        out.extend_from_slice(&(relay.len() as u16).to_le_bytes());
-        out.extend_from_slice(relay);
-        out
-    }
-
-    /// Decode a binary ticket.
-    pub fn decode(bytes: &[u8]) -> anyhow::Result<Self> {
-        let fixed = 4 + 32 + 32 + 8 + 2;
-        anyhow::ensure!(
-            bytes.len() >= fixed && &bytes[..4] == TICKET_MAGIC,
-            "not an ReachMyDevice pairing ticket"
-        );
-        let mut o = 4;
-        let identity_pubkey: [u8; 32] = bytes[o..o + 32].try_into().unwrap();
-        o += 32;
-        let seed: [u8; 32] = bytes[o..o + 32].try_into().unwrap();
-        o += 32;
-        let expiry_unix = u64::from_le_bytes(bytes[o..o + 8].try_into().unwrap());
-        o += 8;
-        let rlen = u16::from_le_bytes(bytes[o..o + 2].try_into().unwrap()) as usize;
-        o += 2;
-        anyhow::ensure!(bytes.len() >= o + rlen, "truncated pairing ticket");
-        let relay = String::from_utf8(bytes[o..o + rlen].to_vec())
-            .map_err(|_| anyhow::anyhow!("relay is not valid UTF-8"))?;
-        Ok(Self {
-            identity_pubkey,
-            seed,
-            relay,
-            expiry_unix,
-        })
-    }
-
-    /// Hex string suitable for a QR payload or a copyable code.
-    pub fn to_code(&self) -> String {
-        hex::encode(self.encode())
-    }
-
-    /// Parse a hex code back into a ticket.
-    pub fn from_code(s: &str) -> anyhow::Result<Self> {
-        Self::decode(&hex::decode(s.trim())?)
-    }
-
-    /// Whether the ticket has expired as of `now_unix`.
-    pub fn is_expired(&self, now_unix: u64) -> bool {
-        now_unix > self.expiry_unix
-    }
-}
-
 /// HKDF-SHA256(ikm, salt=PAIR_TAG, info=sorted(pubkeys)) → 32-byte key. Sorting
 /// the keys means both devices derive the same key regardless of who scanned.
 fn kdf(ikm: &[u8], pubkey_a: &[u8; 32], pubkey_b: &[u8; 32]) -> Zeroizing<[u8; 32]> {
@@ -251,15 +160,6 @@ fn kdf(ikm: &[u8], pubkey_a: &[u8; 32], pubkey_b: &[u8; 32]) -> Zeroizing<[u8; 3
     hk.expand(&info, okm.as_mut())
         .expect("32 is a valid HKDF length");
     okm
-}
-
-/// Derive the shared pairing key from a QR ticket's seed, bound to both identities.
-pub fn derive_key_from_seed(
-    seed: &[u8; 32],
-    pubkey_a: &[u8; 32],
-    pubkey_b: &[u8; 32],
-) -> Zeroizing<[u8; 32]> {
-    kdf(seed, pubkey_a, pubkey_b)
 }
 
 /// A **directional** confirmation tag over a pairing key. Each side sends the tag
@@ -301,36 +201,48 @@ pub fn tags_equal(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Render a pairing ticket as a compact Unicode QR code for a terminal, so a
-/// headless host can display its pairing QR (the GUI viewer renders an image).
-/// The QR encodes the ticket's hex code — scanning it recovers the ticket.
-pub fn render_qr_terminal(ticket: &PairingTicket) -> anyhow::Result<String> {
-    use qrcode::render::unicode;
-    let qr = qrcode::QrCode::new(ticket.to_code().as_bytes())
-        .map_err(|e| anyhow::anyhow!("qr encode: {e}"))?;
-    Ok(qr.render::<unicode::Dense1x2>().quiet_zone(true).build())
-}
-
 /// Alphabet for the pairing-code secret: lowercase minus ambiguous letters
-/// (i, l, o, u) plus digits 2–9 — easy to read aloud / type. 31 symbols.
+/// (i, l, o, u) plus digits 2–9 — easy to read aloud / type. 30 symbols.
 const CODE_ALPHABET: &[u8] = b"abcdefghjkmnpqrstvwxyz23456789";
+/// Secret length in symbols (8 × log2(30) ≈ 39 bits).
+const CODE_SECRET_LEN: usize = 8;
+/// Channel space: six decimal digits. The channel is public and the relay's
+/// pairing rooms are keyed by it, so a wider space makes squatting every room
+/// (two sockets per channel) impractical (M5); it costs the user three more
+/// digits to read out.
+const CODE_CHANNELS: u32 = 1_000_000;
 
 /// Generate a human-transferable pairing code: `"<channel>-<secret>"`.
 ///
-/// The **channel** (a short number) is a *public* rendezvous id — it routes the
-/// relay mailbox and the relay sees it. The **secret** (~40 bits) is the SPAKE2
-/// password and is **never** sent to the relay. Splitting them this way (à la
-/// Magic Wormhole) is what keeps a low-entropy code safe over an untrusted relay:
-/// the relay can't brute-force the PAKE because it never learns the secret.
+/// The **channel** (a six-digit number) is a *public* rendezvous id — it routes
+/// the relay mailbox and the relay sees it. The **secret** (~39 bits) is the
+/// SPAKE2 password and is **never** sent to the relay. Splitting them this way (à
+/// la Magic Wormhole) is what keeps a low-entropy code safe over an untrusted
+/// relay: the relay can't brute-force the PAKE because it never learns the
+/// secret. Both parts are drawn by rejection sampling, so no symbol is favoured.
 pub fn generate_pairing_code() -> anyhow::Result<String> {
-    let mut raw = [0u8; 10];
-    getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
-    let channel = (u16::from(raw[0]) << 8 | u16::from(raw[1])) % 1000; // 0..999
-    let secret: String = raw[2..]
-        .iter()
-        .map(|&b| CODE_ALPHABET[b as usize % CODE_ALPHABET.len()] as char)
-        .collect();
-    Ok(format!("{channel}-{secret}"))
+    let channel = uniform_below(CODE_CHANNELS)?;
+    let mut secret = String::with_capacity(CODE_SECRET_LEN);
+    for _ in 0..CODE_SECRET_LEN {
+        let i = uniform_below(CODE_ALPHABET.len() as u32)? as usize;
+        secret.push(CODE_ALPHABET[i] as char);
+    }
+    Ok(format!("{channel:06}-{secret}"))
+}
+
+/// A uniform random integer in `0..n` from the OS CSPRNG (rejection sampling
+/// over 32-bit draws; `n` is tiny next to 2^32, so a retry is rare).
+fn uniform_below(n: u32) -> anyhow::Result<u32> {
+    debug_assert!(n > 0);
+    let zone = u32::MAX - (u32::MAX % n);
+    loop {
+        let mut raw = [0u8; 4];
+        getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
+        let v = u32::from_le_bytes(raw);
+        if v < zone {
+            return Ok(v % n);
+        }
+    }
 }
 
 /// Split a pairing code into `(channel, secret)` on the first `-`. The channel is
@@ -675,33 +587,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ticket_roundtrip_and_expiry() {
-        let t = PairingTicket::new([7u8; 32], "wss://relay/ws#abc", 1_000).unwrap();
-        let back = PairingTicket::decode(&t.encode()).unwrap();
-        assert_eq!(t, back);
-        let back2 = PairingTicket::from_code(&t.to_code()).unwrap();
-        assert_eq!(t, back2);
-        assert!(!t.is_expired(999));
-        assert!(t.is_expired(1_001));
-        assert!(PairingTicket::decode(b"nope").is_err());
-    }
-
-    #[test]
-    fn ticket_renders_a_terminal_qr() {
-        let t = PairingTicket::new([3u8; 32], "42-abc", 9_999).unwrap();
-        let qr = render_qr_terminal(&t).unwrap();
-        // A real QR: multi-line block art containing the module glyphs.
-        assert!(qr.lines().count() > 10);
-        assert!(qr.contains('█') || qr.contains('▀') || qr.contains('▄'));
-    }
-
-    #[test]
-    fn seed_transfer_agrees_regardless_of_scan_order() {
+    fn kdf_agrees_regardless_of_key_order() {
         let (pa, pb) = ([1u8; 32], [2u8; 32]);
         let seed = [42u8; 32];
-        // Presenter derives (pa, pb); scanner derives (pb, pa). Same key (sorted).
-        let ka = derive_key_from_seed(&seed, &pa, &pb);
-        let kb = derive_key_from_seed(&seed, &pb, &pa);
+        // One side derives (pa, pb); the other (pb, pa). Same key (sorted).
+        let ka = kdf(&seed, &pa, &pb);
+        let kb = kdf(&seed, &pb, &pa);
         assert_eq!(*ka, *kb);
         // Same key + same role label → same tag; different roles → different tags
         // (this directionality is what defeats a reflection attack).
@@ -713,8 +604,8 @@ mod tests {
             confirmation(&ka, b"initiator"),
             confirmation(&ka, b"responder")
         );
-        // A different seed yields a different key.
-        let kc = derive_key_from_seed(&[43u8; 32], &pa, &pb);
+        // A different input yields a different key.
+        let kc = kdf(&[43u8; 32], &pa, &pb);
         assert_ne!(*ka, *kc);
     }
 
@@ -723,7 +614,9 @@ mod tests {
         let code = generate_pairing_code().unwrap();
         let (channel, secret) = split_code(&code).unwrap();
         assert!(channel.chars().all(|c| c.is_ascii_digit()));
-        assert!(secret.len() >= 6);
+        assert_eq!(channel.len(), 6, "six-digit public channel (M5)");
+        assert_eq!(secret.len(), CODE_SECRET_LEN);
+        assert!(secret.bytes().all(|b| CODE_ALPHABET.contains(&b)));
         // Two codes differ.
         assert_ne!(
             generate_pairing_code().unwrap(),

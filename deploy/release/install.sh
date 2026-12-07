@@ -17,9 +17,13 @@
 #   RMD_PREFIX=/custom         install prefix (binaries go in $PREFIX/bin)
 #   RMD_VERSION=v0.2.0         pin a specific release (prebuilt mode)
 #   RMD_SRC=/path/to/checkout  build from an existing checkout (source mode)
-#   RMD_FORCE=1                reinstall even if already up to date
+#   RMD_FORCE=1                reinstall even if already up to date, or DOWNGRADE
 #   RMD_NO_PATH=1              don't modify shell rc files
 #   RMD_GH_REPO=owner/repo     source repo (default: Brainwires/reachmydevice)
+#   RMD_ALLOW_UNSIGNED=1       accept a release without an offline-key signature
+#                              check (SHA-256 checksum from the same release only;
+#                              see "Verify the download" below). Off by default.
+#   RMD_RELEASE_BASE=<url>     where the release assets are (tests: a file:// dir)
 
 set -eu
 
@@ -167,6 +171,18 @@ installed_version() { # -> prints version string or empty
     if need "$b"; then "$b" --version 2>/dev/null | awk '{print $2; exit}'; return; fi
   done
 }
+# Refuse to replace a newer installed version with an older release unless
+# RMD_FORCE=1: a rollback to a version with known holes must be a deliberate act,
+# not something a stale or substituted release listing achieves (M2).
+refuse_downgrade() { # target-version
+  cur="$(installed_version || true)"
+  [ -n "$cur" ] && [ "$cur" != "$1" ] || return 0
+  # Version sort (GNU and BSD sort both take -V); if unavailable, skip the check.
+  oldest="$(printf '%s\n%s\n' "$1" "$cur" | sort -V 2>/dev/null | head -n1 || true)"
+  if [ -n "$oldest" ] && [ "$oldest" = "$1" ] && [ -z "${RMD_FORCE:-}" ]; then
+    die "refusing to DOWNGRADE ReachMyDevice $cur -> $1 (set RMD_FORCE=1 if you really mean to)"
+  fi
+}
 skip_if_current() { # target-version
   cur="$(installed_version || true)"
   if [ -n "$cur" ] && [ "$cur" = "$1" ] && [ -z "${RMD_FORCE:-}" ]; then
@@ -177,58 +193,104 @@ skip_if_current() { # target-version
   if [ -n "$cur" ]; then say "Upgrading ReachMyDevice $cur -> $1"; else say "Installing ReachMyDevice $1"; fi
 }
 
+# Does the release at $1 (tag) publish an asset named $2? (HEAD request.)
+release_has_asset() { # tag asset
+  if need curl; then curl -fsSLI "https://github.com/$GH_REPO/releases/download/$1/$2" >/dev/null 2>&1
+  else wget -q --spider "https://github.com/$GH_REPO/releases/download/$1/$2" 2>/dev/null; fi
+}
+
+# The newest of the latest ten releases that publishes $1 (an asset name pattern
+# with VERSION for the version), for when the latest release is still being
+# uploaded by another build host or lacks this platform. Prints the tag.
+newest_release_with() { # tarball-pattern (uses VERSION placeholder)
+  rel_json="$(fetch_stdout "$API/releases?per_page=10" || true)"
+  for t in $(printf '%s' "$rel_json" | grep '"tag_name"' | sed -E 's/.*"tag_name" *: *"([^"]+)".*/\1/'); do
+    asset="$(printf '%s' "$1" | sed "s/VERSION/${t#v}/")"
+    if release_has_asset "$t" "$asset"; then printf '%s' "$t"; return 0; fi
+  done
+  return 1
+}
+
 installed=""
 
 # --- Prebuilt path ---------------------------------------------------------
 install_prebuilt() {
   API="https://api.github.com/repos/$GH_REPO"
-  if [ -n "${RMD_VERSION:-}" ]; then TAG="$RMD_VERSION"; case "$TAG" in v*) : ;; *) TAG="v$TAG" ;; esac
+  PINNED=""
+  if [ -n "${RMD_VERSION:-}" ]; then TAG="$RMD_VERSION"; case "$TAG" in v*) : ;; *) TAG="v$TAG" ;; esac; PINNED=1
   else
     say "Resolving latest release of $GH_REPO"
-    # Use /releases (newest-first) rather than /releases/latest so pre-releases are
-    # included. `grep` (no -m1) reads all of printf's output before `head` takes the
-    # first line — using `grep -m1` here closes the pipe early and makes printf
-    # print a spurious "write error: Broken pipe".
-    rel_json="$(fetch_stdout "$API/releases" || true)"
+    # /releases/latest is the newest published, non-prerelease, non-draft release.
+    # `grep` (no -m1) reads all of printf's output before `head` takes the first
+    # line — `grep -m1` would close the pipe early and make printf complain.
+    rel_json="$(fetch_stdout "$API/releases/latest" || true)"
     TAG="$(printf '%s' "$rel_json" | grep '"tag_name"' | head -n1 | sed -E 's/.*"tag_name" *: *"([^"]+)".*/\1/')"
     [ -n "$TAG" ] || die "could not resolve a release from $GH_REPO"
   fi
   VER="${TAG#v}"
+  SLUG_TARBALL="rmd-VERSION-$SLUG.tar.gz"
+  # The latest release may still be being uploaded by the other build hosts (or
+  # lack this platform): fall back to the newest release that has our tarball.
+  if [ -z "$PINNED" ] && [ -z "${RMD_RELEASE_BASE:-}" ] && ! release_has_asset "$TAG" "rmd-$VER-$SLUG.tar.gz"; then
+    warn "$TAG has no $SLUG build (yet); looking for the newest release that does"
+    TAG="$(newest_release_with "$SLUG_TARBALL" || true)"
+    [ -n "$TAG" ] || die "no release of $GH_REPO publishes a $SLUG build — try RMD_MODE=source"
+    VER="${TAG#v}"
+  fi
+  refuse_downgrade "$VER"
   skip_if_current "$VER"
   say "Prebuilt install ($SLUG), release $TAG"
 
   TARBALL="rmd-$VER-$SLUG.tar.gz"
-  BASE="https://github.com/$GH_REPO/releases/download/$TAG"
+  BASE="${RMD_RELEASE_BASE:-https://github.com/$GH_REPO/releases/download/$TAG}"
   cd "$TMP"
   say "Downloading $TARBALL"
   fetch "$BASE/$TARBALL" "$TARBALL" || die "no $SLUG build in $TAG — try RMD_MODE=source"
 
-  # Verify the download. Both paths authenticate it: a SHA-256 checksum published
-  # over HTTPS (integrity + transport authenticity) is the zero-dependency default;
-  # if a verifier (minisign or rsign2) happens to be installed we additionally check
-  # the offline-key signature. No external tool is *required*.
-  verified=""
-  if need minisign && fetch "$BASE/$TARBALL.minisig" "$TARBALL.minisig" 2>/dev/null; then
-    minisign -Vm "$TARBALL" -P "$MINISIGN_PUB" >/dev/null 2>&1 \
-      && { verified=signature; say "Verified: minisign signature."; } || die "SIGNATURE VERIFICATION FAILED — aborting"
-  elif need rsign && fetch "$BASE/$TARBALL.minisig" "$TARBALL.minisig" 2>/dev/null; then
-    rsign verify -P "$MINISIGN_PUB" -x "$TARBALL.minisig" "$TARBALL" >/dev/null 2>&1 \
-      && { verified=signature; say "Verified: rsign2 signature."; } || die "SIGNATURE VERIFICATION FAILED — aborting"
+  # Verify the download (M2). The release is signed with an OFFLINE key whose
+  # public half is pinned in this script; the signature is what authenticates the
+  # tarball against a compromised release listing / GitHub account. So a verifier
+  # is REQUIRED: minisign (apt/brew/pkg: `minisign`) or rsign2 (`cargo install
+  # rsign2`). Only RMD_ALLOW_UNSIGNED=1 accepts the weaker SHA-256 checksum that
+  # is published next to the tarball (same origin: it proves the download is
+  # intact, not that the release is genuine). The signature's trusted comment
+  # must name this exact tarball, so a validly signed OLDER artifact re-uploaded
+  # under a newer tag is refused too.
+  verify_signature() { # tool
+    fetch "$BASE/$TARBALL.minisig" "$TARBALL.minisig" 2>/dev/null \
+      || die "no signature ($TARBALL.minisig) published for $TARBALL — refusing to install"
+    case "$1" in
+      minisign) out="$(minisign -Vm "$TARBALL" -x "$TARBALL.minisig" -P "$MINISIGN_PUB" 2>&1)" || die "SIGNATURE VERIFICATION FAILED — aborting
+$out" ;;
+      rsign)    out="$(rsign verify -P "$MINISIGN_PUB" -x "$TARBALL.minisig" "$TARBALL" 2>&1)" || die "SIGNATURE VERIFICATION FAILED — aborting
+$out" ;;
+    esac
+    comment="$(printf '%s\n' "$out" | sed -n 's/^[Tt]rusted comment: *//p' | head -n1)"
+    case "$comment" in
+      *"$TARBALL"*) say "Verified: $1 signature (trusted comment names $TARBALL)." ;;
+      "ReachMyDevice release"*)
+        # Releases before the per-file trusted comment. Only acceptable when the
+        # user pinned the version themselves (RMD_VERSION), never for "latest".
+        [ -n "$PINNED" ] || die "the signature's trusted comment does not name $TARBALL (an older artifact re-uploaded?) — refusing"
+        warn "legacy signature (no per-file trusted comment) accepted for the pinned $TAG" ;;
+      *) die "the signature's trusted comment does not name $TARBALL (got: '$comment') — refusing" ;;
+    esac
+  }
+  if need minisign; then verify_signature minisign
+  elif need rsign;  then verify_signature rsign
+  elif [ "${RMD_ALLOW_UNSIGNED:-}" = 1 ]; then
+    warn "RMD_ALLOW_UNSIGNED=1: skipping the offline-key signature check."
+    sums="SHA256SUMS-$SLUG"
+    fetch "$BASE/$sums" "$sums" 2>/dev/null || die "no $sums published — refusing to install without any verification"
+    want="$(grep " $TARBALL\$" "$sums" | awk '{print $1}')"
+    if need sha256sum; then got="$(sha256sum "$TARBALL" | awk '{print $1}')"; else got="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"; fi
+    [ -n "$want" ] && [ "$want" = "$got" ] || die "CHECKSUM MISMATCH — refusing to install"
+    say "Verified: SHA-256 checksum (same-origin; integrity only)."
+  else
+    die "no signature verifier found. Install minisign (Debian/Ubuntu: sudo apt-get install minisign;
+    macOS: brew install minisign) or rsign2 (cargo install rsign2) and re-run.
+    To proceed with only a same-origin SHA-256 checksum (NOT recommended), re-run with RMD_ALLOW_UNSIGNED=1."
   fi
-  if [ -z "$verified" ]; then
-    # Per-platform checksums (SHA256SUMS-<slug>, written independently by each
-    # build host) first; fall back to a legacy combined SHA256SUMS for old releases.
-    sums=""
-    if fetch "$BASE/SHA256SUMS-$SLUG" "SHA256SUMS-$SLUG" 2>/dev/null; then sums="SHA256SUMS-$SLUG"
-    elif fetch "$BASE/SHA256SUMS" SHA256SUMS 2>/dev/null; then sums="SHA256SUMS"; fi
-    if [ -n "$sums" ]; then
-      want="$(grep " $TARBALL\$" "$sums" | awk '{print $1}')"
-      if need sha256sum; then got="$(sha256sum "$TARBALL" | awk '{print $1}')"; else got="$(shasum -a 256 "$TARBALL" | awk '{print $1}')"; fi
-      [ -n "$want" ] && [ "$want" = "$got" ] || die "CHECKSUM MISMATCH — refusing to install"
-      verified=checksum; say "Verified: SHA-256 checksum (published over HTTPS)."
-    fi
-  fi
-  [ -n "$verified" ] || warn "No signature/checksum available — proceeding on HTTPS trust only."
 
   tar xzf "$TARBALL"
   SRC="rmd-$VER-$SLUG/bin"; [ -d "$SRC" ] || die "unexpected archive layout"
@@ -251,6 +313,9 @@ check_source_reqs() {
   if [ "$PLAT" = linux ]; then
     if need pkg-config; then
       pkg-config --exists x11 xtst xext 2>/dev/null || missing="$missing x11-dev-libs"
+      # Wayland screen capture (PipeWire/portal) — its bindgen needs clang too.
+      pkg-config --exists libpipewire-0.3 libspa-0.2 2>/dev/null || missing="$missing pipewire-dev-libs"
+      need clang || missing="$missing clang"
     else missing="$missing pkg-config"; fi
   fi
   need nasm || warn "nasm not found — recommended for the default H.264 codec build."
@@ -260,9 +325,9 @@ check_source_reqs() {
   Install them, then re-run:
     Rust (all platforms):  https://rustup.rs   (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh)
     macOS  C compiler + git:  xcode-select --install
-    Linux (Debian/Ubuntu):  sudo apt-get install -y build-essential pkg-config git nasm \\
+    Linux (Debian/Ubuntu):  sudo apt-get install -y build-essential pkg-config git nasm clang \\
                               libx11-dev libxext-dev libxtst-dev libxdamage-dev libxcb1-dev \\
-                              libxkbcommon-dev libwayland-dev"
+                              libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libspa-0.2-dev"
   fi
   say "All build requirements present."
 }
@@ -281,7 +346,7 @@ install_source() {
   [ -n "$VER" ] || VER="source"
   skip_if_current "$VER"
   say "Building rmdd + rmd from source (release) — this takes a few minutes…"
-  ( cd "$SRCDIR" && cargo build --release -p rmd-host -p rmd-viewer ) || die "cargo build failed"
+  ( cd "$SRCDIR" && cargo build --release --locked -p rmd-host -p rmd-viewer ) || die "cargo build failed"
   mkdir -p "$BINDIR"
   install -m 0755 "$SRCDIR/target/release/rmdd" "$BINDIR/rmdd"
   install -m 0755 "$SRCDIR/target/release/rmd"  "$BINDIR/rmd"
@@ -316,10 +381,11 @@ case ":$PATH:" in
 esac
 
 # --- macOS: clear the Gatekeeper quarantine flag ---------------------------
-# The binaries are unsigned/un-notarized, so downloading them sets
-# com.apple.quarantine and macOS blocks execution. We've already verified the
-# download (minisign / SHA-256), so clear it on exactly what we installed. xattr
-# is non-interactive and a no-op when the flag isn't present. (No effect elsewhere.)
+# Releases since 0.9.1 are Developer ID-signed and notarized, so Gatekeeper
+# accepts them; older pinned releases (RMD_VERSION) are not. Downloading sets
+# com.apple.quarantine either way. We've already verified the download against
+# the pinned signing key, so clear it on exactly what we installed. xattr is
+# non-interactive and a no-op when the flag isn't present. (No effect elsewhere.)
 if [ "$PLAT" = macos ]; then
   for b in $installed; do xattr -dr com.apple.quarantine "$BINDIR/$b" 2>/dev/null || true; done
 fi
@@ -388,7 +454,7 @@ case " $installed " in
           say "Restarting the rmdd service into $VER"
           if "$BINDIR/rmdd" restart; then
             say "Service restarted — now running $VER."
-            [ "$PLAT" = macos ] && say "macOS: re-grant Accessibility to the new binary (System Settings ▸ Privacy)."
+            [ "$PLAT" = macos ] && say "macOS: the stable signing identifiers keep your Accessibility grant; if macOS asks again, re-grant it (System Settings ▸ Privacy)."
           else
             warn "Couldn't restart the service — run  rmdd restart  yourself."
           fi ;;

@@ -373,6 +373,7 @@ fn host_session(
         sample_builder: None,
         remote_video_ssrc: None,
         data_channel_id: None,
+        pending_data: Vec::new(),
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
@@ -452,6 +453,7 @@ fn viewer_session(
         sample_builder: Some(sample_builder),
         remote_video_ssrc: None,
         data_channel_id: None,
+        pending_data: Vec::new(),
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
@@ -556,6 +558,12 @@ struct RoleState {
     remote_video_ssrc: Option<SSRC>,
     /// Id of the open `control` data channel, once its `OnOpen` fires.
     data_channel_id: Option<RTCDataChannelId>,
+    /// Data queued before the channel opened, sent in order on `OnOpen`.
+    /// `Connected` (ICE + DTLS) fires before the SCTP association and the
+    /// channel's DCEP handshake complete, so the first messages an app sends on
+    /// `Connected` — the viewer's `Hello` — would otherwise be dropped on a fast
+    /// path. Bounded by [`MAX_PENDING_DATA`]; a fresh session starts empty.
+    pending_data: Vec<Bytes>,
     /// Whether a remote description has been applied yet. `add_remote_candidate`
     /// is only valid afterwards, so candidates that arrive early are buffered.
     remote_description_set: bool,
@@ -657,8 +665,14 @@ async fn event_loop(
         drain_events(driver, event_tx, state, &mut connected);
 
         // 2b. A lost connection (host) or a new-session offer (viewer) asks us to
-        //     rebuild a fresh peer connection rather than patch this one.
+        //     rebuild a fresh peer connection rather than patch this one. A session
+        //     that was up is over now: say so, so the app drops what it derived
+        //     from it (authorization, channel binding) before anything from the
+        //     next peer connection arrives (H3).
         if state.rebuild {
+            if connected {
+                let _ = event_tx.send(TransportEvent::Disconnected);
+            }
             return Ok(LoopOutcome::Reconnect(state.pending_offer.take()));
         }
 
@@ -828,10 +842,22 @@ fn send_video(
     }
 }
 
-/// Send bytes on the control data channel (either role, once open).
+/// Messages held for the control channel before it opens; beyond this the
+/// oldest is dropped (control traffic before open is a Hello or two).
+const MAX_PENDING_DATA: usize = 64;
+
+/// Send bytes on the control data channel (either role). Before the channel is
+/// open the message is queued and goes out, in order, when `OnOpen` fires.
 fn send_data(pc: &mut RTCPeerConnection, state: &mut RoleState, bytes: &Bytes, now: Instant) {
     let Some(id) = state.data_channel_id else {
-        tracing::debug!("transport: data channel not open yet, dropping send");
+        if state.pending_data.len() >= MAX_PENDING_DATA {
+            tracing::warn!(
+                "transport: data channel not open yet; dropping the oldest queued message"
+            );
+            state.pending_data.remove(0);
+        }
+        tracing::debug!("transport: data channel not open yet; queueing send");
+        state.pending_data.push(bytes.clone());
         return;
     };
     if let Some(mut dc) = pc.data_channel(id)
@@ -959,7 +985,12 @@ fn drain_events(
                 RTCPeerConnectionState::Connected => {
                     if !*connected {
                         *connected = true;
-                        let _ = event_tx.send(TransportEvent::Connected);
+                        let (local_fingerprint, remote_fingerprint) =
+                            session_fingerprints(driver.pc_mut());
+                        let _ = event_tx.send(TransportEvent::Connected {
+                            local_fingerprint,
+                            remote_fingerprint,
+                        });
                     }
                 }
                 // Connection lost. A browser reload (or any reconnect) brings a
@@ -1004,6 +1035,12 @@ fn drain_events(
             }
             RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) => {
                 state.data_channel_id = Some(id);
+                // Flush what the app sent on `Connected`, in order.
+                let now = driver.runtime().now();
+                let queued: Vec<Bytes> = state.pending_data.drain(..).collect();
+                for bytes in queued {
+                    send_data(driver.pc_mut(), state, &bytes, now);
+                }
             }
             // Which path the session runs on (host/srflx/relay) — the first thing
             // to know when a remote session is slow or drops.
@@ -1028,6 +1065,35 @@ fn drain_events(
             _ => {}
         }
     }
+}
+
+/// The DTLS certificate fingerprints of a connected session, RFC 8122 form
+/// (`"SHA-256 AB:CD:…"`, upper case): ours from the local description the engine
+/// wrote from our own certificate, the peer's as the SHA-256 of the DER
+/// certificate its DTLS handshake verified (`get_remote_certificates`, empty
+/// until the handshake completes, so only read once the connection is up). The
+/// peer's `a=fingerprint` SDP line is never used: it is unauthenticated signaling
+/// that a relay rewrites at will.
+fn session_fingerprints(pc: &RTCPeerConnection) -> (String, String) {
+    use rmd_protocol::proof::{certificate_fingerprint, fingerprint_from_sdp};
+    let local = pc
+        .local_description()
+        .and_then(|d| fingerprint_from_sdp(&d.sdp))
+        .unwrap_or_default();
+    let remote = pc
+        .dtls_transports()
+        .first()
+        .and_then(|t| t.get_remote_certificates().first().cloned())
+        .map(|der| certificate_fingerprint(&der))
+        .unwrap_or_default();
+    if local.is_empty() || remote.is_empty() {
+        tracing::warn!(
+            local = local.is_empty(),
+            remote = remote.is_empty(),
+            "transport: a DTLS fingerprint is unavailable on Connected"
+        );
+    }
+    (local, remote)
 }
 
 /// Drain inbound RTP (→ reassembled video) and data-channel messages.

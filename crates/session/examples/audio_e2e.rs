@@ -82,14 +82,14 @@ fn main() -> anyhow::Result<()> {
         for ev in drain(&host) {
             match ev {
                 TransportEvent::LocalSignal(m) => viewer.feed_signal(m),
-                TransportEvent::Connected => host_conn = true,
+                TransportEvent::Connected { .. } => host_conn = true,
                 _ => {}
             }
         }
         for ev in drain(&viewer) {
             match ev {
                 TransportEvent::LocalSignal(m) => host.feed_signal(m),
-                TransportEvent::Connected => view_conn = true,
+                TransportEvent::Connected { .. } => view_conn = true,
                 TransportEvent::Data(bytes) => {
                     if let Ok(env) = proto::decode(&bytes) {
                         if let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload {

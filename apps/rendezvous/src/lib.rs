@@ -186,7 +186,19 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
             .route("/app/", get(webviewer_unavailable))
     };
 
-    app.layer(tower_http::trace::TraceLayer::new_for_http())
+    // The request span carries method + path only: a `?token=` / `?ticket=`
+    // query must not land in the logs (L1).
+    app.layer(
+        tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |req: &axum::http::Request<_>| {
+                tracing::info_span!(
+                    "request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                )
+            },
+        ),
+    )
 }
 
 /// Serve the app on an already-bound listener (keeps `axum` out of callers).
@@ -277,4 +289,38 @@ async fn webviewer_unavailable() -> impl IntoResponse {
 /// Liveness probe.
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok", "service": "rmd-rendezvous" }))
+}
+
+#[cfg(test)]
+mod tests {
+    /// M7: the packaged coturn carries the hardening `docs/vps-deployment.md`
+    /// calls required for a public relay — the private, CGNAT, link-local
+    /// (cloud metadata) and multicast peer ranges denied, the unauthorized-request
+    /// rate limit, and quotas — so a credential holder cannot relay into the
+    /// VPS's private networks. The compose file is the deployment; this pins it.
+    #[test]
+    fn packaged_coturn_denies_private_peers_and_has_quotas() {
+        let compose = include_str!("../../../deploy/docker-compose.yml");
+        for flag in [
+            "--no-multicast-peers",
+            "--denied-peer-ip=10.0.0.0-10.255.255.255",
+            "--denied-peer-ip=172.16.0.0-172.31.255.255",
+            "--denied-peer-ip=192.168.0.0-192.168.255.255",
+            "--denied-peer-ip=100.64.0.0-100.127.255.255",
+            "--denied-peer-ip=169.254.0.0-169.254.255.255",
+            "--denied-peer-ip=127.0.0.0-127.255.255.255",
+            "--denied-peer-ip=224.0.0.0-255.255.255.255",
+            "--denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "--denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+            "--unauthorized-ratelimit",
+            "--user-quota=",
+            "--total-quota=",
+            "--max-bps=",
+        ] {
+            assert!(
+                compose.contains(flag),
+                "deploy/docker-compose.yml lacks {flag}"
+            );
+        }
+    }
 }

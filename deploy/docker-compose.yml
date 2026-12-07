@@ -76,8 +76,50 @@ services:
       # Advertise the server's public IP as the relay address (required when the
       # host is behind NAT / has multiple interfaces, e.g. a VPS).
       - --external-ip=${RMD_TURN_EXTERNAL_IP}
-      # STUN also works out of the box on 3478. (Omit --no-tlsv1_1/--no-cli: some
-      # coturn images reject those flags; we don't expose TLS here anyway.)
+      # --- Hardening (docs/vps-deployment.md "Harden coturn itself") ---------
+      # The relay must not be a proxy into this machine's private networks: any
+      # credential holder (every registered device can mint one via /api/ice)
+      # could otherwise relay UDP/TCP to docker bridges, a tailnet, or the cloud
+      # metadata address. Deny every non-public peer range (coturn's own default
+      # denies only loopback and multicast).
+      - --no-multicast-peers
+      - --no-tcp-relay
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.0.0.0-192.0.0.255
+      - --denied-peer-ip=192.0.2.0-192.0.2.255
+      - --denied-peer-ip=192.88.99.0-192.88.99.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=198.18.0.0-198.19.255.255
+      - --denied-peer-ip=198.51.100.0-198.51.100.255
+      - --denied-peer-ip=203.0.113.0-203.0.113.255
+      - --denied-peer-ip=224.0.0.0-255.255.255.255
+      - --denied-peer-ip=::1
+      - --denied-peer-ip=64:ff9b::-64:ff9b::ffff:ffff
+      - --denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
+      - --denied-peer-ip=100::-100::ffff:ffff:ffff:ffff
+      - --denied-peer-ip=2001::-2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=2002::-2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      # Throttle 401 floods per source (credential guessing / reflection).
+      - --unauthorized-ratelimit
+      # Quotas: sessions per user and in total, and bandwidth per allocation
+      # (a screen share is 8 Mbit/s by default; 12.5 Mbit/s leaves headroom).
+      - --user-quota=8
+      - --total-quota=400
+      - --max-bps=12500000
+      # With host networking coturn binds EVERY address (docker bridges, a
+      # tailnet) unless pinned: on a host with such interfaces add
+      #   - --listening-ip=<public interface address>
+      #   - --relay-ip=<public interface address>
+      # (docs/vps-deployment.md). Not set here because the address is per host.
+      # STUN also works out of the box on 3478. (Omit --no-tlsv1_1: some coturn
+      # images reject that flag; we don't expose TLS here anyway.)
     # Ports (host network): 3478/udp+tcp (STUN/TURN), 49160-49200/udp (relay).
     # IMPORTANT: open these inbound at your provider's firewall too (e.g. IONOS
     # Cloud Panel > Firewall Policies), not just the OS firewall — UDP 3478 and

@@ -24,6 +24,28 @@ use sqlx::SqlitePool;
 
 // --- request/response bodies ----------------------------------------------
 
+/// Longest username accepted at registration (bytes). Keeps the Argon2 input and
+/// the throttle map's keys bounded.
+const MAX_USERNAME_LEN: usize = 64;
+/// Longest password hashed (bytes); Argon2 cost does not grow with it, but there
+/// is no reason to accept megabytes.
+const MAX_PASSWORD_LEN: usize = 1024;
+
+/// Hash a password under the Argon2 concurrency gate on the blocking pool — the
+/// one way any handler may run Argon2 (see `authenticate_user`).
+pub(crate) async fn hash_password_gated(
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+    password: String,
+) -> anyhow::Result<String> {
+    let _permit = gate
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("argon2 gate closed"))?;
+    tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|e| anyhow::anyhow!("argon2 task: {e}"))?
+}
+
 #[derive(Deserialize)]
 pub struct RegisterUser {
     username: String,
@@ -84,9 +106,13 @@ pub async fn register_user(
     State(state): State<AppState>,
     Json(body): Json<RegisterUser>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if body.username.trim().is_empty() || body.password.len() < 8 {
+    if body.username.trim().is_empty()
+        || body.username.len() > MAX_USERNAME_LEN
+        || body.password.len() < 8
+        || body.password.len() > MAX_PASSWORD_LEN
+    {
         return Err(AppError::BadRequest(
-            "username required; password must be at least 8 chars".into(),
+            "username required (at most 64 bytes); password must be 8 to 1024 chars".into(),
         ));
     }
     let open = registration_open(&state).await?;
@@ -111,7 +137,12 @@ pub async fn register_user(
     if !effective_open && !allow_bootstrap {
         return Err(AppError::RegistrationClosed);
     }
-    let hash = auth::hash_password(&body.password).map_err(AppError::Internal)?;
+    // Argon2id (64 MiB, t=3) runs under the same concurrency gate and on the
+    // blocking pool as the login path (M8): a burst of registrations must not
+    // pin the async workers or allocate 64 MiB per request without bound.
+    let hash = hash_password_gated(state.argon2_gate.clone(), body.password.clone())
+        .await
+        .map_err(AppError::Internal)?;
     match crate::db::create_user_if_allowed(
         &state.pool,
         &body.username,
@@ -217,6 +248,17 @@ pub async fn register_device(
         }
     };
 
+    // A device that presents an identity key must register under that key's
+    // fingerprint (L3): otherwise anyone could squat another user's `device_id`
+    // (shown in UIs) and lock that device out ("already registered to another
+    // account"). The console's placeholder `public_key: "browser"` (no key) is
+    // exempt — it is not a key — as is any other non-key string.
+    if !device_id_is_for_key(&body.device_id, &body.public_key) {
+        return Err(AppError::BadRequest(
+            "device_id must be the fingerprint of public_key".into(),
+        ));
+    }
+
     // Find or create the device, enforcing single ownership.
     let existing: Option<(i64, i64)> =
         sqlx::query_as("SELECT id, user_id FROM devices WHERE device_id = ?")
@@ -264,6 +306,15 @@ pub async fn register_device(
         token,
         device_id: body.device_id,
     }))
+}
+
+/// Whether `device_id` is the fingerprint of `public_key` when the latter is an
+/// actual 32-byte hex key; a non-key string (the console's `"browser"`) passes.
+fn device_id_is_for_key(device_id: &str, public_key: &str) -> bool {
+    match hex::decode(public_key) {
+        Ok(pk) if pk.len() == 32 => device_id_from_public_key(&pk) == device_id,
+        _ => true,
+    }
 }
 
 /// Issue a fresh bearer token for `device_pk`: invalidate the device's prior
@@ -1054,5 +1105,44 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// M8: the registration hash runs under the Argon2 gate. With the gate's only
+    /// permit held, the hash does not start; once released, it completes.
+    #[tokio::test]
+    async fn register_hash_waits_for_the_argon2_gate() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = gate.clone().acquire_owned().await.unwrap();
+        let task = tokio::spawn(super::hash_password_gated(gate.clone(), "pw".repeat(8)));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!task.is_finished(), "the hash must wait for the gate");
+        drop(held);
+        let hash = tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("completes once the permit is free")
+            .unwrap()
+            .unwrap();
+        assert!(hash.starts_with("$argon2id$"));
+    }
+
+    /// L3: a registration that presents a real key must use that key's
+    /// fingerprint as `device_id`; a placeholder (the browser console) is exempt.
+    #[test]
+    fn device_registration_binds_device_id_to_the_key() {
+        let pk = [9u8; 32];
+        let hex_pk = hex::encode(pk);
+        let id = super::device_id_from_public_key(&pk);
+        assert!(super::device_id_is_for_key(&id, &hex_pk));
+        assert!(!super::device_id_is_for_key(
+            "ab".repeat(16).as_str(),
+            &hex_pk
+        ));
+        assert!(
+            !super::device_id_is_for_key(&id.to_uppercase(), &hex_pk) || id == id.to_uppercase()
+        );
+        assert!(super::device_id_is_for_key("anything", "browser"));
+        assert!(super::device_id_is_for_key("anything", ""));
     }
 }

@@ -60,13 +60,16 @@ sign_file() {
   # the minisign C CLI. Both emit the identical minisign signature format, so a
   # signature made by either verifies against the pinned pubkey / install.sh.
   # Password-less keys make this non-interactive on the webhook build host.
+  # The TRUSTED comment (signed) names the file, so install.sh can refuse a
+  # validly signed older artifact re-uploaded under a newer tag (M2).
+  local trusted; trusted="$(basename "$f")"
   if command -v rsign >/dev/null 2>&1 &&
      rsign sign -W -s "$MINISIGN_KEY" -x "$f.minisig" \
-       -c "ReachMyDevice release" "$f" >/dev/null 2>&1; then
+       -t "$trusted" -c "ReachMyDevice release" "$f" >/dev/null 2>&1; then
     return 0
   fi
   if command -v minisign >/dev/null 2>&1; then
-    minisign -S -s "$MINISIGN_KEY" -m "$f" -c "ReachMyDevice release" >/dev/null
+    minisign -S -s "$MINISIGN_KEY" -m "$f" -x "$f.minisig" -t "$trusted" -c "ReachMyDevice release" >/dev/null
     return 0
   fi
   warn "neither rsign (rsign2) nor minisign available — skipping signature for $(basename "$f")"

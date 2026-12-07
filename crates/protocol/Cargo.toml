@@ -10,6 +10,12 @@ license.workspace = true
 prost.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
+# The identity-proof format (`proof`): ed25519 verification, SHA-256 for the
+# session binding / fingerprints / device ids, hex for pins. Pure Rust, wasm-
+# compatible (the browser viewer verifies host proofs with this module).
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false, features = ["std"] }
+hex = "0.4"
 
 [build-dependencies]
 prost-build.workspace = true

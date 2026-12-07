@@ -38,7 +38,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -419,24 +419,26 @@ pub(crate) fn restrict_perms(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Domain-separation tag for the unattended-access proof-of-possession. The
-/// viewer signs `TAG || public_key || 0x00 || channel_binding`; verifying it
-/// under the presented public key proves the sender holds the matching private
-/// key (and thus owns the `device_id`, a hash of that public key), and the
-/// `channel_binding` (the session's DTLS certificate fingerprint) ties the proof
-/// to *this* connection so a malicious relay cannot replay it into another.
-pub const AUTH_PROOF_TAG: &[u8] = b"rmd-access-proof-v2";
+/// The identity-proof format (tag, algorithm byte, roles, session binding,
+/// message layout, verification) lives in `rmd_protocol::proof`, shared with the
+/// browser viewer so every verifier runs the same code; signing is below
+/// (`DeviceIdentity::access_proof`).
+pub use rmd_protocol::proof::{
+    AUTH_PROOF_TAG, PROOF_ALG_ED25519_V3, ProofRole, access_proof_message,
+    device_id_from_public_key, session_binding,
+};
 
-/// The message a device signs to prove key possession for host access, bound to
-/// a channel value. `binding` is the DTLS fingerprint of this session; pass an
-/// empty slice only for unauthenticated LAN/dev flows.
-pub fn access_proof_message(public_key: &[u8], binding: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(AUTH_PROOF_TAG.len() + public_key.len() + binding.len() + 1);
-    m.extend_from_slice(AUTH_PROOF_TAG);
-    m.extend_from_slice(public_key);
-    m.push(0); // separator so key/binding can't be shifted into each other
-    m.extend_from_slice(binding);
-    m
+/// Verify an identity proof (see `rmd_protocol::proof::verify_access_proof`);
+/// returns the proven `device_id`.
+pub fn verify_access_proof(
+    public_key: &[u8],
+    signature: &[u8],
+    proof_alg: i32,
+    role: ProofRole,
+    binding: &[u8; 32],
+) -> anyhow::Result<String> {
+    rmd_protocol::proof::verify_access_proof(public_key, signature, proof_alg, role, binding)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Domain-separation tag for the token-refresh proof (`POST /api/token/refresh`).
@@ -453,54 +455,6 @@ pub fn token_refresh_message(public_key: &[u8], timestamp: i64) -> Vec<u8> {
     m.extend_from_slice(public_key);
     m.extend_from_slice(&timestamp.to_be_bytes());
     m
-}
-
-/// Derive the stable `device_id` (32 hex chars) from raw public-key bytes.
-pub fn device_id_from_public_key(public_key: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(public_key);
-    hex::encode(h.finalize())[..32].to_string()
-}
-
-/// Verify an access proof: `signature` over [`access_proof_message`] (with
-/// `binding`) under `public_key`. Returns the proven `device_id` on success.
-pub fn verify_access_proof(
-    public_key: &[u8],
-    signature: &[u8],
-    binding: &[u8],
-) -> anyhow::Result<String> {
-    let key_bytes: [u8; 32] = public_key
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("public key must be 32 bytes"))?;
-    let vk = VerifyingKey::from_bytes(&key_bytes).map_err(|e| anyhow::anyhow!("bad key: {e}"))?;
-    let sig_bytes: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("signature must be 64 bytes"))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(&access_proof_message(public_key, binding), &sig)
-        .map_err(|e| anyhow::anyhow!("signature invalid: {e}"))?;
-    Ok(device_id_from_public_key(public_key))
-}
-
-/// Extract the DTLS certificate fingerprint from an SDP blob (the
-/// `a=fingerprint:<hash> <value>` attribute), normalized to uppercase for a
-/// stable channel-binding value. Returns `None` if absent.
-pub fn dtls_fingerprint_from_sdp(sdp: &str) -> Option<String> {
-    for line in sdp.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("a=fingerprint:") {
-            // rest = "sha-256 AB:CD:...". Keep hash + value, normalized.
-            return Some(rest.trim().to_ascii_uppercase());
-        }
-    }
-    None
-}
-
-/// Extract the DTLS fingerprint from a signaling payload — the JSON of an
-/// `RTCSessionDescription` (`{"type":..,"sdp":".."}`) carried in a `SignalMsg`.
-pub fn fingerprint_from_session_json(json: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    dtls_fingerprint_from_sdp(v.get("sdp")?.as_str()?)
 }
 
 /// A device's long-lived identity keypair.
@@ -556,11 +510,15 @@ impl DeviceIdentity {
         okm
     }
 
-    /// Produce the unattended-access proof: a signature over
-    /// [`access_proof_message`] of this device's own public key, bound to the
-    /// given channel value (this session's DTLS fingerprint; empty for LAN/dev).
-    pub fn access_proof(&self, binding: &[u8]) -> [u8; 64] {
-        self.sign(&access_proof_message(&self.public_key_bytes(), binding))
+    /// Produce this device's identity proof for `role` in the session with
+    /// channel binding `binding` ([`session_binding`]): a signature over
+    /// [`access_proof_message`] of this device's own public key.
+    pub fn access_proof(&self, role: ProofRole, binding: &[u8; 32]) -> [u8; 64] {
+        self.sign(&access_proof_message(
+            &self.public_key_bytes(),
+            role,
+            binding,
+        ))
     }
 
     /// SHA-256 fingerprint (hex) of the public key.
@@ -879,6 +837,7 @@ pub mod known_peers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Verifier;
 
     #[test]
     fn token_refresh_proof_verifies_and_binds_timestamp() {
@@ -957,39 +916,104 @@ mod tests {
         assert_eq!(a.sas(&b.public_key_hex()), b.sas(&a.public_key_hex()));
     }
 
+    const V3: i32 = rmd_protocol::ProofAlg::Ed25519V3 as i32;
+    const FP_V: &str = "SHA-256 AA:BB:CC";
+    const FP_H: &str = "SHA-256 11:22:33";
+
     #[test]
     fn access_proof_verifies_and_binds_device_id() {
         let id = DeviceIdentity::generate().unwrap();
         let pk = id.public_key_bytes();
-        let binding = b"sha-256 AA:BB:CC";
-        let proof = id.access_proof(binding);
-        // A valid proof (same binding) yields the device's own id.
-        let got = verify_access_proof(&pk, &proof, binding).unwrap();
+        let binding = session_binding(FP_V, FP_H);
+        let proof = id.access_proof(ProofRole::Viewer, &binding);
+        // A valid proof (same binding, same role) yields the device's own id.
+        let got = verify_access_proof(&pk, &proof, V3, ProofRole::Viewer, &binding).unwrap();
         assert_eq!(got, id.device_id());
         assert_eq!(got, device_id_from_public_key(&pk));
-
-        // A DIFFERENT channel binding (relay-swapped DTLS fingerprint) fails —
-        // this is what defeats proof-replay by a malicious rendezvous.
-        assert!(verify_access_proof(&pk, &proof, b"sha-256 99:88:77").is_err());
 
         // A tampered signature is rejected.
         let mut bad = proof;
         bad[0] ^= 0xFF;
-        assert!(verify_access_proof(&pk, &bad, binding).is_err());
+        assert!(verify_access_proof(&pk, &bad, V3, ProofRole::Viewer, &binding).is_err());
 
         // Another device's key doesn't validate this signature.
         let other = DeviceIdentity::generate().unwrap();
-        assert!(verify_access_proof(&other.public_key_bytes(), &proof, binding).is_err());
+        assert!(
+            verify_access_proof(
+                &other.public_key_bytes(),
+                &proof,
+                V3,
+                ProofRole::Viewer,
+                &binding
+            )
+            .is_err()
+        );
     }
 
+    /// H3: the proof binds BOTH endpoints' fingerprints. A proof made towards one
+    /// host (its fingerprint F_H) does not verify where the verifier's own
+    /// fingerprint differs (another host, or a relay with its own certificate),
+    /// nor where the signer's differs; the binding is order-sensitive.
     #[test]
-    fn parses_dtls_fingerprint_from_sdp() {
-        let sdp = "v=0\r\na=group:BUNDLE 0\r\na=fingerprint:sha-256 ab:cd:ef\r\nm=video\r\n";
-        assert_eq!(
-            dtls_fingerprint_from_sdp(sdp).as_deref(),
-            Some("SHA-256 AB:CD:EF")
+    fn access_proof_is_bound_to_both_fingerprints() {
+        let id = DeviceIdentity::generate().unwrap();
+        let pk = id.public_key_bytes();
+        let proof = id.access_proof(ProofRole::Viewer, &session_binding(FP_V, FP_H));
+        let ok = |v: &str, h: &str| {
+            verify_access_proof(&pk, &proof, V3, ProofRole::Viewer, &session_binding(v, h)).is_ok()
+        };
+        assert!(ok(FP_V, FP_H));
+        // The verifier (host) has a different certificate: harvested proof replayed
+        // against another host of the same account, or a relay re-terminating DTLS.
+        assert!(!ok(FP_V, "SHA-256 99:88:77"));
+        // The signer's own fingerprint differs (a relay in front of the viewer).
+        assert!(!ok("SHA-256 99:88:77", FP_H));
+        // Swapped order is a different binding.
+        assert!(!ok(FP_H, FP_V));
+        // Two sessions with the same fingerprints produce the same binding (the
+        // certificates are per peer connection, so this never happens live).
+        assert_eq!(session_binding(FP_V, FP_H), session_binding(FP_V, FP_H));
+        // Length-prefixed: shifting bytes between the two fields changes it.
+        assert_ne!(
+            session_binding("SHA-256 AA:B", "B:CC"),
+            session_binding("SHA-256 AA:", "BB:CC")
         );
-        assert_eq!(dtls_fingerprint_from_sdp("v=0\r\n"), None);
+    }
+
+    /// The role is in the signed message: a viewer's proof is not a host's proof
+    /// over the same binding, and the other way round.
+    #[test]
+    fn access_proof_role_is_not_interchangeable() {
+        let id = DeviceIdentity::generate().unwrap();
+        let pk = id.public_key_bytes();
+        let binding = session_binding(FP_V, FP_H);
+        let as_viewer = id.access_proof(ProofRole::Viewer, &binding);
+        let as_host = id.access_proof(ProofRole::Host, &binding);
+        assert!(verify_access_proof(&pk, &as_viewer, V3, ProofRole::Host, &binding).is_err());
+        assert!(verify_access_proof(&pk, &as_host, V3, ProofRole::Viewer, &binding).is_err());
+        assert!(verify_access_proof(&pk, &as_host, V3, ProofRole::Host, &binding).is_ok());
+    }
+
+    /// The format is versioned on the wire: a proof whose `proof_alg` is not
+    /// `Ed25519V3` (a pre-MINOR-8 v2 proof arrives as `Unspecified`) is refused
+    /// even when the bytes would verify.
+    #[test]
+    fn access_proof_requires_the_v3_algorithm_tag() {
+        let id = DeviceIdentity::generate().unwrap();
+        let pk = id.public_key_bytes();
+        let binding = session_binding(FP_V, FP_H);
+        let proof = id.access_proof(ProofRole::Viewer, &binding);
+        let unspecified = rmd_protocol::ProofAlg::Unspecified as i32;
+        assert!(
+            verify_access_proof(&pk, &proof, unspecified, ProofRole::Viewer, &binding).is_err()
+        );
+        assert!(verify_access_proof(&pk, &proof, 7, ProofRole::Viewer, &binding).is_err());
+        // The signed message itself carries the tag, algorithm and role bytes.
+        let msg = access_proof_message(&pk, ProofRole::Viewer, &binding);
+        assert!(msg.starts_with(AUTH_PROOF_TAG));
+        assert_eq!(msg[AUTH_PROOF_TAG.len()], PROOF_ALG_ED25519_V3);
+        assert_eq!(msg[AUTH_PROOF_TAG.len() + 1], ProofRole::Viewer as u8);
+        assert_eq!(msg.len(), AUTH_PROOF_TAG.len() + 2 + 32 + 1 + 32);
     }
 
     #[test]

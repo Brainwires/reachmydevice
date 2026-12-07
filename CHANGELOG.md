@@ -4,6 +4,284 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+Security fix train from the 2026-12-07 reviews (security review of 0.9.4, readiness/docs/testing
+audit, dependency audit). **Breaking between 0.9.x and this version:** the identity-proof format
+changed (see Security); a 0.9.x viewer and a host of this version refuse each other, and the
+other way round. Update both ends.
+
+### Security
+- **H1 — the native viewer no longer accepts a `HelloAck` without a host identity proof.**
+  A `HelloAck` with no `host_public_key` / `host_proof` used to count as "nothing to verify"
+  and the session was shown as paired; a malicious rendezvous (threat-model A2) could answer
+  the viewer's signaling itself, prompt for the connection password with a proof-less
+  `password_required` ack and receive it, plus the viewer's clipboard and files. Now
+  (`rmd_session::viewer::check_host_proof`) an identified viewer treats a missing proof as a
+  failed verification: `HostIdentity { verified: false }` and `Paired(false)`, no password
+  prompt, and the session refuses to send a password or a clipboard change until the host has
+  proved itself. The host puts its proof on **every** ack it sends — the `password_required`
+  and reject acks included — so the viewer authenticates the host before it discloses the
+  password. The viewer app opens the session screen, forwards input and sends files only with
+  `host_verified == Some(true)`; a quick-connect / LAN session (no device selected from an
+  account) pins the proven key on first use, refuses a changed one, and shows "host key
+  UNVERIFIED (trusted on first use)" in the HUD. `rmdd` fails closed when its identity cannot
+  be loaded (it parks like an unconfigured host instead of serving unverifiable sessions, L8).
+  Tests: `viewer::tests::missing_host_proof_fails_closed_for_an_identified_viewer`,
+  `host_proof_verifies_only_under_its_key_and_binding`, and the loopback
+  `tests/host_proof.rs` (`password_required_without_host_proof_is_refused_and_no_password_leaves`,
+  `accepted_ack_without_host_proof_is_not_paired`, `signed_acks_prompt_for_the_password_and_pair`).
+- **H2 — the browser viewer verifies the host's identity proof.** It did not look at
+  `host_public_key` / `host_proof` at all and sent the per-tab cached connection password in
+  its first `Hello`, so a malicious rendezvous impersonating the host got the password without
+  a prompt. The proof format now lives in `rmd_protocol::proof` (wasm-compatible; the native
+  host, viewer and the browser verify with the same code) and the web viewer applies the same
+  rules as the native viewer (`proof::judge_host_ack`): the proof must verify over the session
+  binding — computed from the `a=fingerprint` of its own answer and of the host's offer, which
+  the browser's DTLS stack binds to the real certificates — the proven device must be the one
+  dialed, and the key must match the pin kept per device in `localStorage`
+  (`rmd_hostkey_<device_id>`), pinned on first use. A missing, invalid or changed key refuses
+  the session ("UNVERIFIED HOST — refusing …", shown in the status bar and overlay) with no
+  automatic reconnect. The first `Hello` never carries the password; a remembered one is sent
+  only after the host's signed `password_required` ack verified, and input is attached only
+  once a verified host accepted. A first-use pin is labelled in the status bar ("host key
+  pinned on first use (unverified)"). The per-tab `sessionStorage` cache of the password is
+  kept, since it now only ever reaches a verified host. Tests: `rmd_protocol::proof::tests::
+  judge_host_ack_pins_on_first_use_and_refuses_everything_else` (native; the browser runs the
+  same function), `fingerprints_are_normalised_and_computed_in_rfc_8122_form`.
+- **H3 — identity proofs are bound to both DTLS certificates, taken from the verified
+  peer certificate, in a versioned format; the transport reports a rebuild as `Disconnected`.**
+  The viewer's access proof and the host's identity proof used to sign only the signer's own
+  DTLS fingerprint, and each verifier took the value to compare against from the peer's SDP
+  (`a=fingerprint`), which it re-read on every `Answer` / `Offer`. A proof harvested by one
+  host of an account (or replayed from one session) could be presented to another host of the
+  same account by queueing it on the data channel and injecting a second `Answer` carrying the
+  harvested fingerprint; the transport's rebuild on that second answer did not emit
+  `Disconnected`, so the authorization it granted survived. Now:
+  - `TransportEvent::Connected { local_fingerprint, remote_fingerprint }`: the remote
+    fingerprint is the SHA-256 of the DER certificate the DTLS handshake **verified**
+    (`get_remote_certificates`), the local one is our own certificate's as the engine wrote
+    it into our local description; the peer's SDP is no longer parsed for it
+    (`identity::fingerprint_from_session_json` / `dtls_fingerprint_from_sdp` are gone).
+  - Proof format **v3** (`rmd-access-proof-v3`, protocol MINOR 8): the signed message is
+    `tag ‖ alg ‖ role ‖ public_key ‖ 0 ‖ binding`, with
+    `binding = SHA-256("rmd-dtls-pair-v1" ‖ len ‖ viewer_fp ‖ len ‖ host_fp)` over **both**
+    fingerprints (`identity::session_binding`), a role byte (viewer / host) and an algorithm
+    byte. The wire carries the algorithm (`ProofAlg`; `Hello.proof_alg`,
+    `HelloAck.host_proof_alg`), the first of the `alg` fields the post-quantum migration
+    table asks for, so a later signature scheme (ML-DSA) needs no flag day. A v2 proof
+    (`PROOF_ALG_UNSPECIFIED`) is refused. Both certificates are generated afresh per peer
+    connection, so the verifier's own certificate is the fresh challenge: a proof made
+    towards one host is useless towards any other, which removes the harvest-and-replay class.
+  - The transport emits `Disconnected` on **every** session rebuild (a second answer / offer
+    after negotiation, a requested restart) before anything from the next peer connection,
+    and the host and viewer drop their binding, authorization, view-only and password
+    state on it.
+  - **Breaking:** a 0.9.x viewer and a host of this version refuse each other's proofs (and
+    the other way round); update both ends. The browser viewer sends no viewer proof (as
+    before) and gets the host's proof under the new rules (see H2).
+  Tests: `driver::tests::connected_reports_the_dtls_fingerprints_of_both_certificates`,
+  `a_second_answer_after_negotiation_emits_disconnected_before_the_rebuild` (virtual time),
+  `identity::tests::access_proof_is_bound_to_both_fingerprints`,
+  `access_proof_role_is_not_interchangeable`, `access_proof_requires_the_v3_algorithm_tag`,
+  `host::tests::authorize_rejects_a_proof_made_towards_another_host`,
+  `authorize_refuses_an_unversioned_proof`, and `tests/host_proof.rs::
+  host_proof_over_another_sessions_binding_is_refused`.
+- **H4 — nothing leaves the host for a peer that is not authorized, and an unauthorized peer
+  is dropped.** The host forwarded every local clipboard change to any DTLS-connected peer
+  (only video and audio were gated on `authorized`), and a rejected or silent peer kept its
+  connection for as long as it liked, so the rendezvous operator or any same-account device
+  could read the clipboard (password managers, 2FA codes) without ever sending an acceptable
+  `Hello`. Clipboard and file-transfer sends now go through `gate_on(authorized)`; a rejected
+  `Hello` (version, codec, identity), more than 8 unaccepted `Hello`s on one connection, or
+  90 s connected without authorization make the host rebuild the session (`request_ice_restart`),
+  which tears the peer connection down and, with H3, surfaces as `Disconnected`. Peer-supplied
+  device names are logged with `{:?}` (L5). Tests: `host::tests::
+  rejected_hello_is_reported_for_dropping_and_sends_only_the_reject`,
+  `accepted_hello_authorizes_and_password_dialogue_stays_pending`,
+  `nothing_is_sent_to_an_unauthorized_peer`.
+- **M1 — file transfer: consent, size cap, no overwrite, name checks.** A received file was
+  opened and acked as soon as it was offered, with no size limit, no check that chunks stayed
+  within the declared size, and a silent overwrite of an existing file of the same name. Now
+  an offer is a **request** on the viewer (`FileEvent::Offered`; the HUD shows Accept /
+  Decline and nothing is written before `ViewerSession::accept_file`), the host (headless,
+  peer = an authorized operator) sets `auto_accept`; offers above `max_size` (default 4 GiB)
+  are refused before any write, a chunk that would pass the offered size (or exceed 1 MiB)
+  fails the transfer and removes the `.part`, a received file never overwrites an existing
+  one (`name (1).ext`), and names with control characters, `: " < > | ? *` or Windows device
+  names, over-long names (255) and transfer ids (128) are refused. Tests:
+  `filexfer::tests::chunk_past_the_offered_size_is_refused_without_writing`,
+  `oversized_or_badly_named_offers_are_refused_before_any_write`,
+  `offers_wait_for_consent_unless_auto_accept`, `received_file_never_overwrites_an_existing_one`.
+- **M2 — `install.sh` requires a signature.** It verified the minisign signature only when a
+  verifier happened to be installed, otherwise trusted a `SHA256SUMS` fetched from the same
+  release, and otherwise proceeded "on HTTPS trust only"; it took the first entry of
+  `/releases` (pre-releases included) and never checked which file a signature was made for.
+  Now a verifier (`minisign` or `rsign2`) is required and the signature's **trusted comment
+  must name the exact tarball** (releases are signed with `-t <file>`; a validly signed older
+  artifact re-uploaded under a newer tag is refused; the legacy comment is accepted only for
+  a version the user pinned with `RMD_VERSION`); `RMD_ALLOW_UNSIGNED=1` is the only way to
+  install with just the same-origin checksum, and it says so; a **downgrade** of an installed
+  newer version is refused without `RMD_FORCE=1`; the release comes from `/releases/latest`
+  (no pre-releases), falling back to the newest release that has this platform's tarball
+  when the latest is still being uploaded. `RMD_RELEASE_BASE` points the script at a local
+  release directory for tests. Test: `deploy/release/tests/install-verify.sh` (ten cases over a
+  fake release; runs in the Linux CI job with minisign).
+- **M3 — `rmdd pair <code>` enrols a viewer on the host, and the dead QR seed-transfer code
+  is gone.** Pairing only ever pinned the host in the *viewer's* `known_peers`; nothing wrote
+  the host's `authorized_keys`, so hosts stayed trust-on-first-use from the registry key and
+  the threat model's claim that pairing closes the first-connect window was not true for
+  hosts. `rmdd pair <code>` runs the SPAKE2 + ML-KEM pairing with the viewer showing the code
+  (through the rendezvous' blind `/pair` mailbox; the relay learns neither the secret nor the
+  key), appends the viewer's `device_id` to `authorized_keys` (`0600`, once) and thereby
+  turns `require_authorization` on, so only paired devices can connect from the next start.
+  `PairingTicket`, `derive_key_from_seed` and `render_qr_terminal` (the QR seed-transfer, never
+  wired to any UI) are removed along with the `qrcode` dependency; the docs no longer mention
+  a QR path. Test: `rmdd::tests::pair_command_authorizes_the_device_once`.
+- **M4 — the system-mode broker accepts a capture agent only from root, the greeter accounts,
+  or the owner of the active seat0 session.** It accepted any uid ≥ 1000, so any local account
+  on a multi-user Linux host in system mode could connect to `/run/rmd/agent.sock`, send
+  `Hello` and replace the real session's capture with frames of its choosing while the remote
+  operator's input still went to the real session. The broker now asks logind
+  (`loginctl show-seat seat0 -p ActiveSession`, `show-session … -p User`) at connect time;
+  `RMD_BROKER_ALLOW_UIDS` (comma-separated) adds uids for setups without a seat0. The IPC frame
+  cap drops from 64 MiB to 8 MiB. Test: `broker::tests::
+  only_root_greeter_and_the_active_seat0_user_may_feed_the_broker`.
+- **M5 — the pairing mailbox (`GET /pair`) is bounded.** It had no frame-rate limit, an
+  unbounded outbound queue per member, no room lifetime, no per-client cap, and (before the
+  dependency fix above) no message-size cap, and the channel space was three digits, so 2000
+  sockets could squat every room. Now: a `FrameLimiter` per socket, a bounded queue of 64
+  frames (a non-reading member loses frames, not the server its memory), rooms and sockets
+  expire after 120 s, at most 8 pairing sockets per client IP, and pairing codes carry a
+  six-digit public channel (`123456-abcdefgh`; the secret part is unchanged at ~39 bits and is
+  now drawn by rejection sampling, as is the channel). Codes from a 0.9.x device still work
+  (the room key is whatever channel the code carries). Tests: `signaling::tests::
+  pairing_rooms_expire_after_their_ttl`, `pairing_member_queue_is_bounded`,
+  `pairing_sockets_are_capped_per_ip`, `pairing::tests::pairing_code_generates_and_splits`.
+- **M6 — the connection-password throttle is host-global.** It was per connection and reset
+  on disconnect, so each reconnect (one DTLS handshake) bought three fresh guesses. Failures
+  from every peer now accumulate for the host's lifetime: after 10 the host refuses password
+  checks for 30 s, doubling per further failure up to an hour; a correct password clears it.
+  Rejected attempts log the peer's DTLS fingerprint. `rmdd set password` refuses fewer than
+  8 characters, and `rmdd set password` / `rmdd set token` without a value read it from stdin
+  (prompting on a terminal) so the secret stays out of shell history and `ps` (L4). Tests:
+  `host::tests::password_throttle_survives_reconnects_and_backs_off`,
+  `rmdd::tests::connect_password_needs_eight_characters`.
+- **M7 — the packaged coturn (`deploy/docker-compose.yml`) carries the hardening the VPS
+  guide calls required**: `--denied-peer-ip` for every non-public range (RFC 1918, CGNAT
+  `100.64/10`, loopback, link-local incl. the cloud metadata address, multicast / reserved,
+  and the IPv6 ULA / link-local / mapped ranges), `--no-multicast-peers`, `--no-tcp-relay`,
+  `--unauthorized-ratelimit`, `--user-quota=8`, `--total-quota=400`, `--max-bps=12500000`.
+  Pinning `--listening-ip` / `--relay-ip` is documented in the file (per-host value). A test
+  (`rmd_rendezvous::tests::packaged_coturn_denies_private_peers_and_has_quotas`) pins the
+  compose contents. The production unit on biscuits is deployed separately.
+- **M8 — `POST /api/register` runs Argon2 under the concurrency gate on the blocking pool**,
+  like login (it ran inline on the async executor, 64 MiB and ~100 ms per request, outside
+  `argon2_gate`); usernames are capped at 64 bytes and passwords at 1024. Test:
+  `api::tests::register_hash_waits_for_the_argon2_gate`.
+- **Lows.** L1: native clients mint a one-time ticket (`GET /api/ws-ticket`, bearer in a
+  header) and open `/ws?ticket=`; the 90-day device token no longer rides in the URL (a
+  server without the endpoint falls back to `?token=`), and the rendezvous' request span
+  carries method + path only, never the query. L3: a device registering with a real key must
+  use that key's fingerprint as `device_id` (squatting another user's id is refused; the
+  console's `"browser"` placeholder is exempt). L4: `rmdd set password|token` read the secret
+  from stdin when omitted (see M6). L5: peer-supplied device names are logged with `{:?}`.
+  L7: `docs/unsafe-audit.md` is a real inventory again. L8: `rmdd` parks without an identity
+  (see H1). **Deferred:** L2 (lockout keyed on username + client IP: needs a design for the
+  passkey / shared-IP cases; the trade-off is now documented in the threat model, A7),
+  L6 (`set_var` race in the X11 capture backend: pass the display to `x11rb` instead;
+  documented in the unsafe audit), L9 (`Zeroizing` settings values: touches the whole
+  settings API), L10 (`allow_classical_pairing` per-pairing confirmation / dropping v1: a UX
+  change on the viewer's pairing screen). INFO items: the pairing-code alphabet comment and
+  modulo bias are fixed (rejection sampling); `/api/ice`'s Google STUN fallback and the
+  `x-forwarded-for` first-element note remain as they were.
+- **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
+  lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
+  marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses
+  attacker-chosen `payload` JSON on the unauthenticated `/pair` socket and on `/ws`). Both
+  signaling sockets now also cap WebSocket messages and frames at 64 KiB
+  (`WS_MAX_MESSAGE_BYTES`), and a regression test parses a 960-level nested frame on a 256 KiB
+  stack and requires an error, not a crash. `pin-project-lite` 0.2.17 (yanked) → 0.2.19 in the
+  web viewer's lockfile. `openh264` 0.9.3 → 0.9.10 (OpenH264 2.6.0 → 2.7.0, which adds decoder
+  bounds checks); the native viewer's decoder additionally drops NAL unit types 14 / 15 / 20
+  (SVC/MVC extensions RMD's encoder never emits; the trigger shape of cisco/openh264 #4080)
+  and recreates the decoder when the SPS changes mid-stream (cisco/openh264 #3925), staying
+  single-threaded (#4079). `postcard` 1.1.3 → 1.2.0 without default features, which removes
+  `heapless` 0.7.17 (nine unsound advisories) and `atomic-polyfill` from the tree;
+  `event-listener` 5.4.2, `rustix` 1.1.6. `deny.toml` now checks unsound and unmaintained
+  advisories on transitive crates too (`unsound = "all"`, `unmaintained = "all"`) and covers
+  the five shipped targets; the one new ignore (glib 0.18 `VariantStrIter`, Linux tray only,
+  never called) is reasoned in the file.
+
+### Fixed
+- **A message sent the moment the transport reports `Connected` is no longer lost.**
+  `Connected` (ICE + DTLS) fires before the SCTP association and the data channel's open
+  handshake complete, and the driver dropped data sent before the channel was open — so on
+  a fast path the native viewer's `Hello`, sent on `Connected`, could vanish and the session
+  sat at "connected" with no ack (the H1 loopback tests caught it on CI). The driver now
+  queues up to 64 pre-open messages and sends them in order on open. Test:
+  `driver::tests::data_sent_on_connected_is_delivered_once_the_channel_opens`.
+- **`rmdd` no longer crashes on every in-place restart (readiness audit 1.2).** Preparing the
+  self-`exec` closed every fd from 3 up to `RLIMIT_NOFILE` while tokio's drivers, the signal
+  self-pipes and libdispatch's guarded fds were live on other threads: on macOS the process
+  died with `EXC_GUARD` on every daily TURN-credential refresh and every DNS-watchdog trip
+  (launchd relaunched it 49 times), on Linux tokio's signal threads panicked. The fds are now
+  marked `FD_CLOEXEC` and shed by the kernel at `exec`
+  (`rendezvous::mark_inherited_fds_cloexec`). Test: `rendezvous::tests::
+  preparing_a_restart_marks_fds_cloexec_without_closing_them` (a pipe and a running tokio
+  runtime survive it).
+- **Linux arm64 builds again (readiness audit 1.1).** No `linux-arm64` asset shipped from
+  v0.6.0 to v0.9.4: cross's aarch64 image is Ubuntu 20.04, which has no PipeWire development
+  packages, so `libspa-sys` failed in every release and the x86_64 upload hid it.
+  `Cross.toml` now builds arm64 in a custom Debian bookworm image
+  (`deploy/release/cross-aarch64.Dockerfile`: arm64 X11/Wayland/ALSA/PipeWire/SPA dev
+  libraries, clang/libclang for the bindgen); the binaries need glibc ≥ 2.36 (Raspberry Pi
+  OS bookworm, Ubuntu 24.04+). `deploy/release/check-release.sh <tag>` verifies that every
+  platform's tarball, signature and checksum file is on the release and exits non-zero
+  naming what is missing, for the pipeline to run after the last upload and before
+  announcing. Not built on the author's machine; the first release on this branch proves it.
+- **Release tarballs ship the licence.** `build-linux.sh` / `build-macos.sh` copied
+  `LICENSE-MIT LICENSE-APACHE` (which do not exist since the Elastic-2.0 relicensing) with
+  `|| true`; they now ship `LICENSE` and `NOTICE` and fail when either is missing, and build
+  with `--locked`.
+- **`install.sh` source fallback** checks for `libpipewire-0.3` / `libspa-0.2` and `clang`
+  before building (the build died deep inside `libspa-sys` after minutes otherwise), names
+  them in the apt hint, and builds with `--locked`.
+
+### CI
+- **About 60 % fewer job-minutes per merged PR** (readiness audit 3.8), with more coverage:
+  the fuzz workspace has a committed `fuzz/Cargo.lock` and its own `rust-cache` key (the
+  ASAN rebuild was ~9 of its 12 minutes, 40 % of all CI time) and runs on pull requests only
+  when the fuzzed code changed, always on `main`, tags and dispatch; a push to
+  `development` (the merge of a PR that was just tested) runs only format / clippy / supply
+  chain instead of the full suites; the non-blocking Windows build runs on `main`, tags and
+  dispatch; superseded PR runs are cancelled. Triggers: push, pull request, `v*` tags,
+  manual dispatch (no cron). Added coverage: the Linux job tests `rmd-ipc`, `rmd-input`,
+  `rmd-entitlement` and `rmd-host` (system-mode broker/agent, unit generation), the
+  rendezvous with `--features passkeys`, type-checks the browser viewer for wasm32 (never
+  built in CI before), runs the installer verification harness, and cargo-deny also scans the
+  web viewer's lockfile. The `rendezvous_e2e` startup flake (5 s address timeout while the
+  database migrated on a busy runner) is fixed by binding before `init_state`.
+
+## [0.9.4] - 2026-12-06
+
+rtci 0.6.8: a lost packet is asked for at once, and a bug that could silence the viewer's
+requests for lost packets for about ten seconds is fixed.
+
+### Changed
+- **WebRTC engine rtci 0.6.7 → 0.6.8** (rtci, rtci-stream-driver, rtci-dtls; lock: the 19
+  rtci crates only). No API change; the post-quantum defaults and `with_prefer_post_quantum_1024`
+  are as before. NACK: the first request for a gap leaves on the packet that reveals it
+  (was up to 100 ms later), the generator looks every 20 ms and repeats a request at most every
+  100 ms, with a 100 ms round trip assumed until one is measured. A PLI or FIR drops the NACK
+  responder's repairs still waiting for room, so the key frame is not queued behind them.
+  rtci-shared gains a deterministic random source and wall clock for `MockRuntime::deterministic(seed)`
+  (tests only, off by default).
+
+### Fixed
+- **NACKs no longer go silent for about ten seconds after a late retransmission** (rtci 0.6.8):
+  the engine's NACK generator took a retransmission that arrived after the receiver gave its
+  gap up for path reordering, held every first request back by up to 500 ms, and so asked for
+  no gap until the entry aged out; every loss became a key-frame request meanwhile.
+
 ## [0.9.3] - 2026-12-05
 
 Media between the host and the native viewer keyed with SecP384r1MLKEM1024 (ML-KEM-1024 hybrid,

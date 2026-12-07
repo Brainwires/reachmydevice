@@ -135,15 +135,26 @@ impl Signaling for RendezvousClient {
     }
 }
 
-/// Close every inherited fd `>= 3` (keep stdio) so a self-`exec` starts with a
-/// clean descriptor table. macOS kqueue/Mach-port fds (tokio/mio, the system DNS
-/// resolver) are NOT close-on-exec, so without this each watchdog re-exec leaks a
-/// batch and a long-lived host eventually hits EMFILE ("Too many open files") and
-/// can never recover. Best-effort: closing an already-closed fd just returns EBADF.
-/// No open fd can be `>= RLIM_NOFILE` (the soft limit), so iterating to it covers
-/// them all; cap the loop so a pathologically large/absent limit can't hang us.
+/// Mark every inherited fd `>= 3` close-on-exec (keep stdio) so a self-`exec`
+/// starts with a clean descriptor table **without touching the running
+/// process**. macOS kqueue/Mach-port fds (tokio/mio, the system DNS resolver) are
+/// NOT close-on-exec, so without this each watchdog re-exec leaks a batch and a
+/// long-lived host eventually hits EMFILE ("Too many open files").
+///
+/// This used to `close()` the fds instead, while the tokio drivers, the signal
+/// self-pipes and libdispatch's guarded fds on other threads were still live: on
+/// macOS that is an `EXC_GUARD` crash of the whole process on every TURN
+/// refresh and watchdog trip (`launchctl` showed `last exit reason =
+/// OS_REASON_GUARD`, 49 relaunches), and on Linux it panicked tokio's signal
+/// threads ("EOF on self-pipe"). `FD_CLOEXEC` leaves the threads alone and the
+/// kernel sheds the fds at `exec` (readiness audit 1.2).
+///
+/// Best-effort: `fcntl` on an unused slot returns EBADF, which is ignored. No
+/// open fd can be `>= RLIM_NOFILE` (the soft limit), so iterating to it covers
+/// them all; the loop is capped so a pathologically large / absent limit cannot
+/// hang us.
 #[cfg(unix)]
-fn close_inherited_fds() {
+fn mark_inherited_fds_cloexec() {
     let max: i32 = unsafe {
         let mut rl: libc::rlimit = std::mem::zeroed();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur != libc::RLIM_INFINITY
@@ -154,11 +165,34 @@ fn close_inherited_fds() {
         }
     };
     for fd in 3..max {
-        // SAFETY: closing a plain fd; EBADF on an unused slot is fine and ignored.
+        // SAFETY: fcntl on a plain fd number; EBADF on an unused slot is ignored,
+        // and F_SETFD only changes the descriptor's flags, never the open file.
         unsafe {
-            libc::close(fd);
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
         }
     }
+}
+
+/// The `/ws` URL for one connection attempt: `?ticket=` when a one-time ticket was
+/// minted, else the deprecated `?token=` form (the token then appears in the URL).
+fn signaling_url(ws_url: &str, token: &str, ticket: Option<&str>) -> String {
+    match ticket {
+        Some(t) => format!("{ws_url}?ticket={t}"),
+        None => format!("{ws_url}?token={token}"),
+    }
+}
+
+/// Mint a one-time WebSocket ticket over the REST API (blocking client on the
+/// blocking pool) with the bearer token in the `Authorization` header.
+async fn mint_ws_ticket(ws_url: &str, token: &str) -> anyhow::Result<String> {
+    let base = crate::account::rest_base_from_ws(ws_url);
+    let token = token.to_string();
+    tokio::task::spawn_blocking(move || crate::account::AccountClient::new(&base).ws_ticket(&token))
+        .await
+        .map_err(|e| anyhow::anyhow!("ws-ticket task: {e}"))?
 }
 
 /// How long [`restart_in_place`] (and the host's signal handler) waits for the
@@ -183,8 +217,9 @@ pub fn restart_in_place() -> ! {
         use std::os::unix::process::CommandExt;
         if let Ok(exe) = std::env::current_exe() {
             let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-            // Shed leaked non-close-on-exec fds so the fresh image starts clean.
-            close_inherited_fds();
+            // Shed leaked non-close-on-exec fds at the exec (never by closing them
+            // under the still-running threads) so the fresh image starts clean.
+            mark_inherited_fds_cloexec();
             // `exec` only returns on error.
             let err = std::process::Command::new(&exe).args(&args).exec();
             tracing::error!(error = %err, "re-exec failed; exiting for a supervisor to relaunch");
@@ -252,11 +287,20 @@ async fn run(
 
     loop {
         // (Re)connect + re-authenticate (registers this device's socket again).
-        // The token is in the URL, so rebuild it each attempt — a 401 refresh below
-        // may have replaced it. `connect_async` is wrapped in a timeout so a wedged
-        // resolver can't hang the loop indefinitely (see CONNECT_TIMEOUT); a timeout
-        // is treated as a connect failure so it counts toward the watchdog.
-        let url = format!("{ws_url}?token={token}");
+        // Prefer a one-time ticket minted with the bearer token in a header, so
+        // the long-lived token stays out of the URL (L1); a server without
+        // `/api/ws-ticket` (or an unreachable REST side) falls back to `?token=`.
+        // Rebuilt each attempt — a ticket is single use, and a 401 refresh below
+        // may have replaced the token. `connect_async` is wrapped in a timeout so
+        // a wedged resolver can't hang the loop indefinitely (see CONNECT_TIMEOUT);
+        // a timeout is treated as a connect failure so it counts toward the watchdog.
+        let url = match mint_ws_ticket(&ws_url, &token).await {
+            Ok(ticket) => signaling_url(&ws_url, &token, Some(&ticket)),
+            Err(e) => {
+                tracing::debug!(error = %e, "no ws ticket; connecting with the bearer token");
+                signaling_url(&ws_url, &token, None)
+            }
+        };
         // TLS: the app's client config (X25519MLKEM768 offered first; tls.rs).
         let attempt = tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -450,5 +494,74 @@ async fn run(
             Err(e) => tracing::warn!(error = %e, "rendezvous connection lost; reconnecting"),
         }
         tokio::time::sleep(backoff).await;
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::signaling_url;
+
+    /// L1: with a ticket the long-lived bearer token is not in the URL at all.
+    #[test]
+    fn signaling_url_keeps_the_token_out_when_a_ticket_exists() {
+        let with = signaling_url("wss://rz.example/ws", "SECRET-TOKEN", Some("t1"));
+        assert_eq!(with, "wss://rz.example/ws?ticket=t1");
+        assert!(!with.contains("SECRET-TOKEN"));
+        let without = signaling_url("wss://rz.example/ws", "SECRET-TOKEN", None);
+        assert_eq!(without, "wss://rz.example/ws?token=SECRET-TOKEN");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::mark_inherited_fds_cloexec;
+
+    /// Readiness 1.2: preparing a self-exec must NOT close the descriptors other
+    /// threads are using (tokio's drivers, signal self-pipes, libdispatch's guarded
+    /// fds — closing those crashed rmdd with EXC_GUARD on macOS on every TURN
+    /// refresh). It only marks them close-on-exec: an open pipe keeps working, a
+    /// tokio runtime keeps running tasks, and the flag is set.
+    #[test]
+    fn preparing_a_restart_marks_fds_cloexec_without_closing_them() {
+        // A pipe stands in for any inherited descriptor pair.
+        let mut fds = [0i32; 2];
+        // SAFETY: plain pipe(2) into a two-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (r, w) = (fds[0], fds[1]);
+        // A live runtime with a task in flight (as the host has during a restart).
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let before = rt.block_on(async { 1 + 1 });
+        assert_eq!(before, 2);
+
+        mark_inherited_fds_cloexec();
+
+        // SAFETY: fcntl F_GETFD on descriptors this test owns.
+        let flags_r = unsafe { libc::fcntl(r, libc::F_GETFD) };
+        let flags_w = unsafe { libc::fcntl(w, libc::F_GETFD) };
+        assert!(flags_r != -1 && flags_w != -1, "the fds are still open");
+        assert!(flags_r & libc::FD_CLOEXEC != 0 && flags_w & libc::FD_CLOEXEC != 0);
+        // The pipe still carries data …
+        let mut buf = [0u8; 2];
+        // SAFETY: write/read on the open pipe ends with correctly sized buffers.
+        unsafe {
+            assert_eq!(libc::write(w, b"ok".as_ptr().cast(), 2), 2);
+            assert_eq!(libc::read(r, buf.as_mut_ptr().cast(), 2), 2);
+        }
+        assert_eq!(&buf, b"ok");
+        // … and the runtime (its own fds now CLOEXEC, still open) keeps working.
+        let after = rt.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::spawn(async { 40 + 2 }).await.unwrap()
+        });
+        assert_eq!(after, 42);
+        // SAFETY: closing the pipe this test opened.
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
     }
 }

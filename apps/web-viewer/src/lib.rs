@@ -177,6 +177,25 @@ struct Session {
     /// `setInterval` handle for the live-latency monitor (see
     /// [`start_latency_control`]); cleared on teardown so it doesn't outlive the pc.
     latency_timer: RefCell<Option<i32>>,
+    /// This session's channel binding (`rmd_protocol::proof::session_binding` over
+    /// our answer's certificate fingerprint and the host offer's), set when the
+    /// answer is created. The browser's own DTLS stack verifies the host's
+    /// certificate against the offer's `a=fingerprint`, so both values are
+    /// authentic here. The host's identity proof must be signed over it.
+    binding: RefCell<Option<[u8; 32]>>,
+    /// The host proved its identity for THIS session and it matched the dialed
+    /// device and the pinned key. Nothing of ours (the connection password, input)
+    /// leaves before this is true (H1 / H2).
+    host_verified: Cell<bool>,
+    /// Whether the key was pinned by this session (first use): shown in the status.
+    first_use: Cell<bool>,
+    /// The remembered password was already sent once this session (so a wrong
+    /// one falls through to the modal instead of looping).
+    pw_auto_tried: Cell<bool>,
+    /// Input listeners are attached to the current control channel.
+    input_attached: Cell<bool>,
+    /// Shared with [`App::refused`].
+    refused: Rc<Cell<bool>>,
 }
 
 /// What the non-blocking password modal needs to authenticate on submit: the
@@ -205,6 +224,17 @@ impl Session {
         // frame while disconnected/reconnecting — it reappears on the next touch of a
         // live session (a fresh session starts with no established position).
         hide_touch_cursor();
+    }
+
+    /// The host failed identity verification: end the session for good (no
+    /// reconnect loop; see [`App::refused`]) and say why, prominently.
+    fn refuse(&self, reason: &str) {
+        self.host_verified.set(false);
+        self.refused.set(true);
+        web_sys::console::error_1(&format!("[rmd] UNVERIFIED HOST — refusing: {reason}").into());
+        set_status(&format!("UNVERIFIED HOST — refusing the session: {reason}"));
+        hide_password_modal();
+        self.teardown();
     }
 }
 
@@ -238,6 +268,10 @@ struct App {
     password: Rc<RefCell<Option<String>>>,
     /// The current session's password-modal target (see [`Session::pending_pw`]).
     pending_pw: Rc<RefCell<Option<PwTarget>>>,
+    /// Set once a host failed identity verification (no proof, invalid proof, a
+    /// key other than the pinned one). No reconnect is attempted after that: the
+    /// person must decide (reload after checking the host), not the retry loop.
+    refused: Rc<Cell<bool>>,
 }
 
 #[wasm_bindgen(start)]
@@ -292,21 +326,25 @@ async fn run() -> Result<(), String> {
         connecting: Cell::new(false),
         password: Rc::new(RefCell::new(None)),
         pending_pw: Rc::new(RefCell::new(None)),
+        refused: Rc::new(Cell::new(false)),
     });
     wire_password_modal(&app);
 
     // A password entered on the device list's Connect prompt (inside a trusted tap,
-    // so iOS raised the keyboard) is handed here via sessionStorage. Seed it so the
-    // first Hello carries it and the host authenticates us straight away — no second,
-    // keyboard-less prompt on this freshly-reloaded page.
+    // so iOS raised the keyboard) is handed here via sessionStorage. Keep it in
+    // memory so no second, keyboard-less prompt is needed on this freshly-reloaded
+    // page. It is NOT sent in the first Hello: the host must first prove its
+    // identity (its signed `password_required` ack); only then is the remembered
+    // password sent, automatically (H2).
     if let Some(pw) = take_pending_password() {
-        store_host_password(&app.cfg.host_id, &pw); // persist so a reload re-authenticates on the first Hello
+        store_host_password(&app.cfg.host_id, &pw); // per-tab, for this tab's reloads
         *app.password.borrow_mut() = Some(pw);
     } else if let Some(pw) = load_host_password(&app.cfg.host_id) {
-        // Reload / direct URL: reuse the password this tab already authenticated with,
-        // so the first Hello carries it — no fragile mid-session password prompt.
+        // Reload / direct URL: reuse the password this tab already authenticated
+        // with — sent once the host has proved itself, without a prompt.
         web_sys::console::log_1(
-            &"[rmd] seeded connection password from session — first Hello will carry it".into(),
+            &"[rmd] remembered connection password for this tab — sent after host verification"
+                .into(),
         );
         *app.password.borrow_mut() = Some(pw);
     }
@@ -353,6 +391,13 @@ async fn run() -> Result<(), String> {
 /// previous session, tearing it down first. Idempotent under the `connecting`
 /// guard so overlapping reconnect triggers collapse into one attempt.
 async fn connect(app: Rc<App>) {
+    if app.refused.get() {
+        web_sys::console::warn_1(
+            &"[rmd] not reconnecting: the host failed identity verification (reload to retry)"
+                .into(),
+        );
+        return;
+    }
     if app.connecting.replace(true) {
         return; // an attempt is already in flight
     }
@@ -403,6 +448,12 @@ async fn connect(app: Rc<App>) {
         password: app.password.clone(),
         pending_pw: app.pending_pw.clone(),
         latency_timer: RefCell::new(None),
+        binding: RefCell::new(None),
+        host_verified: Cell::new(false),
+        first_use: Cell::new(false),
+        pw_auto_tried: Cell::new(false),
+        input_attached: Cell::new(false),
+        refused: app.refused.clone(),
     });
 
     wire_pc_callbacks(&session, &app);
@@ -415,7 +466,8 @@ async fn connect(app: Rc<App>) {
     relay.send_hello(&app.cfg.host_id);
     web_sys::console::log_1(
         &format!(
-            "[rmd] connect: announced to host (first Hello will carry password={})",
+            "[rmd] connect: announced to host (remembered password={}, sent only after the host \
+             proves its identity)",
             app.password.borrow().is_some()
         )
         .into(),
@@ -678,6 +730,8 @@ fn wire_pc_callbacks(session: &Rc<Session>, app: &Rc<App>) {
             // flowing but keyboard/mouse control silently dies (only reproduces when the
             // password is entered in the viewer, not on the connect screen).
             *s.hello_sent.borrow_mut() = false;
+            s.input_attached.set(false);
+            s.pw_auto_tried.set(false);
             web_sys::console::log_1(
                 &"[rmd] control channel opened — rearming hello + input".into(),
             );
@@ -732,28 +786,22 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
         let dc_open = dc.clone();
         let cb = Closure::<dyn FnMut()>::new(move || {
             if !*s.hello_sent.borrow() {
+                // The first Hello never carries the password, remembered or not: the
+                // host has not proved its identity yet. Its signed ack is verified
+                // first (see the message handler below); the password follows only
+                // then, and input is attached only once the host accepted us.
                 let hello = rmd_protocol::hello(
                     "web-viewer",
                     rmd_protocol::Role::Viewer,
                     rmd_protocol::FEATURE_CLIENT_CURSOR,
                 );
-                // Carry the remembered password so a reconnect re-authenticates
-                // without re-prompting (and doesn't stall unauthorized).
-                let hello = match s.password.borrow().as_ref() {
-                    Some(pw) => rmd_protocol::with_password(hello, pw.clone()),
-                    None => hello,
-                };
                 let _ = dc_open.send_with_u8_array(&rmd_protocol::encode(&hello));
                 *s.hello_sent.borrow_mut() = true;
                 web_sys::console::log_1(
-                    &format!(
-                        "[rmd] dc open → sent Hello (password={}) + attaching input",
-                        s.password.borrow().is_some()
-                    )
-                    .into(),
+                    &"[rmd] dc open → sent Hello (no password); verifying the host's identity"
+                        .into(),
                 );
-                attach_input(&s, &dc_open);
-                set_status("session ready");
+                set_status("verifying host identity…");
             }
         });
         dc.set_onopen(Some(cb.as_ref().unchecked_ref()));
@@ -773,11 +821,54 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                     if let Some(rmd_protocol::pb::envelope::Payload::HelloAck(ack)) = env.payload {
                         web_sys::console::log_1(
                             &format!(
-                                "[rmd] HelloAck: password_required={} accepted={}",
-                                ack.password_required, ack.accepted
+                                "[rmd] HelloAck: password_required={} accepted={} proof={}",
+                                ack.password_required,
+                                ack.accepted,
+                                !ack.host_proof.is_empty()
                             )
                             .into(),
                         );
+                        // Verify the host's identity proof on EVERY ack before acting
+                        // on it: a valid proof under the dialed device's key, over
+                        // this session's binding, matching the pinned key (pinned on
+                        // first use). Anything else ends the session, and the
+                        // password is never sent to it (H2).
+                        let pinned = load_host_pin(&s.host_id);
+                        let verdict = rmd_protocol::proof::judge_host_ack(
+                            &ack,
+                            s.binding.borrow().as_ref(),
+                            &s.host_id,
+                            pinned.as_deref(),
+                        );
+                        match verdict {
+                            rmd_protocol::proof::HostAckVerdict::Refused(reason) => {
+                                s.refuse(&reason);
+                                return;
+                            }
+                            rmd_protocol::proof::HostAckVerdict::Verified {
+                                public_key_hex,
+                                first_use,
+                                ..
+                            } => {
+                                if first_use {
+                                    store_host_pin(&s.host_id, &public_key_hex);
+                                    s.first_use.set(true);
+                                    web_sys::console::warn_1(
+                                        &format!(
+                                            "[rmd] host key pinned on FIRST USE (not verified \
+                                             out-of-band): {public_key_hex}"
+                                        )
+                                        .into(),
+                                    );
+                                }
+                                s.host_verified.set(true);
+                            }
+                        }
+                        let trust = if s.first_use.get() {
+                            " — host key pinned on first use (unverified; compare it on the host)"
+                        } else {
+                            " — host verified"
+                        };
                         if ack.password_required {
                             // Remember this host needs a password so next time the
                             // device list prompts inside the Connect tap (where iOS
@@ -785,17 +876,40 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                             // the fallback — it appears from a network callback with no
                             // user gesture, so the soft keyboard won't auto-open here.
                             remember_password_required(&s.host_id, true);
-                            *s.pending_pw.borrow_mut() = Some((dc_msg.clone(), s.password.clone()));
-                            show_password_modal();
-                            set_status("connection password required");
+                            // A remembered password goes out now, once, to the host
+                            // that just proved itself; a wrong one falls through to
+                            // the modal.
+                            let remembered = s.password.borrow().clone();
+                            if let Some(pw) = remembered.filter(|_| !s.pw_auto_tried.get()) {
+                                s.pw_auto_tried.set(true);
+                                let hello = rmd_protocol::with_password(
+                                    rmd_protocol::hello(
+                                        "web-viewer",
+                                        rmd_protocol::Role::Viewer,
+                                        rmd_protocol::FEATURE_CLIENT_CURSOR,
+                                    ),
+                                    pw,
+                                );
+                                let _ = dc_msg.send_with_u8_array(&rmd_protocol::encode(&hello));
+                                set_status(&format!("checking password…{trust}"));
+                            } else {
+                                *s.pending_pw.borrow_mut() =
+                                    Some((dc_msg.clone(), s.password.clone()));
+                                show_password_modal();
+                                set_status(&format!("connection password required{trust}"));
+                            }
                         } else if !ack.accepted {
                             set_status(&format!("rejected: {}", ack.reason));
                         } else {
-                            // Accepted. Keep the per-host hint accurate: if we got in
-                            // WITHOUT a password this host doesn't need one (forget it);
-                            // if a password got us in, remember it for next time.
+                            // Accepted by a verified host. Keep the per-host hint
+                            // accurate: if we got in WITHOUT a password this host
+                            // doesn't need one (forget it); if a password got us in,
+                            // remember it for next time. Only now does input go live.
                             remember_password_required(&s.host_id, s.password.borrow().is_some());
-                            set_status("connected");
+                            if !s.input_attached.replace(true) {
+                                attach_input(&s, &dc_msg);
+                            }
+                            set_status(&format!("connected{trust}"));
                         }
                     }
                 }
@@ -907,6 +1021,22 @@ fn load_host_password(host: &str) -> Option<String> {
     let ss = web_sys::window()?.session_storage().ok().flatten()?;
     let pw = ss.get_item(&format!("rmd_pwsess_{host}")).ok().flatten()?;
     (!pw.is_empty()).then_some(pw)
+}
+
+/// The host identity key (hex) pinned for `host` in this browser profile
+/// (`localStorage`, like the native viewer's `known_peers`). Pinned on first use
+/// from the host's verified proof; a different key later is refused.
+fn load_host_pin(host: &str) -> Option<String> {
+    let ls = web_sys::window()?.local_storage().ok().flatten()?;
+    let k = ls.get_item(&format!("rmd_hostkey_{host}")).ok().flatten()?;
+    (!k.is_empty()).then_some(k)
+}
+
+/// Pin `public_key_hex` for `host` (see [`load_host_pin`]).
+fn store_host_pin(host: &str, public_key_hex: &str) {
+    if let Some(ls) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = ls.set_item(&format!("rmd_hostkey_{host}"), public_key_hex);
+    }
 }
 
 /// Hide the password modal + clear the field.
@@ -2244,6 +2374,27 @@ async fn handle_signal(session: &Rc<Session>, msg: SignalMsg) -> Result<(), Stri
             JsFuture::from(session.pc.set_local_description(&adesc))
                 .await
                 .map_err(|e| format!("set_local(answer): {e:?}"))?;
+            // This session's channel binding: our certificate's fingerprint (from
+            // the answer we just made) and the host's (from its offer; the browser's
+            // DTLS stack refuses a peer certificate that does not match it). The
+            // host's identity proof must be signed over exactly this value.
+            session.host_verified.set(false);
+            session.first_use.set(false);
+            *session.binding.borrow_mut() = match (
+                rmd_protocol::proof::fingerprint_from_sdp(&answer_sdp),
+                rmd_protocol::proof::fingerprint_from_sdp(&sdp),
+            ) {
+                (Some(viewer_fp), Some(host_fp)) => {
+                    Some(rmd_protocol::proof::session_binding(&viewer_fp, &host_fp))
+                }
+                _ => {
+                    web_sys::console::error_1(
+                        &"[rmd] no DTLS fingerprint in the offer/answer; the host cannot be verified"
+                            .into(),
+                    );
+                    None
+                }
+            };
             // Reply in the same JSON RTCSessionDescription form the host decodes
             // (`serde_json::from_str::<RTCSessionDescription>`); a raw SDP would
             // fail its parse.

@@ -223,6 +223,10 @@ struct App {
     pw_submitted: bool,
     /// Whether the host's DTLS-bound identity proof verified this session.
     host_verified: Option<bool>,
+    /// The host's key was pinned by THIS session (no prior pin, no device selected
+    /// from an account: a quick-connect / LAN session). The session runs, but the
+    /// HUD says so: the key is trusted on first use, not verified out-of-band.
+    host_first_use: bool,
     latency: Option<Duration>,
     last_ping: Instant,
     /// When we last received a decoded video frame, and when we last asked the host
@@ -235,6 +239,9 @@ struct App {
     hud_visible: bool,
     /// Latest file-transfer status line, shown in the HUD.
     file_status: Option<String>,
+    /// An incoming file the host offered, awaiting Accept / Decline:
+    /// `(transfer_id, name, size)`. Nothing is written until accepted (M1).
+    pending_file: Option<(String, String, u64)>,
     /// The host's displays (multi-monitor picker); empty until advertised.
     displays: Vec<DisplayDescriptor>,
     /// The display id currently selected in the picker.
@@ -328,6 +335,7 @@ impl App {
             host_password: String::new(),
             pw_submitted: false,
             host_verified: None,
+            host_first_use: false,
             latency: None,
             last_ping: Instant::now(),
             last_frame: Instant::now(),
@@ -335,6 +343,7 @@ impl App {
             view_only: false,
             hud_visible: true,
             file_status: None,
+            pending_file: None,
             displays: Vec::new(),
             active_display: 0,
             enable_audio: std::env::var("RMD_AUDIO").is_ok(),
@@ -418,10 +427,12 @@ impl App {
         self.selected_host = None;
         self.paired = None;
         self.host_verified = None;
+        self.host_first_use = false;
         self.latency = None;
         self.view_only = false;
         self.hud_visible = true;
         self.file_status = None;
+        self.pending_file = None;
         self.displays.clear();
         self.active_display = 0;
         // Drop fullscreen so the user isn't stranded.
@@ -449,21 +460,41 @@ impl App {
                 }
             }
             ViewerUpdate::Connected => {
-                tracing::info!("connected to host");
-                // Data channel is up: reveal the video + HUD.
-                self.screen = Screen::InSession;
+                // DTLS is up, nothing more: the host has not proved its identity
+                // nor accepted us. The session screen (video, input, clipboard,
+                // files) opens only on `Paired(true)` with `host_verified` (H1).
+                tracing::info!("connected to host; awaiting its identity proof");
             }
             ViewerUpdate::Paired(accepted) => {
                 self.paired = Some(accepted);
-                if accepted {
+                if accepted && self.host_verified == Some(true) {
                     self.screen = Screen::InSession;
+                } else if accepted {
+                    self.error = Some(
+                        "host accepted the session without a verified identity — refusing".into(),
+                    );
+                    self.leave_session();
+                } else if self.error.is_none() {
+                    self.error = Some("host rejected pairing".into());
+                    self.leave_session();
                 } else {
-                    self.error = Some("host rejected pairing (protocol version mismatch)".into());
                     self.leave_session();
                 }
             }
             ViewerUpdate::PasswordRequired { reason } => {
-                // Host wants a connection password (or ours was wrong). Prompt.
+                // Host wants a connection password (or ours was wrong). Prompt —
+                // but only a host that has proved its identity (matching the pin)
+                // may be given the password; the session refuses to send it
+                // otherwise, and so does this UI.
+                if self.host_verified != Some(true) {
+                    self.error = Some(
+                        "host asked for the connection password before proving its identity \
+                         — refusing (possible MITM)"
+                            .into(),
+                    );
+                    self.leave_session();
+                    return;
+                }
                 if !reason.is_empty() {
                     tracing::info!(%reason, "host requires a connection password");
                 }
@@ -482,28 +513,59 @@ impl App {
                 // fingerprint. So we also require the proven identity to match the
                 // host we intended to reach — the device the user selected AND the
                 // key pinned for it (established out-of-band via SAS/TOFU or the
-                // QR/PAKE pairing flow). Anything else is a possible MITM.
+                // PAKE pairing flow). Anything else is a possible MITM.
+                //
+                // No proof at all (`public_key` empty) fails closed: an identified
+                // viewer never accepts a proof-less host (H1).
                 let public_key_hex = hex::encode(&public_key);
-                let dialed_ok = self
-                    .selected_host
-                    .as_ref()
-                    .map(|h| h.device_id == device_id)
-                    .unwrap_or(false);
-                let pin_ok = known_peers::get(&self.known_peers_path, &device_id)
-                    .map(|pinned| pinned == public_key_hex)
-                    .unwrap_or(false);
-                let ok = verified && dialed_ok && pin_ok;
+                let (ok, why) = if !verified {
+                    (
+                        false,
+                        if public_key.is_empty() {
+                            "the host presented no identity proof"
+                        } else {
+                            "proof invalid"
+                        },
+                    )
+                } else if let Some(host) = self.selected_host.as_ref() {
+                    // Dialed from the device list: the pin exists (set on confirm).
+                    let dialed_ok = host.device_id == device_id;
+                    let pin_ok = known_peers::get(&self.known_peers_path, &device_id)
+                        .map(|pinned| pinned == public_key_hex)
+                        .unwrap_or(false);
+                    if !dialed_ok {
+                        (false, "identity does not match the device you selected")
+                    } else if !pin_ok {
+                        (false, "key does not match the one pinned for this host")
+                    } else {
+                        (true, "")
+                    }
+                } else {
+                    // Quick-connect / LAN session (no device selected from an
+                    // account): pin the proven key on first use and refuse a
+                    // changed one. A first-use pin is recorded and shown as such.
+                    match known_peers::trust_on_first_use(
+                        &self.known_peers_path,
+                        &device_id,
+                        &public_key_hex,
+                    ) {
+                        Ok(first_use) => {
+                            self.host_first_use = first_use;
+                            if first_use {
+                                tracing::warn!(
+                                    %device_id,
+                                    "host key trusted on FIRST USE (unverified out-of-band); pinned"
+                                );
+                            }
+                            (true, "")
+                        }
+                        Err(_) => (false, "key does not match the one pinned for this host"),
+                    }
+                };
                 self.host_verified = Some(ok);
                 if ok {
                     tracing::info!(%device_id, "host identity verified against the pinned key");
                 } else {
-                    let why = if !verified {
-                        "proof invalid"
-                    } else if !dialed_ok {
-                        "identity does not match the device you selected"
-                    } else {
-                        "key does not match the one pinned for this host"
-                    };
                     self.error = Some(format!(
                         "host verification failed ({why}) — refusing (possible MITM)"
                     ));
@@ -515,8 +577,14 @@ impl App {
             }
             ViewerUpdate::File(ev) => {
                 self.file_status = Some(match ev {
-                    FileEvent::Offered { name, size, .. } => {
-                        format!("receiving {name} ({})", human_bytes(size))
+                    FileEvent::Offered {
+                        transfer_id,
+                        name,
+                        size,
+                    } => {
+                        // A request, not a download: the HUD shows Accept / Decline.
+                        self.pending_file = Some((transfer_id, name.clone(), size));
+                        format!("incoming file {name} ({})", human_bytes(size))
                     }
                     FileEvent::Progress {
                         transferred, total, ..
@@ -1369,10 +1437,18 @@ impl App {
         egui::Panel::top("hud").show(root, |ui| {
             ui.horizontal(|ui| {
                 // Connection / pairing state.
-                let state = match self.paired {
-                    Some(true) => ("paired", egui::Color32::from_rgb(120, 200, 120)),
-                    Some(false) => ("rejected", egui::Color32::from_rgb(230, 60, 60)),
-                    None => ("connected", egui::Color32::from_rgb(200, 200, 120)),
+                let state = match (self.paired, self.host_verified) {
+                    (Some(true), Some(true)) if self.host_first_use => (
+                        "paired — host key UNVERIFIED (trusted on first use)",
+                        egui::Color32::from_rgb(230, 170, 60),
+                    ),
+                    (Some(true), Some(true)) => (
+                        "paired, host verified",
+                        egui::Color32::from_rgb(120, 200, 120),
+                    ),
+                    (Some(true), _) => ("UNVERIFIED host", egui::Color32::from_rgb(230, 60, 60)),
+                    (Some(false), _) => ("rejected", egui::Color32::from_rgb(230, 60, 60)),
+                    (None, _) => ("connected", egui::Color32::from_rgb(200, 200, 120)),
                 };
                 ui.colored_label(state.1, format!("● {}", state.0));
                 ui.separator();
@@ -1420,6 +1496,26 @@ impl App {
                     Some(s) => ui.label(format!("📁 {s}")),
                     None => ui.weak("drop a file to send"),
                 };
+                // An offered file waits here for consent; nothing is written before.
+                if let Some((id, name, size)) = self.pending_file.clone() {
+                    if ui
+                        .button(format!("Accept {name} ({})", human_bytes(size)))
+                        .clicked()
+                    {
+                        if let Some(s) = self.session.as_ref() {
+                            s.accept_file(id.clone());
+                        }
+                        self.pending_file = None;
+                        self.file_status = Some(format!("receiving {name}"));
+                    }
+                    if ui.button("Decline").clicked() {
+                        if let Some(s) = self.session.as_ref() {
+                            s.reject_file(id);
+                        }
+                        self.pending_file = None;
+                        self.file_status = Some(format!("declined {name}"));
+                    }
+                }
                 ui.separator();
 
                 let is_fs = self.window.as_ref().and_then(|w| w.fullscreen()).is_some();
@@ -1451,6 +1547,7 @@ impl App {
     fn forwarding_input(&self, egui_consumed: bool) -> bool {
         self.screen == Screen::InSession
             && self.session.is_some()
+            && self.host_verified == Some(true)
             && !self.view_only
             && !egui_consumed
     }
@@ -1538,9 +1635,11 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.render(),
 
-            // Drop a file on the window to send it to the host.
+            // Drop a file on the window to send it to the host (a verified one).
             WindowEvent::DroppedFile(path) => {
-                if let Some(session) = self.session.as_ref() {
+                if self.host_verified == Some(true)
+                    && let Some(session) = self.session.as_ref()
+                {
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
