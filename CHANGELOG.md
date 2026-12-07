@@ -4,6 +4,67 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-07
+
+### Changed
+- **`allow_classical_pairing` is now `allow_classical_key_exchange`.** Since 0.10.1 the
+  setting also governed sessions (the native viewer's post-quantum DTLS requirement), and
+  with classical pairing removed (L10, below) sessions are all it governs. The viewer's
+  checkbox reads "Allow a classical key exchange (older hosts, not post-quantum)" and writes
+  the new key (removing the old one). The old key is still read as an alias when the new
+  one is absent, for one release. Test: `settings::tests::legacy_allow_classical_pairing_is_an_alias`.
+  See `docs/threat-model.md`, "Post-quantum".
+- **Lockfile drift check.** `deploy/release/check-lock-drift.sh` checks that
+  `fuzz/Cargo.lock` and `apps/web-viewer/Cargo.lock` pin the shared crates (the rtci engine
+  crates and the rmd path crates) at the workspace `Cargo.lock`'s versions and are current
+  for their manifests (`cargo update --workspace` would change nothing). It runs in CI's
+  supply-chain job on every trigger; 0.10.0 and 0.10.1 both shipped with these locks behind.
+  The release procedure (`deploy/release/README.md`) lists the three lockfiles and the
+  commands that refresh them.
+- **TURN-over-TLS certificate tooling** (`deploy/coturn/`). coturn's 5349 listener on the
+  reachmy.dev relay presents a self-signed `CN=<IP>` certificate. `issue-turn-cert.sh`
+  issues a Let's Encrypt certificate with certbot in Docker — DNS-01 through the Cloudflare
+  API by default (the host is fronted by a cloudflared tunnel and port 80 is not reachable;
+  needs a Zone:DNS:Edit token for the name's zone), HTTP-01 as an option — installs it
+  where coturn reads it and reloads coturn with SIGUSR2; systemd user units renew it twice
+  a day. The README gives the coturn `--cert` / `--pkey` flags and mount, and
+  `docs/vps-deployment.md` / the packaged compose point to it. Not yet applied on the relay.
+
+### Security
+- **L2 — the login lockout no longer lets anyone lock an account's owner out.** The
+  rendezvous locked a *username* for up to an hour after six failed passwords from
+  anywhere, so anyone who knew a username could keep its owner (or the bootstrap
+  operator) out. The throttle is now keyed per (username, client IP) — five free
+  failures, then backoff up to an hour for that pair — with a slower global per-username
+  tier (thirty failures across all addresses, backoff capped at five minutes) that an
+  address which has signed in to the account before is exempt from. Passkey login never
+  consults it. Tests: `throttle::tests::failures_from_one_address_do_not_lock_the_owner_elsewhere`,
+  `global_tier_slows_rotation_but_spares_known_good_addresses`.
+- **L6 — X11 session discovery no longer mutates the environment under live threads.**
+  The X11 capture backend found the session of a host started over SSH by
+  `std::env::set_var`-ing candidate `DISPLAY` / `XAUTHORITY` values at capture start, a data
+  race (undefined behaviour) with every concurrent `getenv` in the process. The probe now
+  lives in `rmd_input::x11_session` and dials the display explicitly with the cookie read
+  from the candidate Xauthority file; capture and the XTEST injector both connect through
+  it. `rmdd` exports the discovered session to the environment once, at the top of `main`
+  before any thread exists, for the clipboard library. Tests:
+  `x11_session::tests::probing_a_session_does_not_touch_the_environment`, Xauthority
+  parsing and cookie matching. `docs/unsafe-audit.md` updated.
+- **L9 — settings values are zeroized.** `SettingsStore` held the rendezvous token and the
+  connection password as plain `String`s for the process lifetime, and a replaced or removed
+  value stayed in freed heap. Values are now `Zeroizing<String>`, scrubbed on overwrite,
+  removal and drop; the decrypted JSON moves into the wrappers without a copy and the on-disk
+  format is unchanged. Test: `settings::tests::values_are_zeroizing_and_the_format_is_unchanged`.
+- **L10 — a relay can no longer force a classical pairing.** A relay that deleted `v` and
+  `vs` from both pairing Hellos made each device see a pre-0.9 (v1-only) peer; with
+  `allow_classical_pairing` on, the pairing then ran as classical SPAKE2 with only a
+  `classical` mark in `known_peers`. Classical v1 pairing is removed: a v1-only peer is
+  always refused with `CLASSICAL_REFUSED` (a pre-0.9 device cannot hold a session with 0.10
+  anyway). `PairingPolicy` and `pair_pake_with` are gone (`pair_pake` is the one entry
+  point); existing classical pins stay readable and marked. Tests:
+  `relay_stripping_the_version_fields_cannot_force_a_classical_pairing` (tampering relay,
+  `tests/pairing_e2e.rs`), `v1_peer_is_refused`, `pairing_client::tests::version_negotiation`.
+
 ## [0.10.1] - 2026-12-07
 
 The WebRTC engine moves to rtci 0.6.9 (from 0.6.8), a security patch release of the engine,

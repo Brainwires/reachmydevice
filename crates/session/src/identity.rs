@@ -658,8 +658,8 @@ impl DeviceIdentity {
 ///
 /// A line may carry more tokens after the key:
 /// [`CLASSICAL_MARK`](known_peers::CLASSICAL_MARK) when the peer was paired with the
-/// classical (v1, not post-quantum) protocol under the `allow_classical_pairing`
-/// setting, or `kem=<name>` ([`KEM_PREFIX`](known_peers::KEM_PREFIX)) naming the
+/// classical (v1, not post-quantum) protocol by a version that still allowed it
+/// (`allow_classical_pairing`, removed with L10; such pins stay readable), or `kem=<name>` ([`KEM_PREFIX`](known_peers::KEM_PREFIX)) naming the
 /// ML-KEM parameter set of a post-quantum pairing (`ML-KEM-768` for v2,
 /// `ML-KEM-1024` for v3). See [`trust_paired`](known_peers::trust_paired),
 /// [`is_classical`](known_peers::is_classical) and [`kem`](known_peers::kem). A line

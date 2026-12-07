@@ -75,8 +75,8 @@ the adversary model and residual risks.
   paired viewer for unattended access. The code's secret never reaches the relay, and confirmation is
   directional + constant-time (reflection-safe).
 - **Post-quantum by default:** PAKE pairing is a **SPAKE2 + ML-KEM-1024 hybrid** (protocol v3; a 0.9.x
-  device pairs as v2 with ML-KEM-768; a post-quantum version is required unless `allow_classical_pairing`
-  is on), and every TLS connection the apps make offers
+  device pairs as v2 with ML-KEM-768; a post-quantum version is always required, classical v1 is
+  refused), and every TLS connection the apps make offers
   **X25519MLKEM768** first. ed25519 signatures stay classical; see
   [`docs/threat-model.md`](docs/threat-model.md#post-quantum).
 

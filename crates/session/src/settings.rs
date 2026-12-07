@@ -46,28 +46,42 @@ pub const KEY_SCREENCAST_RESTORE_TOKEN: &str = "screencast_restore_token";
 /// survives with no physical display). Ignored on X11/macOS. Default `monitor`.
 pub const KEY_CAPTURE_SOURCE: &str = "capture_source";
 
-/// Direct pairing: also pair with a device that speaks only the classical v1
-/// protocol (SPAKE2 alone, not post-quantum). Off by default: such a device is
-/// refused, and a pairing made with it on is marked classical. The native viewer
-/// also reads it for sessions: off, it accepts only a post-quantum hybrid DTLS
-/// key exchange from the host (`ViewerConfig::require_post_quantum`). Read with
-/// [`allow_classical_pairing`]; `true`/`1`/`yes`/`on` turn it on.
-pub const KEY_ALLOW_CLASSICAL_PAIRING: &str = "allow_classical_pairing";
+/// The native viewer: also accept a classical (not post-quantum) DTLS key
+/// exchange from the host. Off by default: the viewer accepts only a
+/// post-quantum hybrid (`ViewerConfig::require_post_quantum`). Read with
+/// [`allow_classical_key_exchange`]; `true`/`1`/`yes`/`on` turn it on.
+pub const KEY_ALLOW_CLASSICAL_KEY_EXCHANGE: &str = "allow_classical_key_exchange";
 
-/// Whether [`KEY_ALLOW_CLASSICAL_PAIRING`] is on in `store` (default off).
-pub fn allow_classical_pairing(store: &SettingsStore) -> bool {
-    store.get(KEY_ALLOW_CLASSICAL_PAIRING).is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "true" | "1" | "yes" | "on"
-        )
-    })
+/// The setting's name until this release, when it also allowed classical v1
+/// pairing (removed, L10). Still read as an alias of
+/// [`KEY_ALLOW_CLASSICAL_KEY_EXCHANGE`] for one release when the new key is
+/// absent; writers set the new key and remove this one.
+pub const LEGACY_KEY_ALLOW_CLASSICAL_PAIRING: &str = "allow_classical_pairing";
+
+/// Whether [`KEY_ALLOW_CLASSICAL_KEY_EXCHANGE`] is on in `store` (default off).
+/// The new key wins when present; otherwise the legacy
+/// [`LEGACY_KEY_ALLOW_CLASSICAL_PAIRING`] value is used.
+pub fn allow_classical_key_exchange(store: &SettingsStore) -> bool {
+    store
+        .get(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE)
+        .or_else(|| store.get(LEGACY_KEY_ALLOW_CLASSICAL_PAIRING))
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes" | "on"
+            )
+        })
 }
 
 /// In-memory view of the settings, persisted as one encrypted blob.
+///
+/// Values are held in [`Zeroizing`] strings (L9): the token and the connection
+/// password live here unwrapped for the process lifetime, and a value replaced by
+/// [`set`](Self::set), dropped by [`remove`](Self::remove) or by dropping the
+/// store is scrubbed from memory rather than left in freed heap.
 #[derive(Default)]
 pub struct SettingsStore {
-    map: BTreeMap<String, String>,
+    map: BTreeMap<String, Zeroizing<String>>,
 }
 
 impl SettingsStore {
@@ -91,11 +105,12 @@ impl SettingsStore {
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.map.get(key).map(String::as_str)
+        self.map.get(key).map(|v| v.as_str())
     }
 
+    /// Set `key`; a previous value is zeroized as it is dropped.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.map.insert(key.into(), value.into());
+        self.map.insert(key.into(), Zeroizing::new(value.into()));
     }
 
     /// Remove `key`; returns whether it was present.
@@ -160,13 +175,17 @@ pub fn lock(path: &Path) -> anyhow::Result<SettingsLock> {
     }
 }
 
-fn encrypt(identity: &DeviceIdentity, map: &BTreeMap<String, String>) -> anyhow::Result<Vec<u8>> {
+fn encrypt(
+    identity: &DeviceIdentity,
+    map: &BTreeMap<String, Zeroizing<String>>,
+) -> anyhow::Result<Vec<u8>> {
     let key = identity.derive_subkey(SETTINGS_INFO);
     let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let mut nonce = [0u8; NONCE_LEN];
     getrandom::getrandom(&mut nonce).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
     // The plaintext holds secrets — scrub it after encrypting.
-    let pt = Zeroizing::new(serde_json::to_vec(map)?);
+    let view: BTreeMap<&str, &str> = map.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let pt = Zeroizing::new(serde_json::to_vec(&view)?);
     let ct = cipher
         .encrypt(XNonce::from_slice(&nonce), pt.as_slice())
         .map_err(|_| anyhow::anyhow!("settings encryption failed"))?;
@@ -177,7 +196,10 @@ fn encrypt(identity: &DeviceIdentity, map: &BTreeMap<String, String>) -> anyhow:
     Ok(out)
 }
 
-fn decrypt(identity: &DeviceIdentity, blob: &[u8]) -> anyhow::Result<BTreeMap<String, String>> {
+fn decrypt(
+    identity: &DeviceIdentity,
+    blob: &[u8],
+) -> anyhow::Result<BTreeMap<String, Zeroizing<String>>> {
     let header = 4 + NONCE_LEN;
     anyhow::ensure!(
         blob.len() > header && &blob[..4] == MAGIC,
@@ -190,7 +212,12 @@ fn decrypt(identity: &DeviceIdentity, blob: &[u8]) -> anyhow::Result<BTreeMap<St
     let pt = Zeroizing::new(cipher.decrypt(XNonce::from_slice(nonce), ct).map_err(|_| {
         anyhow::anyhow!("cannot decrypt settings (wrong identity or corrupt file)")
     })?);
-    Ok(serde_json::from_slice(&pt)?)
+    // Each value `String` moves into its `Zeroizing` wrapper (no copy left behind).
+    let map: BTreeMap<String, String> = serde_json::from_slice(&pt)?;
+    Ok(map
+        .into_iter()
+        .map(|(k, v)| (k, Zeroizing::new(v)))
+        .collect())
 }
 
 /// The directory holding this host's identity, settings, and token.
@@ -238,14 +265,14 @@ mod tests {
 
         let mut s = SettingsStore::default();
         assert!(
-            !allow_classical_pairing(&s),
-            "classical pairing is off by default"
+            !allow_classical_key_exchange(&s),
+            "a classical key exchange is off by default"
         );
-        s.set(KEY_ALLOW_CLASSICAL_PAIRING, "true");
-        assert!(allow_classical_pairing(&s));
-        s.set(KEY_ALLOW_CLASSICAL_PAIRING, "false");
-        assert!(!allow_classical_pairing(&s));
-        s.remove(KEY_ALLOW_CLASSICAL_PAIRING);
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "true");
+        assert!(allow_classical_key_exchange(&s));
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "false");
+        assert!(!allow_classical_key_exchange(&s));
+        s.remove(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE);
         s.set(KEY_TOKEN, "tok-123");
         s.set(KEY_PASSWORD, "taco");
         s.save(&id, &path).unwrap();
@@ -279,6 +306,53 @@ mod tests {
         s.set(KEY_PASSWORD, "x");
         assert!(s.remove(KEY_PASSWORD));
         assert!(!s.remove(KEY_PASSWORD));
+    }
+
+    /// The pre-rename key `allow_classical_pairing` is still honoured when the new
+    /// key is absent, and the new key wins when both are set.
+    #[test]
+    fn legacy_allow_classical_pairing_is_an_alias() {
+        let mut s = SettingsStore::default();
+        s.set(LEGACY_KEY_ALLOW_CLASSICAL_PAIRING, "on");
+        assert!(allow_classical_key_exchange(&s), "legacy key read as alias");
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "false");
+        assert!(!allow_classical_key_exchange(&s), "the new key wins");
+        s.remove(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE);
+        s.set(LEGACY_KEY_ALLOW_CLASSICAL_PAIRING, "false");
+        s.set(KEY_ALLOW_CLASSICAL_KEY_EXCHANGE, "yes");
+        assert!(allow_classical_key_exchange(&s), "the new key wins");
+    }
+
+    /// L9: values live in `Zeroizing` strings (scrubbed on overwrite, removal and
+    /// drop), and the on-disk format did not change: a blob of a plain
+    /// `{"key": "value"}` JSON map, as earlier versions wrote it, still loads.
+    #[test]
+    fn values_are_zeroizing_and_the_format_is_unchanged() {
+        let mut s = SettingsStore::default();
+        s.set(KEY_PASSWORD, "first");
+        s.set(KEY_PASSWORD, "second");
+        let held: &BTreeMap<String, Zeroizing<String>> = &s.map;
+        assert_eq!(held.get(KEY_PASSWORD).map(|v| v.as_str()), Some("second"));
+
+        let id = DeviceIdentity::generate().unwrap();
+        let key = id.derive_subkey(SETTINGS_INFO);
+        let cipher = XChaCha20Poly1305::new(key.as_ref().into());
+        let nonce = [7u8; NONCE_LEN];
+        let ct = cipher
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                br#"{"password":"pw","token":"tok"}"#.as_slice(),
+            )
+            .unwrap();
+        let mut blob = MAGIC.to_vec();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ct);
+        let path = temp_path("legacy");
+        std::fs::write(&path, &blob).unwrap();
+        let loaded = SettingsStore::load(&id, &path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(loaded.get(KEY_PASSWORD), Some("pw"));
+        assert_eq!(loaded.get(KEY_TOKEN), Some("tok"));
     }
 
     #[cfg(unix)]

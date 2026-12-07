@@ -1,0 +1,12 @@
+# Twice a day, like certbot's own timer; `renew` does nothing until the
+# certificate is within 30 days of expiry, and reloads coturn only on a change.
+[Unit]
+Description=Renew the TURN-over-TLS certificate for coturn (twice daily)
+
+[Timer]
+OnCalendar=*-*-* 03,15:17:00
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

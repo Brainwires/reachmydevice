@@ -6,16 +6,16 @@
 //!
 //! Pairing is post-quantum by default: protocol v3 (SPAKE2 + ML-KEM-1024) between
 //! two current devices, v2 (SPAKE2 + ML-KEM-768) with a 0.9.x device (emulated
-//! below). A v1 device (emulated with the classical primitives) is refused unless
-//! the policy allows a classical pairing, which is then reported as such. A relay
-//! that edits the version lists to force v2 fails the confirmation (emulated with
-//! a tampering mailbox).
+//! below). A v1 device (emulated with the classical primitives) is always refused,
+//! and so is a relay that strips the version fields to make two current devices
+//! look like v1 devices (L10). A relay that edits the version lists to force v2
+//! fails the confirmation (emulated with a tampering mailbox).
 
 use rmd_rendezvous::{Config, init_state, serve};
 use rmd_session::DeviceIdentity;
 use rmd_session::pairing;
 use rmd_session::pairing::{Kem, generate_pairing_code};
-use rmd_session::pairing_client::{CLASSICAL_REFUSED, PairingPolicy, pair_pake, pair_pake_with};
+use rmd_session::pairing_client::{CLASSICAL_REFUSED, pair_pake};
 use std::time::Duration;
 
 #[test]
@@ -275,7 +275,7 @@ async fn pair_as_v1_device(
 }
 
 #[test]
-fn v1_peer_is_refused_by_default() {
+fn v1_peer_is_refused() {
     let (ws_base, db_path) = start_relay("v1-refused");
     let code = generate_pairing_code().unwrap();
     let id_new = DeviceIdentity::generate().unwrap();
@@ -291,65 +291,13 @@ fn v1_peer_is_refused_by_default() {
         );
         tokio::join!(ours, theirs)
     });
-    let err = ours.expect_err("a v1-only peer must be refused by default");
+    let err = ours.expect_err("a v1-only peer must be refused");
     assert_eq!(err.to_string(), CLASSICAL_REFUSED);
     assert!(err.to_string().contains("post-quantum"));
     assert!(
         !matches!(theirs, Ok(Ok(_))),
         "the old device must not complete a pairing either"
     );
-    let _ = std::fs::remove_file(&db_path);
-}
-
-#[test]
-fn v1_peer_is_accepted_and_marked_classical_with_the_setting() {
-    let (ws_base, db_path) = start_relay("v1-allowed");
-    let code = generate_pairing_code().unwrap();
-    let id_new = DeviceIdentity::generate().unwrap();
-    let id_old = DeviceIdentity::generate().unwrap();
-
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let (ours, theirs) = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let ours = pair_pake_with(
-                &ws_base,
-                &code,
-                &id_new,
-                "new",
-                PairingPolicy {
-                    allow_classical: true,
-                },
-            );
-            let theirs = pair_as_v1_device(&ws_base, &code, &id_old, "old");
-            tokio::join!(ours, theirs)
-        })
-        .await
-        .expect("classical pairing timed out")
-    });
-    let peer = ours.expect("allowed classical pairing failed");
-    assert_eq!(peer.device_id, id_old.device_id());
-    assert!(
-        !peer.post_quantum,
-        "a v1 pairing must be reported as classical"
-    );
-    assert_eq!(theirs.unwrap(), id_new.public_key_bytes());
-
-    // The pin records it (what the viewer does with the result).
-    let kp = std::env::temp_dir().join(format!("or-pair-kp-{}", std::process::id()));
-    let _ = std::fs::remove_file(&kp);
-    rmd_session::identity::known_peers::trust_paired(
-        &kp,
-        &peer.device_id,
-        &hex::encode(peer.public_key),
-        peer.post_quantum,
-        peer.kem.map(Kem::name),
-    )
-    .unwrap();
-    assert!(rmd_session::identity::known_peers::is_classical(
-        &kp,
-        &peer.device_id
-    ));
-    let _ = std::fs::remove_file(&kp);
     let _ = std::fs::remove_file(&db_path);
 }
 
@@ -615,6 +563,27 @@ fn an_honest_forwarding_relay_pairs_v3() {
     let (a, b) = (a.expect("A"), b.expect("B"));
     assert_eq!((a.version, b.version), (3, 3));
     assert_eq!(a.kem, Some(Kem::MlKem1024));
+}
+
+#[test]
+fn relay_stripping_the_version_fields_cannot_force_a_classical_pairing() {
+    // L10: the relay deletes `v` and `vs` from both Hellos, so each current device
+    // sees what looks like a pre-0.9 (v1-only) peer. Both refuse; no classical
+    // pairing results, whatever the settings.
+    let (a, b) = pair_through(|hello| {
+        let obj = hello.as_object_mut().unwrap();
+        obj.remove("v");
+        obj.remove("vs");
+    });
+    for (side, r) in [("A", &a), ("B", &b)] {
+        match r {
+            Ok(p) => panic!(
+                "{side}: a relay forced a v{} pairing (post_quantum={})",
+                p.version, p.post_quantum
+            ),
+            Err(e) => assert_eq!(e.to_string(), CLASSICAL_REFUSED, "{side}"),
+        }
+    }
 }
 
 #[test]

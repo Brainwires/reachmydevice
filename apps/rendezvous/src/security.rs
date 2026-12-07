@@ -54,6 +54,31 @@ pub fn client_ip(
         .unwrap_or_else(|| "-".into())
 }
 
+/// The trust-resolved client IP of a request (see [`client_ip`]), as an axum
+/// extractor for handlers that need it (the per-(username, IP) login throttle).
+/// Never rejects: without a socket peer (in-process tests) it is `"-"`.
+#[derive(Clone, Debug)]
+pub struct ClientIp(pub String);
+
+impl axum::extract::FromRequestParts<crate::db::AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &crate::db::AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Ok(ClientIp(client_ip(
+            &parts.headers,
+            peer,
+            state.config.trusted_proxy_header.as_deref(),
+        )))
+    }
+}
+
 /// `tower_governor` key extractor that buckets by the trust-resolved client IP
 /// (see [`client_ip`]). Without this, the default peer-IP extractor buckets every
 /// request behind the ingress under one key — a single global bucket that both

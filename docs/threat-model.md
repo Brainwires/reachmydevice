@@ -77,8 +77,10 @@ trust boundaries, the guarantees the design provides, and residual risks.
 - **Mitigation:** passwords hashed with **Argon2id** (explicitly pinned params:
   64 MiB / t=3 / p=1); device tokens stored only as **SHA-256 hashes** (a DB leak
   yields neither passwords nor live tokens). **Per-IP rate limiting** (tower_governor)
-  plus a **per-username lockout with exponential backoff** on repeated password
-  failures (defeats IP-rotating credential stuffing that per-IP limits miss).
+  plus a **login lockout with exponential backoff** on repeated password failures,
+  keyed per (username, client IP) with a slower global per-username tier (defeats
+  IP-rotating credential stuffing that per-IP limits miss, without letting one
+  address lock the owner out).
   **Registration is closed by default** (`RMD_RZ_OPEN_REGISTRATION` must be
   explicitly enabled). TLS everywhere via Caddy/Cloudflare.
 - **Residual:** no MFA yet (optional TOTP is a tracked item — but the account system
@@ -143,10 +145,14 @@ trust boundaries, the guarantees the design provides, and residual risks.
   8 sockets per client IP and a six-digit channel space; coturn runs with peer deny lists,
   `--unauthorized-ratelimit` and per-user / total / bandwidth quotas; a host drops a peer
   that stays unauthorized. The static web app is served outside the rate budget.
-- **Residual:** volumetric floods are upstream of any of this. The per-username login
-  lockout (up to an hour after repeated failures) can be triggered by anyone who knows a
-  username, locking its owner out — a deliberate trade against credential stuffing;
-  passkey login is unaffected by a password lockout only when the account uses it.
+- **Residual:** volumetric floods are upstream of any of this. The login lockout is
+  keyed per (username, client IP) — five failures, then backoff up to an hour for that
+  pair only — so an attacker on one address locks out only itself. A slower global
+  per-username tier (thirty failures across all addresses, then backoff capped at five
+  minutes) still slows IP rotation; an attacker with many addresses can trip it, but an
+  address that has signed in to the account before is exempt, and passkey login never
+  consults the throttle. A first-time sign-in from a new address can therefore be
+  delayed by at most five minutes per lock window while a distributed attack runs.
   **Registration posture:** the self-hosted default is closed registration
   (`RMD_RZ_OPEN_REGISTRATION=false`); the hosted instance **reachmy.dev runs open
   registration**, so every signed-up user can mint TURN credentials — which is why the
@@ -185,9 +191,10 @@ session, so they are out of this section's reach.
   pairing key is HKDF-SHA256 over `spake_key ‖ kem_shared_secret` with the sorted
   identity keys and a hash of the whole transcript (both encapsulation key and
   ciphertext) as info. The key holds while either SPAKE2 or ML-KEM-1024 holds.
-  A post-quantum version is **required**: a v1 peer is refused unless
-  `allow_classical_pairing` is on, and a pairing made that way is marked *classical*
-  in `known_peers` and in the viewer's device list. See
+  A post-quantum version is **required**: a v1 peer is always refused. (Until the
+  L10 fix, `allow_classical_pairing` let a v1 pairing through, marked *classical* in
+  `known_peers`; a relay could force that by deleting `v` and `vs` from both Hellos.
+  Both devices now refuse, whatever their settings.) See
   `crates/session/src/pairing.rs`, ADR-0008 and its addendum.
 - **Why ML-KEM-1024 (v3), not 768.** Anthropic's quantum module-lattice result of 30
   November 2026 and the classical results derived from OpenAI and ETH's work are far
@@ -228,8 +235,9 @@ session, so they are out of this section's reach.
   DTLS 1.3 with SecP384r1MLKEM1024 or X25519MLKEM768 and refuses any other ClientHello with
   insufficient_security: a downgrade to a classical group or to DTLS 1.2 ends the session
   instead of keying it classically. On by default (`ViewerConfig::require_post_quantum`);
-  `allow_classical_pairing` on the viewer turns it off with the rest of the classical
-  fallbacks. Every host a native viewer can reach (0.10.x) offers the hybrids. The host does
+  `allow_classical_key_exchange` on the viewer (the checkbox "Allow a classical key
+  exchange"; until 0.10.1 named `allow_classical_pairing`, which is still read as an alias
+  for one release) turns it off. Every host a native viewer can reach (0.10.x) offers the hybrids. The host does
   not require it, because the same host peer connection serves the browser web viewer (below),
   and the host does not know which kind of viewer will answer when it builds it.
 - **Rendezvous TLS stays on X25519MLKEM768.** The reachmy.dev edge (Cloudflare) refuses
@@ -250,7 +258,8 @@ session, so they are out of this section's reach.
 - **TLS ends RMD does not run**: a self-hosted proxy without X25519MLKEM768, or coturn
   TLS (TURNS) on OpenSSL older than 3.5, negotiates classical ECDHE. TURN carries
   only DTLS ciphertext either way, so this affects metadata, not session content.
-- **Classical pairings** made with `allow_classical_pairing`, until re-paired.
+- **Classical pairings** made with `allow_classical_pairing` by an earlier version,
+  until re-paired (they stay marked *classical* in `known_peers`; no new ones are made).
 
 ## Non-goals / assumptions
 - Endpoints are not hardened against a fully compromised host OS (kernel-level malware
@@ -266,7 +275,6 @@ session, so they are out of this section's reach.
 3. TOTP MFA for the account as a second factor (the per-host connection password exists).
 4. Post-quantum identity proofs (ML-DSA) behind the `ProofAlg` tag; a signed successor-key
    statement for identity rotation first.
-5. The per-username lockout keyed on (username, client IP) with a slower global limit (A7).
 
 *(Resolved:
  — A4 unattended-access proof bound to both DTLS certificates (v3), unauthorized peers
@@ -277,4 +285,4 @@ session, so they are out of this section's reach.
  — A6 file-transfer consent, size cap, no overwrite;
  — A5 identity key encrypted at rest (Argon2id + XChaCha20-Poly1305) + zeroized + Windows ACL;
  — A3 registration closed by default, Argon2id params pinned (login and registration
-   gated), per-username login lockout.)*
+   gated), login lockout per (username, client IP) with a slower global tier.)*

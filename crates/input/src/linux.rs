@@ -37,7 +37,8 @@ pub struct X11Injector {
 
 impl X11Injector {
     pub fn new() -> anyhow::Result<Self> {
-        let (conn, screen_num) = x11rb::connect(None)
+        // The same session capture uses (found without touching the env, L6).
+        let (conn, screen_num) = crate::x11_session::connect()
             .map_err(|e| crate::InputError::Backend(format!("connect: {e}")))?;
         // Verify XTEST is available (also negotiates the version).
         conn.xtest_get_version(2, 1)

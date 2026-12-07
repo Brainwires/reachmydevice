@@ -134,6 +134,10 @@ whatever terminates TLS, so that is where it is configured:
   X25519MLKEM768 by default; with older OpenSSL set its groups/curves explicitly or
   upgrade. The packaged coturn exposes no TLS at all (UDP/TCP 3478 only). TURN only
   ever carries DTLS ciphertext, so TURNS protects metadata, not session content.
+  Without a certificate coturn presents a self-signed one no client can verify;
+  [`deploy/coturn/`](../deploy/coturn/README.md) issues and renews a Let's Encrypt
+  certificate for it (DNS-01 through Cloudflare when port 80 is not reachable, as
+  behind a cloudflared tunnel; HTTP-01 otherwise) and lists the coturn flags.
 
 Check from any machine with OpenSSL 3.5+:
 `openssl s_client -connect rmd.example.com:443 -groups X25519MLKEM768 </dev/null 2>&1 | grep -i group`
@@ -145,7 +149,9 @@ through a cloudflared tunnel, 2026.12.0, running strict post-quantum
 (`TUNNEL_POST_QUANTUM=true`; its log reports curve preferences
 `[X25519MLKEM768]`, all four connections over QUIC); the rendezvous container listens
 on `127.0.0.1:8090` in plain HTTP behind it. coturn 4.14.0 (OpenSSL 3.5.6) serves
-TURNS on 5349 and negotiates X25519MLKEM768. So the whole path browser / app →
+TURNS on 5349 and negotiates X25519MLKEM768, but with a self-signed certificate
+(`CN=67.217.246.238`, checked 2026-12-07) until the `deploy/coturn/` procedure is run
+for `biscuits.brainwires.net`. So the whole path browser / app →
 Cloudflare → tunnel → origin is post-quantum.
 
 ## Backups
