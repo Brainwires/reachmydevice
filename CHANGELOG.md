@@ -111,6 +111,27 @@ other way round. Update both ends.
   `filexfer::tests::chunk_past_the_offered_size_is_refused_without_writing`,
   `oversized_or_badly_named_offers_are_refused_before_any_write`,
   `offers_wait_for_consent_unless_auto_accept`, `received_file_never_overwrites_an_existing_one`.
+- **M6 — the connection-password throttle is host-global.** It was per connection and reset
+  on disconnect, so each reconnect (one DTLS handshake) bought three fresh guesses. Failures
+  from every peer now accumulate for the host's lifetime: after 10 the host refuses password
+  checks for 30 s, doubling per further failure up to an hour; a correct password clears it.
+  Rejected attempts log the peer's DTLS fingerprint. `rmdd set password` refuses fewer than
+  8 characters, and `rmdd set password` / `rmdd set token` without a value read it from stdin
+  (prompting on a terminal) so the secret stays out of shell history and `ps` (L4). Tests:
+  `host::tests::password_throttle_survives_reconnects_and_backs_off`,
+  `rmdd::tests::connect_password_needs_eight_characters`.
+- **M7 — the packaged coturn (`deploy/docker-compose.yml`) carries the hardening the VPS
+  guide calls required**: `--denied-peer-ip` for every non-public range (RFC 1918, CGNAT
+  `100.64/10`, loopback, link-local incl. the cloud metadata address, multicast / reserved,
+  and the IPv6 ULA / link-local / mapped ranges), `--no-multicast-peers`, `--no-tcp-relay`,
+  `--unauthorized-ratelimit`, `--user-quota=8`, `--total-quota=400`, `--max-bps=12500000`.
+  Pinning `--listening-ip` / `--relay-ip` is documented in the file (per-host value). A test
+  (`rmd_rendezvous::tests::packaged_coturn_denies_private_peers_and_has_quotas`) pins the
+  compose contents. The production unit on biscuits is deployed separately.
+- **M8 — `POST /api/register` runs Argon2 under the concurrency gate on the blocking pool**,
+  like login (it ran inline on the async executor, 64 MiB and ~100 ms per request, outside
+  `argon2_gate`); usernames are capped at 64 bytes and passwords at 1024. Test:
+  `api::tests::register_hash_waits_for_the_argon2_gate`.
 - **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
   lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
   marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses

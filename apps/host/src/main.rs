@@ -444,6 +444,42 @@ fn should_park_open_relay(
     has_rendezvous && !require_authorization && !has_connect_password && !allow_open_relay
 }
 
+/// Settings whose values are secrets: never taken from argv when omitted, read
+/// from stdin instead (L4).
+fn is_secret_key(key: &str) -> bool {
+    key == rmd_session::settings::KEY_PASSWORD || key == rmd_session::settings::KEY_TOKEN
+}
+
+/// Read one line from stdin for a secret setting (prompting on a terminal).
+fn read_secret_from_stdin(key: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if std::io::stdin().is_terminal() {
+        eprint!("{key}: ");
+        std::io::stderr().flush().ok();
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let value = line.trim_end_matches(['\r', '\n']).to_string();
+    anyhow::ensure!(!value.is_empty(), "no value given on stdin");
+    Ok(value)
+}
+
+/// Shortest connection password accepted (M6: the password is the sole gate of
+/// a password-only host, and the throttle slows guessing but does not stop it).
+const MIN_CONNECT_PASSWORD_LEN: usize = 8;
+
+/// Policy on setting values (the connection password's minimum length).
+fn validate_setting(key: &str, value: &str) -> Result<(), String> {
+    if key == rmd_session::settings::KEY_PASSWORD
+        && value.chars().count() < MIN_CONNECT_PASSWORD_LEN
+    {
+        return Err(format!(
+            "the connection password must be at least {MIN_CONNECT_PASSWORD_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Handle the `rmdd set|unset|list` settings subcommands. These load (or
 /// first-run create) the device identity, open the encrypted settings store, and
 /// mutate it — then exit without starting a session. `list` prints keys only,
@@ -461,11 +497,19 @@ fn run_settings_command(args: &[String]) -> anyhow::Result<()> {
             let key = args
                 .get(1)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("usage: rmdd set <key> <value>"))?;
-            let value = args
-                .get(2)
-                .ok_or_else(|| anyhow::anyhow!("usage: rmdd set <key> <value>"))?;
-            store.set(key.clone(), value.clone());
+                .ok_or_else(|| anyhow::anyhow!("usage: rmdd set <key> [<value>]"))?;
+            // A secret (`password`, `token`) may be omitted on the command line
+            // and is then read from stdin, so it stays out of shell history and
+            // `ps` (L4): `rmdd set password` then type it, or pipe it in.
+            let value = match args.get(2) {
+                Some(v) => v.clone(),
+                None if is_secret_key(key) => read_secret_from_stdin(key)?,
+                None => anyhow::bail!("usage: rmdd set <key> <value>"),
+            };
+            if let Err(why) = validate_setting(key, &value) {
+                anyhow::bail!("refusing to set '{key}': {why}");
+            }
+            store.set(key.clone(), value);
             store.save(&id, &path)?;
             println!("set '{key}' ({})", path.display());
         }
@@ -1286,8 +1330,10 @@ fn main() -> anyhow::Result<()> {
                      RMD_NAME            device name (default: hostname)\n  \
                      RMD_CODEC           h264 (default) | av1\n  \
                      RMD_ICE             STUN/TURN URL(s)\n\n\
-                     Note: `set <k> <v>` takes the value inline, so it can appear in \
-                     shell history; clear it or use a subshell if that matters.",
+                     Note: `set password` / `set token` without a value read it from \
+                     stdin (prompting on a terminal), keeping the secret out of shell \
+                     history and `ps`. The connection password must be at least 8 \
+                     characters.",
                     env!("CARGO_PKG_VERSION"),
                     setup_help,
                 );
@@ -1647,5 +1693,24 @@ mod tests {
 
         // A malformed (unquoted) line is rejected so the caller can append instead.
         assert!(splice_cmdline("GRUB_CMDLINE_LINUX_DEFAULT=quiet", key, &missing).is_none());
+    }
+
+    /// M6: `rmdd set password` refuses a short password (the password is the only
+    /// gate of a password-only host); other keys are unaffected.
+    #[test]
+    fn connect_password_needs_eight_characters() {
+        use super::validate_setting;
+        use rmd_session::settings::{KEY_PASSWORD, KEY_TOKEN};
+        assert!(validate_setting(KEY_PASSWORD, "short").is_err());
+        assert!(validate_setting(KEY_PASSWORD, "1234567").is_err());
+        assert!(validate_setting(KEY_PASSWORD, "12345678").is_ok());
+        assert!(
+            validate_setting(KEY_PASSWORD, "ünïcödé!").is_ok(),
+            "chars, not bytes"
+        );
+        assert!(validate_setting(KEY_TOKEN, "x").is_ok());
+        assert!(validate_setting("fps", "30").is_ok());
+        assert!(super::is_secret_key(KEY_PASSWORD) && super::is_secret_key(KEY_TOKEN));
+        assert!(!super::is_secret_key("fps"));
     }
 }

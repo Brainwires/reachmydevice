@@ -381,6 +381,9 @@ where
     // proof must be signed over it, and our identity proof is. `None` between
     // sessions.
     let mut binding: Option<[u8; 32]> = None;
+    // The viewer's certificate fingerprint, for the log lines of rejected
+    // password attempts (so an operator can tell the peers apart).
+    let mut peer_fingerprint: Option<String> = None;
     // Tracks the authorized-state edge so we surface "session active" only once,
     // when the viewer actually becomes authorized (not merely DTLS-connected).
     let mut was_authorized = false;
@@ -462,6 +465,7 @@ where
                     &remote_fingerprint,
                     &local_fingerprint,
                 ));
+                peer_fingerprint = Some(remote_fingerprint.clone());
                 unauthorized_since = Some(Instant::now());
                 unaccepted_hellos = 0;
                 tracing::info!(
@@ -476,6 +480,7 @@ where
                 was_authorized = false;
                 view_only = false;
                 binding = None;
+                peer_fingerprint = None;
                 unauthorized_since = None;
                 unaccepted_hellos = 0;
                 // Release any keys/buttons the viewer left held, so nothing leaks
@@ -504,6 +509,7 @@ where
                     &access,
                     &authorized,
                     binding.as_ref(),
+                    peer_fingerprint.as_deref().unwrap_or("-"),
                     cfg.identity.as_deref(),
                     &cfg.device_name,
                     to_proto_codec(cfg.video_codec),
@@ -1140,48 +1146,92 @@ fn verify_connect_password(configured: Option<&str>, supplied: &str) -> bool {
     }
 }
 
-/// Per-connection brute-force throttle for the connection password. In
+/// Brute-force throttle for the connection password, in two layers. In
 /// password-only mode the password is the sole gate, so an attacker who can
-/// complete DTLS could otherwise guess unlimited times on one connection (M5).
-/// After a few misses each further attempt is locked out for an escalating,
-/// capped window; a correct password resets it. (Re-connecting resets too, but
-/// each reconnect pays the DTLS-handshake cost.)
+/// complete DTLS could otherwise guess without limit:
+///
+/// - **Per connection:** after [`THROTTLE_AFTER`] misses each further attempt
+///   is locked out for an escalating window capped at [`THROTTLE_MAX_SECS`];
+///   reset when the peer disconnects (a reconnect costs a DTLS handshake).
+/// - **Host-global (M6):** failures from *every* connection accumulate for the
+///   host's lifetime; after [`GLOBAL_THROTTLE_AFTER`] of them the host refuses
+///   password checks for [`GLOBAL_THROTTLE_BASE_SECS`], doubling per further
+///   failure up to [`GLOBAL_THROTTLE_MAX_SECS`]. Reconnecting does not help.
+///
+/// A correct password clears both.
 struct PasswordThrottle {
     failures: u32,
     locked_until: Option<Instant>,
+    global_failures: u32,
+    global_locked_until: Option<Instant>,
 }
 
-/// Misses before lockout kicks in.
+/// Misses before the per-connection lockout kicks in.
 const THROTTLE_AFTER: u32 = 3;
-/// Maximum lockout window.
+/// Maximum per-connection lockout window.
 const THROTTLE_MAX_SECS: u64 = 30;
+/// Misses from any peer before the host-global lockout kicks in.
+const GLOBAL_THROTTLE_AFTER: u32 = 10;
+/// First host-global lockout window; doubles per further failure.
+const GLOBAL_THROTTLE_BASE_SECS: u64 = 30;
+/// Longest host-global lockout window (one hour).
+const GLOBAL_THROTTLE_MAX_SECS: u64 = 3600;
 
 impl PasswordThrottle {
     fn new() -> Self {
         Self {
             failures: 0,
             locked_until: None,
+            global_failures: 0,
+            global_locked_until: None,
         }
     }
 
-    /// True while a lockout window is active (reject without evaluating a guess).
+    /// True while a lockout window — per connection or host-global — is active
+    /// (reject without evaluating a guess).
     fn locked(&self) -> bool {
-        self.locked_until.is_some_and(|t| Instant::now() < t)
+        self.locked_at(Instant::now())
     }
 
-    /// Record a wrong guess and arm/extend the lockout once past the grace count.
+    fn locked_at(&self, now: Instant) -> bool {
+        self.locked_until.is_some_and(|t| now < t)
+            || self.global_locked_until.is_some_and(|t| now < t)
+    }
+
+    /// Record a wrong guess and arm/extend the lockouts once past the grace counts.
     fn record_failure(&mut self) {
+        self.record_failure_at(Instant::now());
+    }
+
+    fn record_failure_at(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         if self.failures >= THROTTLE_AFTER {
             let steps = (self.failures - THROTTLE_AFTER + 1) as u64;
             let secs = (steps * 2).min(THROTTLE_MAX_SECS);
-            self.locked_until = Some(Instant::now() + Duration::from_secs(secs));
+            self.locked_until = Some(now + Duration::from_secs(secs));
+        }
+        self.global_failures = self.global_failures.saturating_add(1);
+        if self.global_failures >= GLOBAL_THROTTLE_AFTER {
+            let exp = (self.global_failures - GLOBAL_THROTTLE_AFTER).min(20);
+            let secs = GLOBAL_THROTTLE_BASE_SECS
+                .saturating_mul(1u64 << exp)
+                .min(GLOBAL_THROTTLE_MAX_SECS);
+            self.global_locked_until = Some(now + Duration::from_secs(secs));
         }
     }
 
+    /// The peer disconnected: fresh per-connection state. The host-global
+    /// counter is kept — that is the point of it.
     fn reset(&mut self) {
         self.failures = 0;
         self.locked_until = None;
+    }
+
+    /// A correct password: clear both layers.
+    fn clear(&mut self) {
+        self.reset();
+        self.global_failures = 0;
+        self.global_locked_until = None;
     }
 }
 
@@ -1212,6 +1262,7 @@ fn handle_control(
     access: &AccessControl,
     authorized: &AtomicBool,
     binding: Option<&[u8; 32]>,
+    peer_fingerprint: &str,
     host_identity: Option<&crate::identity::DeviceIdentity>,
     device_name: &str,
     host_codec: proto::VideoCodec,
@@ -1291,7 +1342,9 @@ fn handle_control(
                     send(ack);
                     tracing::warn!(
                         viewer = ?h.device_name,
+                        peer = %peer_fingerprint,
                         failures = pw_throttle.failures,
+                        global_failures = pw_throttle.global_failures,
                         "connection-password attempts throttled"
                     );
                     return ControlOutcome::PasswordPending;
@@ -1305,13 +1358,15 @@ fn handle_control(
                     send(ack);
                     tracing::warn!(
                         viewer = ?h.device_name,
+                        peer = %peer_fingerprint,
                         failures = pw_throttle.failures,
+                        global_failures = pw_throttle.global_failures,
                         "viewer supplied wrong/no connection password"
                     );
                     return ControlOutcome::PasswordPending;
                 }
-                // Correct password — clear any accumulated backoff.
-                pw_throttle.reset();
+                // Correct password — clear any accumulated backoff, host-wide.
+                pw_throttle.clear();
             }
             match decision {
                 Ok(()) => {
@@ -1653,6 +1708,54 @@ mod tests {
         assert!(access.authorize(&bare, Some(&binding)).is_err());
     }
 
+    /// M6: the connection-password throttle is host-global as well as per
+    /// connection: reconnecting (which resets the per-connection layer) does not
+    /// buy fresh guesses once the host-wide count is past its threshold, the
+    /// lockout grows per further failure up to an hour, and a correct password
+    /// clears it.
+    #[test]
+    fn password_throttle_survives_reconnects_and_backs_off() {
+        use super::{
+            GLOBAL_THROTTLE_AFTER, GLOBAL_THROTTLE_BASE_SECS, GLOBAL_THROTTLE_MAX_SECS,
+            PasswordThrottle,
+        };
+        use std::time::Instant;
+        let mut t = PasswordThrottle::new();
+        let t0 = Instant::now();
+        // 50 connect / one wrong guess / disconnect cycles.
+        let mut locked_at_cycle = None;
+        for cycle in 0..50u32 {
+            if t.locked_at(t0) {
+                locked_at_cycle.get_or_insert(cycle);
+            } else {
+                t.record_failure_at(t0);
+            }
+            t.reset(); // disconnect: per-connection state gone, global kept
+        }
+        let locked = locked_at_cycle.expect("the host-global lockout engages");
+        assert_eq!(
+            locked, GLOBAL_THROTTLE_AFTER,
+            "after {GLOBAL_THROTTLE_AFTER} failures"
+        );
+        assert!(t.locked_at(t0), "still locked after the last reconnect");
+        // The first global window is the base; it is not over 29 s in.
+        assert!(t.locked_at(t0 + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS - 1)));
+        assert!(!t.locked_at(t0 + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS + 1)));
+        // Further failures double the window, capped at an hour.
+        let later = t0 + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS + 1);
+        t.record_failure_at(later);
+        assert!(t.locked_at(later + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS * 2 - 1)));
+        for _ in 0..30 {
+            t.record_failure_at(later);
+        }
+        assert!(t.locked_at(later + Duration::from_secs(GLOBAL_THROTTLE_MAX_SECS - 1)));
+        assert!(!t.locked_at(later + Duration::from_secs(GLOBAL_THROTTLE_MAX_SECS + 1)));
+        // A correct password clears both layers.
+        t.clear();
+        assert!(!t.locked_at(later));
+        assert_eq!(t.global_failures, 0);
+    }
+
     #[test]
     fn connect_password_gate() {
         // No password configured → any supplied value passes (feature off).
@@ -1771,6 +1874,7 @@ mod tests {
                 &self.access,
                 &self.authorized,
                 Some(&self.binding),
+                "SHA-256 AA:BB:CC",
                 Some(&self.host_id),
                 "host",
                 proto::VideoCodec::H264,
