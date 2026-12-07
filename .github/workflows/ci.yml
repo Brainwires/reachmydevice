@@ -139,8 +139,12 @@ jobs:
       - name: Test rendezvous with passkeys
         timeout-minutes: 15
         run: cargo test -p rmd-rendezvous --features passkeys
+      # rust-toolchain.toml pins the toolchain cargo uses, so the wasm target the
+      # setup step added to `stable` is not on it: add it to the active one.
       - name: Web viewer (wasm32) type-check
-        run: cargo check --manifest-path apps/web-viewer/Cargo.toml --target wasm32-unknown-unknown --locked
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --manifest-path apps/web-viewer/Cargo.toml --target wasm32-unknown-unknown --locked
       # install.sh's download verification (M2): a missing / bad / mis-named
       # signature and a downgrade are refused; needs only sh, curl and minisign.
       # After the cargo tests, so a harness failure never hides their results.
