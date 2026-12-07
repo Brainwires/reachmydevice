@@ -120,6 +120,17 @@ other way round. Update both ends.
   `RMD_BROKER_ALLOW_UIDS` (comma-separated) adds uids for setups without a seat0. The IPC frame
   cap drops from 64 MiB to 8 MiB. Test: `broker::tests::
   only_root_greeter_and_the_active_seat0_user_may_feed_the_broker`.
+- **M5 — the pairing mailbox (`GET /pair`) is bounded.** It had no frame-rate limit, an
+  unbounded outbound queue per member, no room lifetime, no per-client cap, and (before the
+  dependency fix above) no message-size cap, and the channel space was three digits, so 2000
+  sockets could squat every room. Now: a `FrameLimiter` per socket, a bounded queue of 64
+  frames (a non-reading member loses frames, not the server its memory), rooms and sockets
+  expire after 120 s, at most 8 pairing sockets per client IP, and pairing codes carry a
+  six-digit public channel (`123456-abcdefgh`; the secret part is unchanged at ~39 bits and is
+  now drawn by rejection sampling, as is the channel). Codes from a 0.9.x device still work
+  (the room key is whatever channel the code carries). Tests: `signaling::tests::
+  pairing_rooms_expire_after_their_ttl`, `pairing_member_queue_is_bounded`,
+  `pairing_sockets_are_capped_per_ip`, `pairing::tests::pairing_code_generates_and_splits`.
 - **M6 — the connection-password throttle is host-global.** It was per connection and reset
   on disconnect, so each reconnect (one DTLS handshake) bought three fresh guesses. Failures
   from every peer now accumulate for the host's lifetime: after 10 the host refuses password

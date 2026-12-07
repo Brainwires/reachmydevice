@@ -312,25 +312,47 @@ pub fn render_qr_terminal(ticket: &PairingTicket) -> anyhow::Result<String> {
 }
 
 /// Alphabet for the pairing-code secret: lowercase minus ambiguous letters
-/// (i, l, o, u) plus digits 2–9 — easy to read aloud / type. 31 symbols.
+/// (i, l, o, u) plus digits 2–9 — easy to read aloud / type. 30 symbols.
 const CODE_ALPHABET: &[u8] = b"abcdefghjkmnpqrstvwxyz23456789";
+/// Secret length in symbols (8 × log2(30) ≈ 39 bits).
+const CODE_SECRET_LEN: usize = 8;
+/// Channel space: six decimal digits. The channel is public and the relay's
+/// pairing rooms are keyed by it, so a wider space makes squatting every room
+/// (two sockets per channel) impractical (M5); it costs the user three more
+/// digits to read out.
+const CODE_CHANNELS: u32 = 1_000_000;
 
 /// Generate a human-transferable pairing code: `"<channel>-<secret>"`.
 ///
-/// The **channel** (a short number) is a *public* rendezvous id — it routes the
-/// relay mailbox and the relay sees it. The **secret** (~40 bits) is the SPAKE2
-/// password and is **never** sent to the relay. Splitting them this way (à la
-/// Magic Wormhole) is what keeps a low-entropy code safe over an untrusted relay:
-/// the relay can't brute-force the PAKE because it never learns the secret.
+/// The **channel** (a six-digit number) is a *public* rendezvous id — it routes
+/// the relay mailbox and the relay sees it. The **secret** (~39 bits) is the
+/// SPAKE2 password and is **never** sent to the relay. Splitting them this way (à
+/// la Magic Wormhole) is what keeps a low-entropy code safe over an untrusted
+/// relay: the relay can't brute-force the PAKE because it never learns the
+/// secret. Both parts are drawn by rejection sampling, so no symbol is favoured.
 pub fn generate_pairing_code() -> anyhow::Result<String> {
-    let mut raw = [0u8; 10];
-    getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
-    let channel = (u16::from(raw[0]) << 8 | u16::from(raw[1])) % 1000; // 0..999
-    let secret: String = raw[2..]
-        .iter()
-        .map(|&b| CODE_ALPHABET[b as usize % CODE_ALPHABET.len()] as char)
-        .collect();
-    Ok(format!("{channel}-{secret}"))
+    let channel = uniform_below(CODE_CHANNELS)?;
+    let mut secret = String::with_capacity(CODE_SECRET_LEN);
+    for _ in 0..CODE_SECRET_LEN {
+        let i = uniform_below(CODE_ALPHABET.len() as u32)? as usize;
+        secret.push(CODE_ALPHABET[i] as char);
+    }
+    Ok(format!("{channel:06}-{secret}"))
+}
+
+/// A uniform random integer in `0..n` from the OS CSPRNG (rejection sampling
+/// over 32-bit draws; `n` is tiny next to 2^32, so a retry is rare).
+fn uniform_below(n: u32) -> anyhow::Result<u32> {
+    debug_assert!(n > 0);
+    let zone = u32::MAX - (u32::MAX % n);
+    loop {
+        let mut raw = [0u8; 4];
+        getrandom::getrandom(&mut raw).map_err(|e| anyhow::anyhow!("getrandom: {e}"))?;
+        let v = u32::from_le_bytes(raw);
+        if v < zone {
+            return Ok(v % n);
+        }
+    }
 }
 
 /// Split a pairing code into `(channel, secret)` on the first `-`. The channel is
@@ -723,7 +745,9 @@ mod tests {
         let code = generate_pairing_code().unwrap();
         let (channel, secret) = split_code(&code).unwrap();
         assert!(channel.chars().all(|c| c.is_ascii_digit()));
-        assert!(secret.len() >= 6);
+        assert_eq!(channel.len(), 6, "six-digit public channel (M5)");
+        assert_eq!(secret.len(), CODE_SECRET_LEN);
+        assert!(secret.bytes().all(|b| CODE_ALPHABET.contains(&b)));
         // Two codes differ.
         assert_ne!(
             generate_pairing_code().unwrap(),
