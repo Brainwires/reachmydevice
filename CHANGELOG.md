@@ -4,6 +4,34 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-07
+
+The WebRTC engine moves to rtci 0.6.10 (from 0.6.9). Compatible with 0.10.x on both ends; the
+browser web viewer is unchanged.
+
+### Security
+- **RFC 7728 pause/resume: the remembered-sources map is bounded** (rtci-interceptor). Its
+  record of remote SSRCs last heard from, filled from the peer's unchecked RTP and RTCP, is
+  capped at 1024 entries, keeping the requesters of paused streams. RMD does not register the
+  pause/resume interceptor (its peer connections use rtci's default interceptor set, which
+  does not include it), so this does not change RMD's behaviour; it moves with the engine.
+- **`with_require_post_quantum_key_exchange` now covers TURN over TLS and `stuns:`**: with it
+  on, the engine's TLS client to a TURN or STUN server offers TLS 1.3 with the two hybrids
+  alone and does not use a server that has neither. In RMD the native viewer sets it (on by
+  default; off with `allow_classical_key_exchange`) and the host does not. Neither uses TLS to
+  a TURN server today: the rendezvous's `/api/ice` advertises `stun:` and `turn:` (UDP and
+  TCP) only, so a `turns:` or `stuns:` URL reaches the engine only from a hand-set `RMD_ICE`
+  list (URLs without credentials). Once the rendezvous hands out `turns:`
+  (`deploy/coturn/README.md`), a native viewer with the default setting will relay only
+  through a TURN server that negotiates X25519MLKEM768 or SecP384r1MLKEM1024. TURN carries
+  only DTLS ciphertext either way, so this protects metadata, not session content.
+
+### Changed
+- rtci, rtci-stream-driver and rtci-dtls requirements 0.6.9 → 0.6.10; `Cargo.lock` and
+  `fuzz/Cargo.lock` pin 0.6.10 for every rtci crate. Workspace version 0.10.3 (and the rmd
+  path entries in `fuzz/Cargo.lock` and `apps/web-viewer/Cargo.lock`);
+  `deploy/release/check-lock-drift.sh` passes.
+
 ## [0.10.2] - 2026-12-07
 
 ### Changed

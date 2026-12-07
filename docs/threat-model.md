@@ -219,7 +219,7 @@ session, so they are out of this section's reach.
   server end, which is normally the operator's TLS proxy (see
   `docs/vps-deployment.md`, "Post-quantum TLS"). On reachmy.dev the public edge
   (Cloudflare) and the tunnel to the origin both negotiate it.
-- **Media DTLS between native endpoints.** The engine (rtci 0.6.9) offers DTLS 1.3 by
+- **Media DTLS between native endpoints.** The engine (rtci 0.6.10) offers DTLS 1.3 by
   default, and RMD's engine policy sets `with_prefer_post_quantum_1024`: as the DTLS
   client it offers the hybrid **SecP384r1MLKEM1024** (RFC 10024: P-384 ECDH and
   ML-KEM-1024) first and X25519MLKEM768 second. The host is the DTLS client towards a
