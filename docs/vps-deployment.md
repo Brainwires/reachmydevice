@@ -83,7 +83,13 @@ Leave `RMD_RZ_ADMIN_TOKEN` unset to disable the admin API entirely.
 - Rendezvous runs as a **non-root** user in the container; SQLite on a volume.
 
 ### Harden coturn itself (required for a public relay)
-The relay must not become an open SSRF proxy. Configure coturn with:
+The relay must not become an open SSRF proxy. The packaged `deploy/docker-compose.yml`
+carries all of the flags below (the peer deny list for every non-public range,
+`--no-multicast-peers`, `--no-tcp-relay`, `--unauthorized-ratelimit`, user / total /
+bandwidth quotas); a production unit that does not use the compose file must set them
+too. On a host with other interfaces (docker bridges, a tailnet) also pin
+`--listening-ip=<public address>` and `--relay-ip=<public address>`, since
+`network_mode: host` otherwise binds every address. Configure coturn with:
 - **`--denied-peer-ip`** for every internal range so a credential holder can't relay
   to them: RFC1918 (`10/8`, `172.16/12`, `192.168/16`), loopback (`127/8`, `::1`),
   link-local **incl. the cloud-metadata address `169.254.0.0/16`**, multicast

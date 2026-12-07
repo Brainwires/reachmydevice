@@ -381,10 +381,11 @@ case ":$PATH:" in
 esac
 
 # --- macOS: clear the Gatekeeper quarantine flag ---------------------------
-# The binaries are unsigned/un-notarized, so downloading them sets
-# com.apple.quarantine and macOS blocks execution. We've already verified the
-# download (minisign / SHA-256), so clear it on exactly what we installed. xattr
-# is non-interactive and a no-op when the flag isn't present. (No effect elsewhere.)
+# Releases since 0.9.1 are Developer ID-signed and notarized, so Gatekeeper
+# accepts them; older pinned releases (RMD_VERSION) are not. Downloading sets
+# com.apple.quarantine either way. We've already verified the download against
+# the pinned signing key, so clear it on exactly what we installed. xattr is
+# non-interactive and a no-op when the flag isn't present. (No effect elsewhere.)
 if [ "$PLAT" = macos ]; then
   for b in $installed; do xattr -dr com.apple.quarantine "$BINDIR/$b" 2>/dev/null || true; done
 fi
@@ -453,7 +454,7 @@ case " $installed " in
           say "Restarting the rmdd service into $VER"
           if "$BINDIR/rmdd" restart; then
             say "Service restarted — now running $VER."
-            [ "$PLAT" = macos ] && say "macOS: re-grant Accessibility to the new binary (System Settings ▸ Privacy)."
+            [ "$PLAT" = macos ] && say "macOS: the stable signing identifiers keep your Accessibility grant; if macOS asks again, re-grant it (System Settings ▸ Privacy)."
           else
             warn "Couldn't restart the service — run  rmdd restart  yourself."
           fi ;;
