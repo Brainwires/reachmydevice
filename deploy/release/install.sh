@@ -260,7 +260,7 @@ install_prebuilt() {
     fetch "$BASE/$TARBALL.minisig" "$TARBALL.minisig" 2>/dev/null \
       || die "no signature ($TARBALL.minisig) published for $TARBALL — refusing to install"
     case "$1" in
-      minisign) out="$(minisign -Vm "$TARBALL" -P "$MINISIGN_PUB" 2>&1)" || die "SIGNATURE VERIFICATION FAILED — aborting
+      minisign) out="$(minisign -Vm "$TARBALL" -x "$TARBALL.minisig" -P "$MINISIGN_PUB" 2>&1)" || die "SIGNATURE VERIFICATION FAILED — aborting
 $out" ;;
       rsign)    out="$(rsign verify -P "$MINISIGN_PUB" -x "$TARBALL.minisig" "$TARBALL" 2>&1)" || die "SIGNATURE VERIFICATION FAILED — aborting
 $out" ;;

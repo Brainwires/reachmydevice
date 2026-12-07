@@ -69,7 +69,7 @@ sign_file() {
     return 0
   fi
   if command -v minisign >/dev/null 2>&1; then
-    minisign -S -s "$MINISIGN_KEY" -m "$f" -t "$trusted" -c "ReachMyDevice release" >/dev/null
+    minisign -S -s "$MINISIGN_KEY" -m "$f" -x "$f.minisig" -t "$trusted" -c "ReachMyDevice release" >/dev/null
     return 0
   fi
   warn "neither rsign (rsign2) nor minisign available — skipping signature for $(basename "$f")"

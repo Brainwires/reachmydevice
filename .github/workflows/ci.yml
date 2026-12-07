@@ -110,10 +110,6 @@ jobs:
             libx11-dev libxext-dev libxtst-dev libxdamage-dev libxcb1-dev \
             libxkbcommon-dev libwayland-dev \
             libpipewire-0.3-dev libspa-0.2-dev
-      # install.sh's download verification (M2): a missing / bad / mis-named
-      # signature and a downgrade are refused; needs only sh, curl and minisign.
-      - name: Installer verification harness
-        run: sh deploy/release/tests/install-verify.sh
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -145,6 +141,12 @@ jobs:
         run: cargo test -p rmd-rendezvous --features passkeys
       - name: Web viewer (wasm32) type-check
         run: cargo check --manifest-path apps/web-viewer/Cargo.toml --target wasm32-unknown-unknown --locked
+      # install.sh's download verification (M2): a missing / bad / mis-named
+      # signature and a downgrade are refused; needs only sh, curl and minisign.
+      # After the cargo tests, so a harness failure never hides their results.
+      - name: Installer verification harness
+        if: ${{ always() }}
+        run: sh deploy/release/tests/install-verify.sh
       # Validate the X11 capture + input backends against a headless Xvfb server.
       - name: X11 backends smoke (Xvfb)
         run: |
