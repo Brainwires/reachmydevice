@@ -29,6 +29,15 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   value stayed in freed heap. Values are now `Zeroizing<String>`, scrubbed on overwrite,
   removal and drop; the decrypted JSON moves into the wrappers without a copy and the on-disk
   format is unchanged. Test: `settings::tests::values_are_zeroizing_and_the_format_is_unchanged`.
+- **L10 — a relay can no longer force a classical pairing.** A relay that deleted `v` and
+  `vs` from both pairing Hellos made each device see a pre-0.9 (v1-only) peer; with
+  `allow_classical_pairing` on, the pairing then ran as classical SPAKE2 with only a
+  `classical` mark in `known_peers`. Classical v1 pairing is removed: a v1-only peer is
+  always refused with `CLASSICAL_REFUSED` (a pre-0.9 device cannot hold a session with 0.10
+  anyway). `PairingPolicy` and `pair_pake_with` are gone (`pair_pake` is the one entry
+  point); existing classical pins stay readable and marked. Tests:
+  `relay_stripping_the_version_fields_cannot_force_a_classical_pairing` (tampering relay,
+  `tests/pairing_e2e.rs`), `v1_peer_is_refused`, `pairing_client::tests::version_negotiation`.
 
 ## [0.10.1] - 2026-12-07
 

@@ -36,7 +36,7 @@ use rmd_session::{
     ViewerSession, ViewerUpdate,
     identity::known_peers,
     pairing::generate_pairing_code,
-    pairing_client::{PairingPolicy, pair_pake_with},
+    pairing_client::pair_pake,
     settings::{self as rmd_settings, SettingsStore},
 };
 use rmd_transport::IceServer;
@@ -732,9 +732,6 @@ impl App {
         let base = ws_base(&self.server_url);
         let identity = self.identity.clone();
         let name = self.device_name.clone();
-        let policy = PairingPolicy {
-            allow_classical: self.allow_classical_pairing,
-        };
         self.pair_status = Some("waiting for the other device…".into());
         self.spawn("pairing", move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
@@ -744,7 +741,7 @@ impl App {
                 Ok(rt) => rt,
                 Err(e) => return Job::Paired(Err(format!("runtime: {e}"))),
             };
-            let res = rt.block_on(pair_pake_with(&base, &code, &identity, &name, policy));
+            let res = rt.block_on(pair_pake(&base, &code, &identity, &name));
             Job::Paired(
                 res.map(|p| {
                     (

@@ -191,9 +191,10 @@ session, so they are out of this section's reach.
   pairing key is HKDF-SHA256 over `spake_key ‖ kem_shared_secret` with the sorted
   identity keys and a hash of the whole transcript (both encapsulation key and
   ciphertext) as info. The key holds while either SPAKE2 or ML-KEM-1024 holds.
-  A post-quantum version is **required**: a v1 peer is refused unless
-  `allow_classical_pairing` is on, and a pairing made that way is marked *classical*
-  in `known_peers` and in the viewer's device list. See
+  A post-quantum version is **required**: a v1 peer is always refused. (Until the
+  L10 fix, `allow_classical_pairing` let a v1 pairing through, marked *classical* in
+  `known_peers`; a relay could force that by deleting `v` and `vs` from both Hellos.
+  Both devices now refuse, whatever their settings.) See
   `crates/session/src/pairing.rs`, ADR-0008 and its addendum.
 - **Why ML-KEM-1024 (v3), not 768.** Anthropic's quantum module-lattice result of 30
   November 2026 and the classical results derived from OpenAI and ETH's work are far
@@ -256,7 +257,8 @@ session, so they are out of this section's reach.
 - **TLS ends RMD does not run**: a self-hosted proxy without X25519MLKEM768, or coturn
   TLS (TURNS) on OpenSSL older than 3.5, negotiates classical ECDHE. TURN carries
   only DTLS ciphertext either way, so this affects metadata, not session content.
-- **Classical pairings** made with `allow_classical_pairing`, until re-paired.
+- **Classical pairings** made with `allow_classical_pairing` by an earlier version,
+  until re-paired (they stay marked *classical* in `known_peers`; no new ones are made).
 
 ## Non-goals / assumptions
 - Endpoints are not hardened against a fully compromised host OS (kernel-level malware

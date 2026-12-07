@@ -14,8 +14,8 @@
 //!
 //! SPAKE2 is a Diffie-Hellman over Ed25519: a relay that records the exchange
 //! today could recover the key once a large quantum computer exists. Protocol v2
-//! (0.9.x; still spoken, with v3 below preferred, and a post-quantum version is
-//! required unless `allow_classical_pairing` is set) makes the PAKE path hybrid:
+//! (0.9.x; still spoken, with v3 below preferred; a post-quantum version is
+//! always required, v1 is refused) makes the PAKE path hybrid:
 //!
 //! 1. SPAKE2 as before → `spake_key`.
 //! 2. The **initiator** (the smaller identity key, [`role_labels`]) sends a fresh
@@ -77,8 +77,8 @@ const TRANSCRIPT_TAG_V3: &[u8] = b"rmd-pairing-v3-pq-transcript";
 /// ML-KEM-1024. Sent as the Hello's `v` (a 0.9.x device reads `v >= 2` as "v2").
 pub const PAIRING_VERSION: u8 = 3;
 /// The versions this build offers in its Hello's list, highest first. v1
-/// (classical) is not offered; a v1 device sends no list and is handled by the
-/// `allow_classical_pairing` policy.
+/// (classical) is neither offered nor accepted: a v1 device sends no list and is
+/// refused (`pairing_client::CLASSICAL_REFUSED`).
 pub const SUPPORTED_VERSIONS: &[u8] = &[3, 2];
 /// Length of an ML-KEM-768 encapsulation key (FIPS 203 Table 3).
 pub const ML_KEM_768_EK_LEN: usize = 1184;
@@ -276,8 +276,9 @@ pub fn pake_start(code: &str) -> (PakeExchange, Vec<u8>) {
 /// both identity keys → the shared pairing key. (SPAKE2 alone yields a key even
 /// on a wrong code; use [`confirmation`] to detect that before trusting it.)
 ///
-/// This is the **classical** (v1) pairing key; v2 uses [`pake_finish_raw`] and
-/// [`derive_key_pq`].
+/// This is the **classical** (v1) pairing key. No pairing uses it any more (v1 is
+/// refused); it stays public so tests can emulate a pre-0.9 device. v2 and v3 use
+/// [`pake_finish_raw`] and [`derive_key_pq`].
 pub fn pake_finish(
     exchange: PakeExchange,
     peer_msg: &[u8],
