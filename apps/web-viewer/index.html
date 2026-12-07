@@ -422,8 +422,10 @@
     // boundaries keep "disconnected" out of the "connected" bucket. The full text
     // stays on the overlay + as the chip's tooltip.
     const statusOf=t=>{t=(t||'').toLowerCase();
-      if(/reconnect|connecting|checking|wait/.test(t)) return['warn','Linking…'];
+      if(/unverified host|refusing|key changed/.test(t)) return['err','Unverified host'];
+      if(/reconnect|connecting|checking|wait|verifying/.test(t)) return['warn','Linking…'];
       if(/required/.test(t))                            return['auth','Password'];
+      if(/first use/.test(t))                           return['warn','Live (key pinned)'];
       if(/\b(connected|ready|live)\b/.test(t))          return['ok','Live'];
       if(/\b(error|rejected?|disconnected?|failed)\b/.test(t)) return['err','Offline'];
       return['','Idle'];};

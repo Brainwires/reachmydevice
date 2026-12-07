@@ -1049,6 +1049,7 @@ fn drain_events(
 /// peer's `a=fingerprint` SDP line is never used: it is unauthenticated signaling
 /// that a relay rewrites at will.
 fn session_fingerprints(pc: &RTCPeerConnection) -> (String, String) {
+    use rmd_protocol::proof::{certificate_fingerprint, fingerprint_from_sdp};
     let local = pc
         .local_description()
         .and_then(|d| fingerprint_from_sdp(&d.sdp))
@@ -1067,23 +1068,6 @@ fn session_fingerprints(pc: &RTCPeerConnection) -> (String, String) {
         );
     }
     (local, remote)
-}
-
-/// RFC 8122 SHA-256 fingerprint of a DER certificate, as `"SHA-256 AB:CD:…"`.
-pub fn certificate_fingerprint(der: &[u8]) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(der);
-    let hex: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
-    format!("SHA-256 {}", hex.join(":"))
-}
-
-/// The first `a=fingerprint:` attribute of an SDP, normalised to the form of
-/// [`certificate_fingerprint`] (`"SHA-256 AB:CD:…"`).
-pub fn fingerprint_from_sdp(sdp: &str) -> Option<String> {
-    sdp.lines()
-        .map(str::trim)
-        .find_map(|l| l.strip_prefix("a=fingerprint:"))
-        .map(|rest| rest.trim().to_ascii_uppercase())
 }
 
 /// Drain inbound RTP (→ reassembled video) and data-channel messages.

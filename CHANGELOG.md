@@ -29,6 +29,24 @@ other way round. Update both ends.
   `host_proof_verifies_only_under_its_key_and_binding`, and the loopback
   `tests/host_proof.rs` (`password_required_without_host_proof_is_refused_and_no_password_leaves`,
   `accepted_ack_without_host_proof_is_not_paired`, `signed_acks_prompt_for_the_password_and_pair`).
+- **H2 — the browser viewer verifies the host's identity proof.** It did not look at
+  `host_public_key` / `host_proof` at all and sent the per-tab cached connection password in
+  its first `Hello`, so a malicious rendezvous impersonating the host got the password without
+  a prompt. The proof format now lives in `rmd_protocol::proof` (wasm-compatible; the native
+  host, viewer and the browser verify with the same code) and the web viewer applies the same
+  rules as the native viewer (`proof::judge_host_ack`): the proof must verify over the session
+  binding — computed from the `a=fingerprint` of its own answer and of the host's offer, which
+  the browser's DTLS stack binds to the real certificates — the proven device must be the one
+  dialed, and the key must match the pin kept per device in `localStorage`
+  (`rmd_hostkey_<device_id>`), pinned on first use. A missing, invalid or changed key refuses
+  the session ("UNVERIFIED HOST — refusing …", shown in the status bar and overlay) with no
+  automatic reconnect. The first `Hello` never carries the password; a remembered one is sent
+  only after the host's signed `password_required` ack verified, and input is attached only
+  once a verified host accepted. A first-use pin is labelled in the status bar ("host key
+  pinned on first use (unverified)"). The per-tab `sessionStorage` cache of the password is
+  kept, since it now only ever reaches a verified host. Tests: `rmd_protocol::proof::tests::
+  judge_host_ack_pins_on_first_use_and_refuses_everything_else` (native; the browser runs the
+  same function), `fingerprints_are_normalised_and_computed_in_rfc_8122_form`.
 - **H3 — identity proofs are bound to both DTLS certificates, taken from the verified
   peer certificate, in a versioned format; the transport reports a rebuild as `Disconnected`.**
   The viewer's access proof and the host's identity proof used to sign only the signer's own

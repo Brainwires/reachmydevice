@@ -38,7 +38,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -419,64 +419,26 @@ pub(crate) fn restrict_perms(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Domain-separation tag for the identity proofs (the viewer's access proof in
-/// `Hello`, the host's identity proof in `HelloAck`), format v3
-/// (`ProofAlg::Ed25519V3`). The signer signs
-/// `TAG || PROOF_ALG_ED25519 || role || public_key || 0x00 || binding`; verifying
-/// it under the presented public key proves the sender holds the matching private
-/// key (and thus owns the `device_id`, a hash of that public key); `role`
-/// separates a viewer's proof from a host's; and `binding`
-/// ([`session_binding`]) ties the proof to **this** DTLS session: a hash over
-/// BOTH endpoints' certificate fingerprints, each taken by the verifier from the
-/// certificate its own DTLS handshake verified. A proof made towards one host is
-/// therefore useless towards another, and a relay cannot pick the fingerprint
-/// the verifier compares against by rewriting signaling (H3). v2 (one
-/// fingerprint, parsed from the peer's SDP) is refused.
-pub const AUTH_PROOF_TAG: &[u8] = b"rmd-access-proof-v3";
-/// Algorithm byte in the signed message: ed25519, format v3. Mirrors
-/// `rmd_protocol::ProofAlg::Ed25519V3` on the wire.
-pub const PROOF_ALG_ED25519_V3: u8 = 1;
-/// Domain-separation tag of [`session_binding`].
-const SESSION_BINDING_TAG: &[u8] = b"rmd-dtls-pair-v1";
+/// The identity-proof format (tag, algorithm byte, roles, session binding,
+/// message layout, verification) lives in `rmd_protocol::proof`, shared with the
+/// browser viewer so every verifier runs the same code; signing is below
+/// (`DeviceIdentity::access_proof`).
+pub use rmd_protocol::proof::{
+    AUTH_PROOF_TAG, PROOF_ALG_ED25519_V3, ProofRole, access_proof_message,
+    device_id_from_public_key, session_binding,
+};
 
-/// Which end a proof authenticates. Part of the signed message, so a viewer's
-/// proof cannot be replayed as a host's or the other way round.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum ProofRole {
-    Viewer = 1,
-    Host = 2,
-}
-
-/// The channel binding of one DTLS session:
-/// `SHA-256(TAG || len(viewer_fp) || viewer_fp || len(host_fp) || host_fp)` over
-/// both endpoints' certificate fingerprints in RFC 8122 form (`"SHA-256
-/// AB:CD:…"`, as `rmd_transport::TransportEvent::Connected` reports them). The
-/// same value on both ends: each passes its own fingerprint and the one it
-/// verified for its peer, in viewer-then-host order. Both certificates are
-/// generated afresh for every peer connection, so the binding is also fresh per
-/// session (the verifier's own certificate is its challenge).
-pub fn session_binding(viewer_fingerprint: &str, host_fingerprint: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(SESSION_BINDING_TAG);
-    h.update((viewer_fingerprint.len() as u32).to_be_bytes());
-    h.update(viewer_fingerprint.as_bytes());
-    h.update((host_fingerprint.len() as u32).to_be_bytes());
-    h.update(host_fingerprint.as_bytes());
-    h.finalize().into()
-}
-
-/// The message a device signs to prove key possession for `role` in the session
-/// with channel binding `binding` (see [`session_binding`]).
-pub fn access_proof_message(public_key: &[u8], role: ProofRole, binding: &[u8; 32]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(AUTH_PROOF_TAG.len() + 2 + public_key.len() + 1 + binding.len());
-    m.extend_from_slice(AUTH_PROOF_TAG);
-    m.push(PROOF_ALG_ED25519_V3);
-    m.push(role as u8);
-    m.extend_from_slice(public_key);
-    m.push(0); // separator so key/binding can't be shifted into each other
-    m.extend_from_slice(binding);
-    m
+/// Verify an identity proof (see `rmd_protocol::proof::verify_access_proof`);
+/// returns the proven `device_id`.
+pub fn verify_access_proof(
+    public_key: &[u8],
+    signature: &[u8],
+    proof_alg: i32,
+    role: ProofRole,
+    binding: &[u8; 32],
+) -> anyhow::Result<String> {
+    rmd_protocol::proof::verify_access_proof(public_key, signature, proof_alg, role, binding)
+        .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Domain-separation tag for the token-refresh proof (`POST /api/token/refresh`).
@@ -493,43 +455,6 @@ pub fn token_refresh_message(public_key: &[u8], timestamp: i64) -> Vec<u8> {
     m.extend_from_slice(public_key);
     m.extend_from_slice(&timestamp.to_be_bytes());
     m
-}
-
-/// Derive the stable `device_id` (32 hex chars) from raw public-key bytes.
-pub fn device_id_from_public_key(public_key: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(public_key);
-    hex::encode(h.finalize())[..32].to_string()
-}
-
-/// Verify an identity proof: `signature` under `public_key` over
-/// [`access_proof_message`] for `role` and `binding`, where `proof_alg` is the
-/// wire's `ProofAlg` value (only `Ed25519V3` is accepted: a v2 proof, which
-/// arrives as `Unspecified`, is refused). Returns the proven `device_id`.
-pub fn verify_access_proof(
-    public_key: &[u8],
-    signature: &[u8],
-    proof_alg: i32,
-    role: ProofRole,
-    binding: &[u8; 32],
-) -> anyhow::Result<String> {
-    if proof_alg != rmd_protocol::ProofAlg::Ed25519V3 as i32 {
-        anyhow::bail!(
-            "unsupported identity proof algorithm {proof_alg} (expected ed25519 v3; a 0.9.x peer \
-             must be updated)"
-        );
-    }
-    let key_bytes: [u8; 32] = public_key
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("public key must be 32 bytes"))?;
-    let vk = VerifyingKey::from_bytes(&key_bytes).map_err(|e| anyhow::anyhow!("bad key: {e}"))?;
-    let sig_bytes: [u8; 64] = signature
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("signature must be 64 bytes"))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(&access_proof_message(public_key, role, binding), &sig)
-        .map_err(|e| anyhow::anyhow!("signature invalid: {e}"))?;
-    Ok(device_id_from_public_key(public_key))
 }
 
 /// A device's long-lived identity keypair.
@@ -912,6 +837,7 @@ pub mod known_peers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ed25519_dalek::Verifier;
 
     #[test]
     fn token_refresh_proof_verifies_and_binds_timestamp() {

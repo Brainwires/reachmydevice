@@ -5690,9 +5690,12 @@ name = "rmd-protocol"
 version = "0.9.4"
 dependencies = [
  "bytes",
+ "ed25519-dalek",
+ "hex",
  "prost",
  "prost-build",
  "protox",
+ "sha2",
  "thiserror 2.0.18",
 ]
 
@@ -5795,7 +5798,6 @@ dependencies = [
  "rtci-stream-driver",
  "serde",
  "serde_json",
- "sha2",
  "thiserror 2.0.18",
  "tokio",
  "tracing",

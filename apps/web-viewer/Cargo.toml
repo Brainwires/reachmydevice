@@ -19,6 +19,9 @@ crate-type = ["cdylib", "rlib"]
 rmd-protocol = { path = "../../crates/protocol" }
 prost = "0.13"
 bytes = "1"
+# Host-key pins are stored as hex (`rmd-protocol`'s `proof` module does the
+# ed25519 verification and the session binding).
+hex = "0.4"
 
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

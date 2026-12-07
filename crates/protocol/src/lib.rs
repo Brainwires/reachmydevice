@@ -12,6 +12,8 @@
 
 use prost::Message;
 
+pub mod proof;
+
 /// Generated Protobuf types (`package rmd.v1`).
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/rmd.v1.rs"));

@@ -47,11 +47,24 @@ trust boundaries, the guarantees the design provides, and residual risks.
   that lies about the host's key is defeated (SAS/pin mismatch), and a full-DTLS-MITM
   relay is defeated on any **reconnect** (its own key ≠ the pinned key). A changed key
   is refused (`known_peers::trust_on_first_use`).
+- **Browser viewer:** the web viewer verifies the host proof too (`rmd_protocol::proof`,
+  the same code the native viewer runs, compiled to WASM): the session binding is computed
+  from the `a=fingerprint` of its own answer and of the host's offer — authentic in a
+  browser, whose DTLS stack refuses a peer certificate that does not match the offer's
+  fingerprint — and the proven key must match the device the user selected and the key
+  pinned for it in `localStorage` (`rmd_hostkey_<device_id>`), pinned on first use. A
+  missing, invalid or changed key ends the session ("UNVERIFIED HOST — refusing") with no
+  automatic reconnect. The browser has no device identity, so it sends no viewer proof and
+  shows no SAS: a first-use pin is labelled as such in the status bar, and the pin is per
+  browser profile (a new browser or a cleared profile is a new first use). The connection
+  password — remembered per tab or typed — is sent only after the host's signed
+  `password_required` ack has verified, never in the first `Hello`.
 - **Residual:** a server that performs a *full* DTLS MITM (its own cert on both legs)
-  can present a self-consistent proof over its own key/fingerprint; only the **SAS /
-  QR out-of-band check** catches that on the very first pairing (the SAS reflects the
-  actually-negotiated endpoints, so it differs under MITM). The new QR/PAKE pairing
-  path removes this window entirely for enrolled devices.
+  can present a self-consistent proof over its own key/fingerprint; the pin check refuses
+  it on every later connection, and only the **SAS out-of-band check** (native viewer) or
+  the PAKE pairing path catches it on the very first one (the SAS reflects the
+  actually-negotiated endpoints, so it differs under MITM). The browser viewer's first use
+  has no SAS, so its first contact is trust-on-first-use.
 
 ### A3. Credential theft / brute force against the rendezvous
 - **Mitigation:** passwords hashed with **Argon2id** (explicitly pinned params:
