@@ -165,12 +165,19 @@ fn build_viewer_hello(
     }
 }
 
+/// A file-transfer command from the UI thread to the pump.
+enum FileCmd {
+    Send(PathBuf),
+    Accept(String),
+    Reject(String),
+}
+
 /// Running viewer session.
 pub struct ViewerSession {
     sender: TransportSender,
     updates: Receiver<ViewerUpdate>,
-    /// Queue a local file to send to the host.
-    file_cmd: Sender<PathBuf>,
+    /// Queue a local file to send to the host, or answer an incoming offer.
+    file_cmd: Sender<FileCmd>,
     /// Submit a connection password (re-sends the Hello with it).
     pass_cmd: Sender<String>,
     /// Count of audio frames received from the host over the data channel
@@ -249,7 +256,7 @@ impl ViewerSession {
 
         // File transfer: manager lives in the pump thread. Sends are queued from
         // the UI thread via `file_cmd`; events surface as `ViewerUpdate::File`.
-        let (file_cmd_tx, file_cmd_rx) = mpsc::channel::<PathBuf>();
+        let (file_cmd_tx, file_cmd_rx) = mpsc::channel::<FileCmd>();
         let (file_ev_tx, file_ev_rx) = mpsc::channel::<FileEvent>();
         // Password submissions from the UI (reject-then-retry connection password).
         let (pass_cmd_tx, pass_cmd_rx) = mpsc::channel::<String>();
@@ -308,9 +315,15 @@ impl ViewerSession {
                         while let Some(msg) = signal.try_recv() {
                             transport.feed_signal(msg);
                         }
-                        while let Ok(path) = file_cmd_rx.try_recv() {
-                            if let Err(e) = files.send_file(path) {
-                                tracing::warn!(error=%e, "failed to start file send");
+                        while let Ok(cmd) = file_cmd_rx.try_recv() {
+                            match cmd {
+                                FileCmd::Send(path) => {
+                                    if let Err(e) = files.send_file(path) {
+                                        tracing::warn!(error=%e, "failed to start file send");
+                                    }
+                                }
+                                FileCmd::Accept(id) => files.accept(&id),
+                                FileCmd::Reject(id) => files.reject(&id),
                             }
                         }
                         // A password the user just entered → re-send the Hello with
@@ -514,7 +527,18 @@ impl ViewerSession {
     /// Queue a local file to send to the host. Progress and completion arrive as
     /// [`ViewerUpdate::File`].
     pub fn send_file(&self, path: PathBuf) {
-        let _ = self.file_cmd.send(path);
+        let _ = self.file_cmd.send(FileCmd::Send(path));
+    }
+
+    /// Accept an incoming file offered as [`FileEvent::Offered`] (the viewer never
+    /// writes a received file before this).
+    pub fn accept_file(&self, transfer_id: impl Into<String>) {
+        let _ = self.file_cmd.send(FileCmd::Accept(transfer_id.into()));
+    }
+
+    /// Decline an incoming file offered as [`FileEvent::Offered`].
+    pub fn reject_file(&self, transfer_id: impl Into<String>) {
+        let _ = self.file_cmd.send(FileCmd::Reject(transfer_id.into()));
     }
 
     /// Ask the host to switch the captured display (multi-monitor).

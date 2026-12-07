@@ -28,6 +28,8 @@ fn filexfer_handle_never_panics_on_hostile_messages() {
         tx,
         FileTransferConfig {
             download_dir: dir.clone(),
+            auto_accept: true,
+            ..Default::default()
         },
     );
 

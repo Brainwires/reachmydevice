@@ -324,7 +324,17 @@ where
         let out = Arc::new(gate_on(authorized.clone(), move |env: proto::Envelope| {
             sender.send_data(Bytes::from(proto::encode(&env)))
         }));
-        FileTransfers::new(out, file_ev_tx, FileTransferConfig::default())
+        // The host's peer is an authorized operator, so offers are taken without
+        // a prompt (the host is headless); the size cap and no-overwrite rules
+        // still apply.
+        FileTransfers::new(
+            out,
+            file_ev_tx,
+            FileTransferConfig {
+                auto_accept: true,
+                ..Default::default()
+            },
+        )
     };
 
     // Optional audio capture (default off, and only in builds compiled with the
@@ -1725,6 +1735,7 @@ mod tests {
                 ev_tx,
                 crate::filexfer::FileTransferConfig {
                     download_dir: std::env::temp_dir(),
+                    ..Default::default()
                 },
             );
             Self {

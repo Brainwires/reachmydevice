@@ -23,6 +23,8 @@ fuzz_target!(|data: &[u8]| {
         ev_tx,
         FileTransferConfig {
             download_dir: dir.clone(),
+            auto_accept: true,
+            ..Default::default()
         },
     );
     let _ = files.handle(&payload);

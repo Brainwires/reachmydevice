@@ -98,6 +98,19 @@ other way round. Update both ends.
   rejected_hello_is_reported_for_dropping_and_sends_only_the_reject`,
   `accepted_hello_authorizes_and_password_dialogue_stays_pending`,
   `nothing_is_sent_to_an_unauthorized_peer`.
+- **M1 — file transfer: consent, size cap, no overwrite, name checks.** A received file was
+  opened and acked as soon as it was offered, with no size limit, no check that chunks stayed
+  within the declared size, and a silent overwrite of an existing file of the same name. Now
+  an offer is a **request** on the viewer (`FileEvent::Offered`; the HUD shows Accept /
+  Decline and nothing is written before `ViewerSession::accept_file`), the host (headless,
+  peer = an authorized operator) sets `auto_accept`; offers above `max_size` (default 4 GiB)
+  are refused before any write, a chunk that would pass the offered size (or exceed 1 MiB)
+  fails the transfer and removes the `.part`, a received file never overwrites an existing
+  one (`name (1).ext`), and names with control characters, `: " < > | ? *` or Windows device
+  names, over-long names (255) and transfer ids (128) are refused. Tests:
+  `filexfer::tests::chunk_past_the_offered_size_is_refused_without_writing`,
+  `oversized_or_badly_named_offers_are_refused_before_any_write`,
+  `offers_wait_for_consent_unless_auto_accept`, `received_file_never_overwrites_an_existing_one`.
 - **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
   lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
   marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses

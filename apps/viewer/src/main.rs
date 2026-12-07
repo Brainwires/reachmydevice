@@ -239,6 +239,9 @@ struct App {
     hud_visible: bool,
     /// Latest file-transfer status line, shown in the HUD.
     file_status: Option<String>,
+    /// An incoming file the host offered, awaiting Accept / Decline:
+    /// `(transfer_id, name, size)`. Nothing is written until accepted (M1).
+    pending_file: Option<(String, String, u64)>,
     /// The host's displays (multi-monitor picker); empty until advertised.
     displays: Vec<DisplayDescriptor>,
     /// The display id currently selected in the picker.
@@ -340,6 +343,7 @@ impl App {
             view_only: false,
             hud_visible: true,
             file_status: None,
+            pending_file: None,
             displays: Vec::new(),
             active_display: 0,
             enable_audio: std::env::var("RMD_AUDIO").is_ok(),
@@ -428,6 +432,7 @@ impl App {
         self.view_only = false;
         self.hud_visible = true;
         self.file_status = None;
+        self.pending_file = None;
         self.displays.clear();
         self.active_display = 0;
         // Drop fullscreen so the user isn't stranded.
@@ -572,8 +577,14 @@ impl App {
             }
             ViewerUpdate::File(ev) => {
                 self.file_status = Some(match ev {
-                    FileEvent::Offered { name, size, .. } => {
-                        format!("receiving {name} ({})", human_bytes(size))
+                    FileEvent::Offered {
+                        transfer_id,
+                        name,
+                        size,
+                    } => {
+                        // A request, not a download: the HUD shows Accept / Decline.
+                        self.pending_file = Some((transfer_id, name.clone(), size));
+                        format!("incoming file {name} ({})", human_bytes(size))
                     }
                     FileEvent::Progress {
                         transferred, total, ..
@@ -1485,6 +1496,26 @@ impl App {
                     Some(s) => ui.label(format!("📁 {s}")),
                     None => ui.weak("drop a file to send"),
                 };
+                // An offered file waits here for consent; nothing is written before.
+                if let Some((id, name, size)) = self.pending_file.clone() {
+                    if ui
+                        .button(format!("Accept {name} ({})", human_bytes(size)))
+                        .clicked()
+                    {
+                        if let Some(s) = self.session.as_ref() {
+                            s.accept_file(id.clone());
+                        }
+                        self.pending_file = None;
+                        self.file_status = Some(format!("receiving {name}"));
+                    }
+                    if ui.button("Decline").clicked() {
+                        if let Some(s) = self.session.as_ref() {
+                            s.reject_file(id);
+                        }
+                        self.pending_file = None;
+                        self.file_status = Some(format!("declined {name}"));
+                    }
+                }
                 ui.separator();
 
                 let is_fs = self.window.as_ref().and_then(|w| w.fullscreen()).is_some();
