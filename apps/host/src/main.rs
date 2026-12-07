@@ -1516,6 +1516,15 @@ fn main() -> anyhow::Result<()> {
     ) {
         return run_setup_linux(&args);
     }
+    // Find the X session (for a host started over SSH) while the process is still
+    // single-threaded, and export it for libraries that read DISPLAY/XAUTHORITY
+    // themselves (the clipboard). Capture and XTEST dial it explicitly anyway, so
+    // nothing mutates the environment once threads exist (L6).
+    #[cfg(target_os = "linux")]
+    // SAFETY: only argument parsing has run; no thread has been spawned yet.
+    unsafe {
+        rmd_input::x11_session::export_to_env();
+    }
     // System-mode capture agent (Linux, opt-in): connects to the broker's Unix
     // socket, captures the current graphical session, and streams encoded H.264.
     // Holds no identity/token (those live in the broker), so it's safe to run in

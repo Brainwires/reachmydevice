@@ -19,6 +19,8 @@ pub mod linux;
 pub mod mac;
 #[cfg(target_os = "linux")]
 pub mod uinput;
+#[cfg(target_os = "linux")]
+pub mod x11_session;
 
 /// Errors from input injection.
 #[derive(Debug, thiserror::Error)]

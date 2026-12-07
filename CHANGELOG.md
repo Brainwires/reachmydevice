@@ -14,6 +14,16 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   address which has signed in to the account before is exempt from. Passkey login never
   consults it. Tests: `throttle::tests::failures_from_one_address_do_not_lock_the_owner_elsewhere`,
   `global_tier_slows_rotation_but_spares_known_good_addresses`.
+- **L6 — X11 session discovery no longer mutates the environment under live threads.**
+  The X11 capture backend found the session of a host started over SSH by
+  `std::env::set_var`-ing candidate `DISPLAY` / `XAUTHORITY` values at capture start, a data
+  race (undefined behaviour) with every concurrent `getenv` in the process. The probe now
+  lives in `rmd_input::x11_session` and dials the display explicitly with the cookie read
+  from the candidate Xauthority file; capture and the XTEST injector both connect through
+  it. `rmdd` exports the discovered session to the environment once, at the top of `main`
+  before any thread exists, for the clipboard library. Tests:
+  `x11_session::tests::probing_a_session_does_not_touch_the_environment`, Xauthority
+  parsing and cookie matching. `docs/unsafe-audit.md` updated.
 
 ## [0.10.1] - 2026-12-07
 
