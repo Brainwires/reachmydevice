@@ -474,6 +474,21 @@ fn active_seat0_uid() -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+/// Resolve a username to its uid via libc, or `None` if the account doesn't exist.
+fn uid_of(name: &str) -> Option<u32> {
+    let cname = std::ffi::CString::new(name).ok()?;
+    // SAFETY: getpwnam returns a pointer into a static buffer; we only read pw_uid
+    // immediately and copy it out. Single-threaded startup call.
+    unsafe {
+        let pw = libc::getpwnam(cname.as_ptr());
+        if pw.is_null() {
+            None
+        } else {
+            Some((*pw).pw_uid)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::AllowedUids;
@@ -504,20 +519,5 @@ mod tests {
         // Without an active seat0 session only root / greeters / extras pass.
         assert!(!allowed.permits_with(1000, None));
         assert!(allowed.permits_with(0, None));
-    }
-}
-
-/// Resolve a username to its uid via libc, or `None` if the account doesn't exist.
-fn uid_of(name: &str) -> Option<u32> {
-    let cname = std::ffi::CString::new(name).ok()?;
-    // SAFETY: getpwnam returns a pointer into a static buffer; we only read pw_uid
-    // immediately and copy it out. Single-threaded startup call.
-    unsafe {
-        let pw = libc::getpwnam(cname.as_ptr());
-        if pw.is_null() {
-            None
-        } else {
-            Some((*pw).pw_uid)
-        }
     }
 }
