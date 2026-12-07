@@ -111,6 +111,17 @@ other way round. Update both ends.
   `filexfer::tests::chunk_past_the_offered_size_is_refused_without_writing`,
   `oversized_or_badly_named_offers_are_refused_before_any_write`,
   `offers_wait_for_consent_unless_auto_accept`, `received_file_never_overwrites_an_existing_one`.
+- **M3 — `rmdd pair <code>` enrols a viewer on the host, and the dead QR seed-transfer code
+  is gone.** Pairing only ever pinned the host in the *viewer's* `known_peers`; nothing wrote
+  the host's `authorized_keys`, so hosts stayed trust-on-first-use from the registry key and
+  the threat model's claim that pairing closes the first-connect window was not true for
+  hosts. `rmdd pair <code>` runs the SPAKE2 + ML-KEM pairing with the viewer showing the code
+  (through the rendezvous' blind `/pair` mailbox; the relay learns neither the secret nor the
+  key), appends the viewer's `device_id` to `authorized_keys` (`0600`, once) and thereby
+  turns `require_authorization` on, so only paired devices can connect from the next start.
+  `PairingTicket`, `derive_key_from_seed` and `render_qr_terminal` (the QR seed-transfer, never
+  wired to any UI) are removed along with the `qrcode` dependency; the docs no longer mention
+  a QR path. Test: `rmdd::tests::pair_command_authorizes_the_device_once`.
 - **M4 — the system-mode broker accepts a capture agent only from root, the greeter accounts,
   or the owner of the active seat0 session.** It accepted any uid ≥ 1000, so any local account
   on a multi-user Linux host in system mode could connect to `/run/rmd/agent.sock`, send
