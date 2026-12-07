@@ -60,6 +60,7 @@ fn main() -> anyhow::Result<()> {
         enable_audio: std::env::var("RMD_AUDIO").is_ok(),
         // Present an identity if configured (to test unattended-access enforcement).
         identity: identity.map(std::sync::Arc::new),
+        require_post_quantum: true,
     };
 
     let signaling = build_signaling()?;

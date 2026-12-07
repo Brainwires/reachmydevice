@@ -35,6 +35,10 @@ pub struct ViewerConfig {
     /// time and bound to this session's DTLS fingerprint. `None` for anonymous
     /// (LAN/dev) connections.
     pub identity: Option<Arc<crate::identity::DeviceIdentity>>,
+    /// Accept only a post-quantum hybrid DTLS key exchange from the host
+    /// (`rmd_transport::TransportConfig::require_post_quantum`). On by default;
+    /// the viewer app turns it off with `allow_classical_pairing`.
+    pub require_post_quantum: bool,
 }
 
 impl Default for ViewerConfig {
@@ -45,6 +49,7 @@ impl Default for ViewerConfig {
             bind_addr: "0.0.0.0:0".to_string(),
             enable_audio: false,
             identity: None,
+            require_post_quantum: true,
         }
     }
 }
@@ -200,6 +205,7 @@ impl ViewerSession {
             // A native viewer always receives H.264 (AV1 has no pure-Rust decoder;
             // the browser WASM viewer is the AV1 consumer).
             video_codec: rmd_transport::VideoCodec::H264,
+            require_post_quantum: cfg.require_post_quantum,
         })?;
         let sender = transport.sender();
 

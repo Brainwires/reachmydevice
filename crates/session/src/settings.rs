@@ -48,7 +48,9 @@ pub const KEY_CAPTURE_SOURCE: &str = "capture_source";
 
 /// Direct pairing: also pair with a device that speaks only the classical v1
 /// protocol (SPAKE2 alone, not post-quantum). Off by default: such a device is
-/// refused, and a pairing made with it on is marked classical. Read with
+/// refused, and a pairing made with it on is marked classical. The native viewer
+/// also reads it for sessions: off, it accepts only a post-quantum hybrid DTLS
+/// key exchange from the host (`ViewerConfig::require_post_quantum`). Read with
 /// [`allow_classical_pairing`]; `true`/`1`/`yes`/`on` turn it on.
 pub const KEY_ALLOW_CLASSICAL_PAIRING: &str = "allow_classical_pairing";
 

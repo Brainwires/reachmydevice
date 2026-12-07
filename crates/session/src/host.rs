@@ -234,6 +234,9 @@ pub(crate) fn spawn_host_transport(cfg: &HostConfig) -> anyhow::Result<Transport
         bind_addr,
         video_bitrate_bps: cfg.bitrate_bps,
         video_codec: to_transport_codec(cfg.video_codec),
+        // Not on the host: it builds its peer connection before it knows whether
+        // the viewer is native or the browser web viewer (DTLS 1.2, no hybrids).
+        require_post_quantum: false,
     })
 }
 
@@ -2073,6 +2076,7 @@ mod tests {
                 bind_addr: "127.0.0.1:0".parse().unwrap(),
                 video_bitrate_bps: 1_500_000,
                 video_codec: Default::default(),
+                require_post_quantum: matches!(role, TransportRole::Viewer),
             })
             .expect("transport")
         };

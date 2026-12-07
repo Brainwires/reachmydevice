@@ -407,8 +407,13 @@ fn viewer_session(
             .context("default interceptors")?;
 
     // As the answerer we take the DTLS server role (host becomes the client).
+    // `require_post_quantum` (the native viewer's default): refuse a host whose
+    // ClientHello has no hybrid group, so the session's DTLS-SRTP and data-channel
+    // keys are post-quantum or there is no session. Only here: the host also
+    // serves browsers, which are DTLS 1.2 without the hybrids.
     let setting_engine = app_engine_policy(SettingEngineBuilder::new())
         .with_answering_dtls_role(RTCDtlsRole::Server)
+        .with_require_post_quantum_key_exchange(config.require_post_quantum)
         .build();
 
     let mut pc = RTCPeerConnectionBuilder::new()

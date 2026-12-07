@@ -399,6 +399,9 @@ impl App {
             // Share our identity so we can prove it (bound to the DTLS session)
             // to hosts that enforce unattended access.
             identity: Some(std::sync::Arc::new(self.identity.clone())),
+            // Sessions take only a post-quantum hybrid DTLS key exchange unless the
+            // user allows classical peers (`allow_classical_pairing`).
+            require_post_quantum: !self.allow_classical_pairing,
         };
         match ViewerSession::start(cfg, signaling) {
             Ok(session) => {
@@ -822,8 +825,11 @@ impl App {
                 .on_hover_text(
                     "Pairing is post-quantum (SPAKE2 + ML-KEM-1024, or ML-KEM-768 with a \
                      0.9 device) and required by default. \
+                     Sessions are too: the viewer accepts only a post-quantum DTLS key \
+                     exchange from the host. \
                      Turn this on only to pair with a device running an older ReachMyDevice; \
-                     such a pairing is marked classical.",
+                     such a pairing is marked classical. It also lets sessions fall back to a \
+                     classical DTLS key exchange.",
                 )
                 .changed()
             {

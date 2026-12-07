@@ -75,6 +75,7 @@ fn the_hosts_offer_writes_its_bundle_only_sections_in_the_form_browsers_accept()
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_500_000,
         video_codec: VideoCodec::H264,
+        require_post_quantum: false,
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
     let (mut pc, _state) = host_session(&config, &bitrate, Instant::now()).unwrap();
@@ -123,6 +124,7 @@ fn peer(
         bind_addr,
         video_bitrate_bps: 1_500_000,
         video_codec: VideoCodec::H264,
+        require_post_quantum: matches!(role, TransportRole::Viewer),
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
     (
@@ -607,7 +609,8 @@ async fn tls_params(runtime: &MockRuntime, peer: &Peer) -> (String, String) {
 /// SecP384r1MLKEM1024 (RFC 10024), which `app_engine_policy` has the host offer
 /// first as the DTLS client (`with_prefer_post_quantum_1024`). Without that
 /// setting the pair would key with X25519MLKEM768, the engine's default first
-/// group.
+/// group. The viewer here requires the hybrid (`require_post_quantum`, the native
+/// viewer's default), as the app's does.
 #[test]
 fn host_and_viewer_negotiate_dtls_1_3() {
     let runtime = MockRuntime::new();
@@ -801,6 +804,7 @@ fn release_turn_allocations_releases_live_host() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_000_000,
         video_codec: VideoCodec::H264,
+        require_post_quantum: false,
     })
     .expect("spawn host transport");
     // The engine allocates once the offer is set; wait for it.

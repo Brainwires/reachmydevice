@@ -39,6 +39,7 @@ fn main() -> anyhow::Result<()> {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_500_000,
         video_codec: Default::default(),
+        require_post_quantum: false,
     })?;
     let viewer = Transport::spawn(TransportConfig {
         role: TransportRole::Viewer,
@@ -46,6 +47,7 @@ fn main() -> anyhow::Result<()> {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_500_000,
         video_codec: Default::default(),
+        require_post_quantum: true,
     })?;
 
     let mut encoder = AudioEncoder::new(24_000)?;

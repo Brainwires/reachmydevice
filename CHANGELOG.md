@@ -4,6 +4,44 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-07
+
+The WebRTC engine moves to rtci 0.6.9 (from 0.6.8), a security patch release of the engine,
+and the native viewer now requires a post-quantum DTLS key exchange. Compatible with 0.10.0 on
+both ends; the browser web viewer is unchanged.
+
+### Security
+- **A forged datagram can no longer end a session's DTLS 1.3 handshake** (rtci F-1, F-3,
+  F-4). Anyone who could put the peer's address on a UDP datagram could end or stall a host ↔
+  native viewer handshake with a plaintext handshake message, ACK or fatal alert after the
+  hellos. rtci 0.6.9 drops unauthenticated handshake records after the hellos (RFC 9147
+  section 5.1), ignores plaintext alerts after them, and lets an unauthenticated ACK
+  acknowledge nothing and spend no retransmission budget.
+- **KeyUpdate cap** (rtci F-2): a peer's KeyUpdates under old keys no longer install read
+  epochs without bound; at most two application read epochs are held.
+- **TLS floors** (rtci F-5): the engine requires `rustls >= 0.23.46` (RUSTSEC-2026-0285, 0346,
+  0347, 0348, 0349, the last a post-quantum downgrade through an unauthenticated ServerHello)
+  and `rustls-webpki >= 0.103.16` (RUSTSEC-2026-0382, 0104). RMD's lock already had both; the
+  floors now hold for anyone building from the requirements.
+- **DTLS 1.2 client curve check** (rtci F-6): a DTLS 1.2 client refuses a ServerKeyExchange
+  over a curve it did not offer, or a TLS 1.3-only hybrid group (illegal_parameter).
+- **The native viewer requires a post-quantum DTLS key exchange.** rtci 0.6.9's
+  `with_require_post_quantum_key_exchange` is on for the native viewer's peer connection
+  (`TransportConfig::require_post_quantum`, `ViewerConfig::require_post_quantum`, default on):
+  as the DTLS server it accepts only DTLS 1.3 with SecP384r1MLKEM1024 or X25519MLKEM768 and
+  refuses a host that offers neither with insufficient_security, so a host ↔ native viewer
+  session is post-quantum or does not start. Every 0.10.x host offers SecP384r1MLKEM1024 first.
+  The viewer's `allow_classical_pairing` setting (off by default) also turns this off. The host
+  does not require it: it builds its peer connection before it knows whether the viewer is
+  native or the browser web viewer, and browsers are DTLS 1.2 without the hybrids. Tested by
+  `host_and_viewer_negotiate_dtls_1_3` (crates/transport), whose viewer now requires the hybrid.
+  See `docs/threat-model.md`, "Post-quantum".
+
+### Changed
+- rtci, rtci-stream-driver and rtci-dtls requirements 0.6.8 → 0.6.9; `Cargo.lock` pins 0.6.9
+  for every rtci crate, as does `fuzz/Cargo.lock` (which also had 0.9.4 path entries). Workspace
+  version 0.10.1 (and `apps/web-viewer/Cargo.lock`'s `rmd-protocol` path entry).
+
 ## [0.10.0] - 2026-12-07
 
 Security fix train from the 2026-12-07 reviews (security review of 0.9.4, readiness/docs/testing

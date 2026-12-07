@@ -45,6 +45,7 @@ fn end_to_end_encode_transport_decode() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_500_000,
         video_codec: Default::default(),
+        require_post_quantum: false,
     })
     .expect("host transport");
     let viewer = Transport::spawn(TransportConfig {
@@ -53,6 +54,7 @@ fn end_to_end_encode_transport_decode() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_500_000,
         video_codec: Default::default(),
+        require_post_quantum: true,
     })
     .expect("viewer transport");
 

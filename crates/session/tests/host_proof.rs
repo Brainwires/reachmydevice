@@ -53,6 +53,7 @@ fn start(on_hello: OnHello) -> (ViewerSession, Arc<Mutex<Seen>>) {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_000_000,
         video_codec: Default::default(),
+        require_post_quantum: false,
     })
     .expect("host transport");
 
@@ -113,6 +114,7 @@ fn start(on_hello: OnHello) -> (ViewerSession, Arc<Mutex<Seen>>) {
             bind_addr: "127.0.0.1:0".into(),
             enable_audio: false,
             identity: Some(Arc::new(DeviceIdentity::generate().unwrap())),
+            require_post_quantum: true,
         },
         Box::new(ChanSignaling {
             to_peer: viewer_to_host_tx,
