@@ -135,15 +135,26 @@ impl Signaling for RendezvousClient {
     }
 }
 
-/// Close every inherited fd `>= 3` (keep stdio) so a self-`exec` starts with a
-/// clean descriptor table. macOS kqueue/Mach-port fds (tokio/mio, the system DNS
-/// resolver) are NOT close-on-exec, so without this each watchdog re-exec leaks a
-/// batch and a long-lived host eventually hits EMFILE ("Too many open files") and
-/// can never recover. Best-effort: closing an already-closed fd just returns EBADF.
-/// No open fd can be `>= RLIM_NOFILE` (the soft limit), so iterating to it covers
-/// them all; cap the loop so a pathologically large/absent limit can't hang us.
+/// Mark every inherited fd `>= 3` close-on-exec (keep stdio) so a self-`exec`
+/// starts with a clean descriptor table **without touching the running
+/// process**. macOS kqueue/Mach-port fds (tokio/mio, the system DNS resolver) are
+/// NOT close-on-exec, so without this each watchdog re-exec leaks a batch and a
+/// long-lived host eventually hits EMFILE ("Too many open files").
+///
+/// This used to `close()` the fds instead, while the tokio drivers, the signal
+/// self-pipes and libdispatch's guarded fds on other threads were still live: on
+/// macOS that is an `EXC_GUARD` crash of the whole process on every TURN
+/// refresh and watchdog trip (`launchctl` showed `last exit reason =
+/// OS_REASON_GUARD`, 49 relaunches), and on Linux it panicked tokio's signal
+/// threads ("EOF on self-pipe"). `FD_CLOEXEC` leaves the threads alone and the
+/// kernel sheds the fds at `exec` (readiness audit 1.2).
+///
+/// Best-effort: `fcntl` on an unused slot returns EBADF, which is ignored. No
+/// open fd can be `>= RLIM_NOFILE` (the soft limit), so iterating to it covers
+/// them all; the loop is capped so a pathologically large / absent limit cannot
+/// hang us.
 #[cfg(unix)]
-fn close_inherited_fds() {
+fn mark_inherited_fds_cloexec() {
     let max: i32 = unsafe {
         let mut rl: libc::rlimit = std::mem::zeroed();
         if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur != libc::RLIM_INFINITY
@@ -154,9 +165,13 @@ fn close_inherited_fds() {
         }
     };
     for fd in 3..max {
-        // SAFETY: closing a plain fd; EBADF on an unused slot is fine and ignored.
+        // SAFETY: fcntl on a plain fd number; EBADF on an unused slot is ignored,
+        // and F_SETFD only changes the descriptor's flags, never the open file.
         unsafe {
-            libc::close(fd);
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
         }
     }
 }
@@ -183,8 +198,9 @@ pub fn restart_in_place() -> ! {
         use std::os::unix::process::CommandExt;
         if let Ok(exe) = std::env::current_exe() {
             let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-            // Shed leaked non-close-on-exec fds so the fresh image starts clean.
-            close_inherited_fds();
+            // Shed leaked non-close-on-exec fds at the exec (never by closing them
+            // under the still-running threads) so the fresh image starts clean.
+            mark_inherited_fds_cloexec();
             // `exec` only returns on error.
             let err = std::process::Command::new(&exe).args(&args).exec();
             tracing::error!(error = %err, "re-exec failed; exiting for a supervisor to relaunch");
@@ -450,5 +466,59 @@ async fn run(
             Err(e) => tracing::warn!(error = %e, "rendezvous connection lost; reconnecting"),
         }
         tokio::time::sleep(backoff).await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::mark_inherited_fds_cloexec;
+
+    /// Readiness 1.2: preparing a self-exec must NOT close the descriptors other
+    /// threads are using (tokio's drivers, signal self-pipes, libdispatch's guarded
+    /// fds — closing those crashed rmdd with EXC_GUARD on macOS on every TURN
+    /// refresh). It only marks them close-on-exec: an open pipe keeps working, a
+    /// tokio runtime keeps running tasks, and the flag is set.
+    #[test]
+    fn preparing_a_restart_marks_fds_cloexec_without_closing_them() {
+        // A pipe stands in for any inherited descriptor pair.
+        let mut fds = [0i32; 2];
+        // SAFETY: plain pipe(2) into a two-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (r, w) = (fds[0], fds[1]);
+        // A live runtime with a task in flight (as the host has during a restart).
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let before = rt.block_on(async { 1 + 1 });
+        assert_eq!(before, 2);
+
+        mark_inherited_fds_cloexec();
+
+        // SAFETY: fcntl F_GETFD on descriptors this test owns.
+        let flags_r = unsafe { libc::fcntl(r, libc::F_GETFD) };
+        let flags_w = unsafe { libc::fcntl(w, libc::F_GETFD) };
+        assert!(flags_r != -1 && flags_w != -1, "the fds are still open");
+        assert!(flags_r & libc::FD_CLOEXEC != 0 && flags_w & libc::FD_CLOEXEC != 0);
+        // The pipe still carries data …
+        let mut buf = [0u8; 2];
+        // SAFETY: write/read on the open pipe ends with correctly sized buffers.
+        unsafe {
+            assert_eq!(libc::write(w, b"ok".as_ptr().cast(), 2), 2);
+            assert_eq!(libc::read(r, buf.as_mut_ptr().cast(), 2), 2);
+        }
+        assert_eq!(&buf, b"ok");
+        // … and the runtime (its own fds now CLOEXEC, still open) keeps working.
+        let after = rt.block_on(async {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            tokio::spawn(async { 40 + 2 }).await.unwrap()
+        });
+        assert_eq!(after, 42);
+        // SAFETY: closing the pipe this test opened.
+        unsafe {
+            libc::close(r);
+            libc::close(w);
+        }
     }
 }

@@ -313,6 +313,9 @@ check_source_reqs() {
   if [ "$PLAT" = linux ]; then
     if need pkg-config; then
       pkg-config --exists x11 xtst xext 2>/dev/null || missing="$missing x11-dev-libs"
+      # Wayland screen capture (PipeWire/portal) — its bindgen needs clang too.
+      pkg-config --exists libpipewire-0.3 libspa-0.2 2>/dev/null || missing="$missing pipewire-dev-libs"
+      need clang || missing="$missing clang"
     else missing="$missing pkg-config"; fi
   fi
   need nasm || warn "nasm not found — recommended for the default H.264 codec build."
@@ -322,9 +325,9 @@ check_source_reqs() {
   Install them, then re-run:
     Rust (all platforms):  https://rustup.rs   (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh)
     macOS  C compiler + git:  xcode-select --install
-    Linux (Debian/Ubuntu):  sudo apt-get install -y build-essential pkg-config git nasm \\
+    Linux (Debian/Ubuntu):  sudo apt-get install -y build-essential pkg-config git nasm clang \\
                               libx11-dev libxext-dev libxtst-dev libxdamage-dev libxcb1-dev \\
-                              libxkbcommon-dev libwayland-dev"
+                              libxkbcommon-dev libwayland-dev libpipewire-0.3-dev libspa-0.2-dev"
   fi
   say "All build requirements present."
 }
@@ -343,7 +346,7 @@ install_source() {
   [ -n "$VER" ] || VER="source"
   skip_if_current "$VER"
   say "Building rmdd + rmd from source (release) — this takes a few minutes…"
-  ( cd "$SRCDIR" && cargo build --release -p rmd-host -p rmd-viewer ) || die "cargo build failed"
+  ( cd "$SRCDIR" && cargo build --release --locked -p rmd-host -p rmd-viewer ) || die "cargo build failed"
   mkdir -p "$BINDIR"
   install -m 0755 "$SRCDIR/target/release/rmdd" "$BINDIR/rmdd"
   install -m 0755 "$SRCDIR/target/release/rmd"  "$BINDIR/rmd"

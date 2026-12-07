@@ -195,6 +195,34 @@ other way round. Update both ends.
   the five shipped targets; the one new ignore (glib 0.18 `VariantStrIter`, Linux tray only,
   never called) is reasoned in the file.
 
+### Fixed
+- **`rmdd` no longer crashes on every in-place restart (readiness audit 1.2).** Preparing the
+  self-`exec` closed every fd from 3 up to `RLIMIT_NOFILE` while tokio's drivers, the signal
+  self-pipes and libdispatch's guarded fds were live on other threads: on macOS the process
+  died with `EXC_GUARD` on every daily TURN-credential refresh and every DNS-watchdog trip
+  (launchd relaunched it 49 times), on Linux tokio's signal threads panicked. The fds are now
+  marked `FD_CLOEXEC` and shed by the kernel at `exec`
+  (`rendezvous::mark_inherited_fds_cloexec`). Test: `rendezvous::tests::
+  preparing_a_restart_marks_fds_cloexec_without_closing_them` (a pipe and a running tokio
+  runtime survive it).
+- **Linux arm64 builds again (readiness audit 1.1).** No `linux-arm64` asset shipped from
+  v0.6.0 to v0.9.4: cross's aarch64 image is Ubuntu 20.04, which has no PipeWire development
+  packages, so `libspa-sys` failed in every release and the x86_64 upload hid it.
+  `Cross.toml` now builds arm64 in a custom Debian bookworm image
+  (`deploy/release/cross-aarch64.Dockerfile`: arm64 X11/Wayland/ALSA/PipeWire/SPA dev
+  libraries, clang/libclang for the bindgen); the binaries need glibc ≥ 2.36 (Raspberry Pi
+  OS bookworm, Ubuntu 24.04+). `deploy/release/check-release.sh <tag>` verifies that every
+  platform's tarball, signature and checksum file is on the release and exits non-zero
+  naming what is missing, for the pipeline to run after the last upload and before
+  announcing. Not built on the author's machine; the first release on this branch proves it.
+- **Release tarballs ship the licence.** `build-linux.sh` / `build-macos.sh` copied
+  `LICENSE-MIT LICENSE-APACHE` (which do not exist since the Elastic-2.0 relicensing) with
+  `|| true`; they now ship `LICENSE` and `NOTICE` and fail when either is missing, and build
+  with `--locked`.
+- **`install.sh` source fallback** checks for `libpipewire-0.3` / `libspa-0.2` and `clang`
+  before building (the build died deep inside `libspa-sys` after minutes otherwise), names
+  them in the apt hint, and builds with `--locked`.
+
 ## [0.9.4] - 2026-12-06
 
 rtci 0.6.8: a lost packet is asked for at once, and a bug that could silence the viewer's
