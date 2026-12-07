@@ -67,6 +67,19 @@ other way round. Update both ends.
   `host::tests::authorize_rejects_a_proof_made_towards_another_host`,
   `authorize_refuses_an_unversioned_proof`, and `tests/host_proof.rs::
   host_proof_over_another_sessions_binding_is_refused`.
+- **H4 — nothing leaves the host for a peer that is not authorized, and an unauthorized peer
+  is dropped.** The host forwarded every local clipboard change to any DTLS-connected peer
+  (only video and audio were gated on `authorized`), and a rejected or silent peer kept its
+  connection for as long as it liked, so the rendezvous operator or any same-account device
+  could read the clipboard (password managers, 2FA codes) without ever sending an acceptable
+  `Hello`. Clipboard and file-transfer sends now go through `gate_on(authorized)`; a rejected
+  `Hello` (version, codec, identity), more than 8 unaccepted `Hello`s on one connection, or
+  90 s connected without authorization make the host rebuild the session (`request_ice_restart`),
+  which tears the peer connection down and, with H3, surfaces as `Disconnected`. Peer-supplied
+  device names are logged with `{:?}` (L5). Tests: `host::tests::
+  rejected_hello_is_reported_for_dropping_and_sends_only_the_reject`,
+  `accepted_hello_authorizes_and_password_dialogue_stays_pending`,
+  `nothing_is_sent_to_an_unauthorized_peer`.
 - **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
   lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
   marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses
