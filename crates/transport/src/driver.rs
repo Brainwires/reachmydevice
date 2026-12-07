@@ -373,6 +373,7 @@ fn host_session(
         sample_builder: None,
         remote_video_ssrc: None,
         data_channel_id: None,
+        pending_data: Vec::new(),
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
@@ -452,6 +453,7 @@ fn viewer_session(
         sample_builder: Some(sample_builder),
         remote_video_ssrc: None,
         data_channel_id: None,
+        pending_data: Vec::new(),
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
@@ -556,6 +558,12 @@ struct RoleState {
     remote_video_ssrc: Option<SSRC>,
     /// Id of the open `control` data channel, once its `OnOpen` fires.
     data_channel_id: Option<RTCDataChannelId>,
+    /// Data queued before the channel opened, sent in order on `OnOpen`.
+    /// `Connected` (ICE + DTLS) fires before the SCTP association and the
+    /// channel's DCEP handshake complete, so the first messages an app sends on
+    /// `Connected` — the viewer's `Hello` — would otherwise be dropped on a fast
+    /// path. Bounded by [`MAX_PENDING_DATA`]; a fresh session starts empty.
+    pending_data: Vec<Bytes>,
     /// Whether a remote description has been applied yet. `add_remote_candidate`
     /// is only valid afterwards, so candidates that arrive early are buffered.
     remote_description_set: bool,
@@ -834,10 +842,22 @@ fn send_video(
     }
 }
 
-/// Send bytes on the control data channel (either role, once open).
+/// Messages held for the control channel before it opens; beyond this the
+/// oldest is dropped (control traffic before open is a Hello or two).
+const MAX_PENDING_DATA: usize = 64;
+
+/// Send bytes on the control data channel (either role). Before the channel is
+/// open the message is queued and goes out, in order, when `OnOpen` fires.
 fn send_data(pc: &mut RTCPeerConnection, state: &mut RoleState, bytes: &Bytes, now: Instant) {
     let Some(id) = state.data_channel_id else {
-        tracing::debug!("transport: data channel not open yet, dropping send");
+        if state.pending_data.len() >= MAX_PENDING_DATA {
+            tracing::warn!(
+                "transport: data channel not open yet; dropping the oldest queued message"
+            );
+            state.pending_data.remove(0);
+        }
+        tracing::debug!("transport: data channel not open yet; queueing send");
+        state.pending_data.push(bytes.clone());
         return;
     };
     if let Some(mut dc) = pc.data_channel(id)
@@ -1015,6 +1035,12 @@ fn drain_events(
             }
             RTCPeerConnectionEvent::OnDataChannel(RTCDataChannelEvent::OnOpen(id)) => {
                 state.data_channel_id = Some(id);
+                // Flush what the app sent on `Connected`, in order.
+                let now = driver.runtime().now();
+                let queued: Vec<Bytes> = state.pending_data.drain(..).collect();
+                for bytes in queued {
+                    send_data(driver.pc_mut(), state, &bytes, now);
+                }
             }
             // Which path the session runs on (host/srflx/relay) — the first thing
             // to know when a remote session is slow or drops.

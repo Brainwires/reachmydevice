@@ -440,6 +440,72 @@ fn connected_reports_the_dtls_fingerprints_of_both_certificates() {
     );
 }
 
+/// A message the app sends the moment it sees `Connected` — the viewer's
+/// `Hello` — must arrive even though the data channel opens only after the
+/// SCTP association that follows DTLS: the driver queues it and flushes on
+/// `OnOpen` (it used to drop it, which left a fast-path viewer without an ack).
+#[test]
+fn data_sent_on_connected_is_delivered_once_the_channel_opens() {
+    let runtime = MockRuntime::new();
+    runtime.net().set_links(
+        HOST_IP,
+        VIEWER_IP,
+        LinkConfig::new().with_delay(Duration::from_millis(10)),
+    );
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        vec![],
+    );
+    let (viewer, viewer_loop) = peer(
+        &runtime,
+        TransportRole::Viewer,
+        SocketAddr::new(VIEWER_IP, 0),
+        vec![],
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        let mut sent = (false, false);
+        for _ in 0..3_000 {
+            bridge.pump(&host, Some(&viewer));
+            // Send exactly once, immediately on each side's Connected.
+            if bridge.viewer_connected && !sent.0 {
+                sent.0 = true;
+                let _ = viewer.cmd.send(DriverCmd::Data(Bytes::from("hello")));
+            }
+            if bridge.host_connected && !sent.1 {
+                sent.1 = true;
+                let _ = host.cmd.send(DriverCmd::Data(Bytes::from("ack")));
+            }
+            let got = bridge.host_data.iter().any(|d| d.as_ref() == b"hello")
+                && bridge.viewer_data.iter().any(|d| d.as_ref() == b"ack");
+            if got {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let host_done = shut_down(&host);
+        let viewer_done = shut_down(&viewer);
+        confirmed(&runtime, &host_done, 1_000).await;
+        confirmed(&runtime, &viewer_done, 1_000).await;
+        bridge
+    };
+    let (bridge, host_result, viewer_result) =
+        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    host_result.expect("host loop");
+    viewer_result.expect("viewer loop");
+    assert!(bridge.connected(), "both peers connect");
+    assert!(
+        bridge.host_data.iter().any(|d| d.as_ref() == b"hello"),
+        "the viewer's message sent on Connected reaches the host"
+    );
+    assert!(
+        bridge.viewer_data.iter().any(|d| d.as_ref() == b"ack"),
+        "the host's message sent on Connected reaches the viewer"
+    );
+}
+
 /// A second answer after negotiation makes the host rebuild its peer connection
 /// (a re-announcing viewer). The session that was up is over at that moment, so
 /// `Disconnected` is emitted before the rebuild — and before any later

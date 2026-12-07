@@ -212,6 +212,13 @@ other way round. Update both ends.
   never called) is reasoned in the file.
 
 ### Fixed
+- **A message sent the moment the transport reports `Connected` is no longer lost.**
+  `Connected` (ICE + DTLS) fires before the SCTP association and the data channel's open
+  handshake complete, and the driver dropped data sent before the channel was open — so on
+  a fast path the native viewer's `Hello`, sent on `Connected`, could vanish and the session
+  sat at "connected" with no ack (the H1 loopback tests caught it on CI). The driver now
+  queues up to 64 pre-open messages and sends them in order on open. Test:
+  `driver::tests::data_sent_on_connected_is_delivered_once_the_channel_opens`.
 - **`rmdd` no longer crashes on every in-place restart (readiness audit 1.2).** Preparing the
   self-`exec` closed every fd from 3 up to `RLIMIT_NOFILE` while tokio's drivers, the signal
   self-pipes and libdispatch's guarded fds were live on other threads: on macOS the process
