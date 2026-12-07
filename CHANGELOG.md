@@ -19,6 +19,14 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   supply-chain job on every trigger; 0.10.0 and 0.10.1 both shipped with these locks behind.
   The release procedure (`deploy/release/README.md`) lists the three lockfiles and the
   commands that refresh them.
+- **TURN-over-TLS certificate tooling** (`deploy/coturn/`). coturn's 5349 listener on the
+  reachmy.dev relay presents a self-signed `CN=<IP>` certificate. `issue-turn-cert.sh`
+  issues a Let's Encrypt certificate with certbot in Docker — DNS-01 through the Cloudflare
+  API by default (the host is fronted by a cloudflared tunnel and port 80 is not reachable;
+  needs a Zone:DNS:Edit token for the name's zone), HTTP-01 as an option — installs it
+  where coturn reads it and reloads coturn with SIGUSR2; systemd user units renew it twice
+  a day. The README gives the coturn `--cert` / `--pkey` flags and mount, and
+  `docs/vps-deployment.md` / the packaged compose point to it. Not yet applied on the relay.
 
 ### Security
 - **L2 — the login lockout no longer lets anyone lock an account's owner out.** The
