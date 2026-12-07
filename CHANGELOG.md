@@ -24,6 +24,11 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   before any thread exists, for the clipboard library. Tests:
   `x11_session::tests::probing_a_session_does_not_touch_the_environment`, Xauthority
   parsing and cookie matching. `docs/unsafe-audit.md` updated.
+- **L9 — settings values are zeroized.** `SettingsStore` held the rendezvous token and the
+  connection password as plain `String`s for the process lifetime, and a replaced or removed
+  value stayed in freed heap. Values are now `Zeroizing<String>`, scrubbed on overwrite,
+  removal and drop; the decrypted JSON moves into the wrappers without a copy and the on-disk
+  format is unchanged. Test: `settings::tests::values_are_zeroizing_and_the_format_is_unchanged`.
 
 ## [0.10.1] - 2026-12-07
 
