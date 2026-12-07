@@ -4,6 +4,8 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-07
+
 ### Changed
 - **`allow_classical_pairing` is now `allow_classical_key_exchange`.** Since 0.10.1 the
   setting also governed sessions (the native viewer's post-quantum DTLS requirement), and
