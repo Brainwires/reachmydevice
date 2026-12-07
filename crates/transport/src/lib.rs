@@ -90,6 +90,15 @@ pub struct TransportConfig {
     /// Codec the host advertises + packetizes for its send track. Ignored by the
     /// viewer (which always receives H.264). Defaults to H.264.
     pub video_codec: VideoCodec,
+    /// Viewer only: accept nothing but a post-quantum hybrid DTLS key exchange
+    /// (DTLS 1.3 with SecP384r1MLKEM1024 or X25519MLKEM768; rtci
+    /// `with_require_post_quantum_key_exchange`). As the DTLS server the native
+    /// viewer then refuses a host that offers no hybrid group, or only DTLS 1.2,
+    /// with `insufficient_security`. Every host a native viewer can reach
+    /// (0.10.x) offers the hybrids. Ignored by the host: its peer connection is
+    /// built before it knows whether the viewer is native or the browser web
+    /// viewer, and browsers are DTLS 1.2 without the hybrids.
+    pub require_post_quantum: bool,
 }
 
 /// A signaling message exchanged with the peer (opaque to the relay).

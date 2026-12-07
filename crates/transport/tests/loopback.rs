@@ -85,6 +85,7 @@ fn config(role: TransportRole) -> TransportConfig {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_500_000,
         video_codec: Default::default(),
+        require_post_quantum: matches!(role, TransportRole::Viewer),
     }
 }
 

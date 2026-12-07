@@ -153,9 +153,9 @@ trust boundaries, the guarantees the design provides, and residual risks.
   coturn hardening above is required there, not optional.
 
 ## Cryptography summary
-- **Transport:** DTLS 1.3 by default (rtci; 1.2 accepted from older peers) with SRTP
-  (media) and SCTP-over-DTLS (data channel) — keys negotiated per session, never shared
-  with relays.
+- **Transport:** DTLS 1.3 by default (rtci; the native viewer requires DTLS 1.3 with a
+  post-quantum hybrid group, the host accepts 1.2 from browsers) with SRTP (media) and
+  SCTP-over-DTLS (data channel) — keys negotiated per session, never shared with relays.
 - **Pairing:** SPAKE2 (Ed25519) + ML-KEM-1024, HKDF-SHA256 over both secrets and the
   transcript (protocol v3; v2 with ML-KEM-768 against a 0.9.x device; see
   "Post-quantum"). **TLS (clients):** X25519MLKEM768
@@ -212,7 +212,7 @@ session, so they are out of this section's reach.
   server end, which is normally the operator's TLS proxy (see
   `docs/vps-deployment.md`, "Post-quantum TLS"). On reachmy.dev the public edge
   (Cloudflare) and the tunnel to the origin both negotiate it.
-- **Media DTLS between native endpoints.** The engine (rtci 0.6.8) offers DTLS 1.3 by
+- **Media DTLS between native endpoints.** The engine (rtci 0.6.9) offers DTLS 1.3 by
   default, and RMD's engine policy sets `with_prefer_post_quantum_1024`: as the DTLS
   client it offers the hybrid **SecP384r1MLKEM1024** (RFC 10024: P-384 ECDH and
   ML-KEM-1024) first and X25519MLKEM768 second. The host is the DTLS client towards a
@@ -223,6 +223,15 @@ session, so they are out of this section's reach.
   DTLS 1.3 (`tlsVersion` `FEFC`) and `tlsGroup` `SecP384r1MLKEM1024`. The engine's
   TURN over TLS / DTLS offers the same groups in the same order. ADR-0008, addendum
   2026-12-05.
+- **The native viewer requires it.** Since 0.10.1 (rtci 0.6.9's
+  `with_require_post_quantum_key_exchange`) the native viewer, the DTLS server, accepts only
+  DTLS 1.3 with SecP384r1MLKEM1024 or X25519MLKEM768 and refuses any other ClientHello with
+  insufficient_security: a downgrade to a classical group or to DTLS 1.2 ends the session
+  instead of keying it classically. On by default (`ViewerConfig::require_post_quantum`);
+  `allow_classical_pairing` on the viewer turns it off with the rest of the classical
+  fallbacks. Every host a native viewer can reach (0.10.x) offers the hybrids. The host does
+  not require it, because the same host peer connection serves the browser web viewer (below),
+  and the host does not know which kind of viewer will answer when it builds it.
 - **Rendezvous TLS stays on X25519MLKEM768.** The reachmy.dev edge (Cloudflare) refuses
   SecP384r1MLKEM1024 (checked 2026-12-05), so offering it first would add 1.6 KB to
   every ClientHello for nothing.
@@ -234,9 +243,10 @@ session, so they are out of this section's reach.
   until a standard post-quantum signature is practical here.
 - **The browser web viewer's DTLS** is the browser's own; RMD does not configure it.
   The browser is the DTLS client and the host accepts DTLS 1.3 with X25519MLKEM768
-  (no HelloRetryRequest), unchanged by the ML-KEM-1024 setting; whether a browser
-  session ends up post-quantum depends on the browser offering DTLS 1.3 and that
-  group, which RMD does not control and does not claim.
+  (no HelloRetryRequest), unchanged by the ML-KEM-1024 setting; the host accepts DTLS 1.2
+  and classical groups too, since requiring the hybrids would refuse every browser.
+  Whether a browser session ends up post-quantum depends on the browser offering DTLS 1.3
+  and that group, which RMD does not control and does not claim.
 - **TLS ends RMD does not run**: a self-hosted proxy without X25519MLKEM768, or coturn
   TLS (TURNS) on OpenSSL older than 3.5, negotiates classical ECDHE. TURN carries
   only DTLS ciphertext either way, so this affects metadata, not session content.

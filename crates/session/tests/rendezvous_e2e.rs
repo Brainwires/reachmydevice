@@ -138,6 +138,7 @@ fn connect_two_peers_through_real_rendezvous() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_000_000,
         video_codec: Default::default(),
+        require_post_quantum: false,
     })
     .unwrap();
     let viewer = Transport::spawn(TransportConfig {
@@ -146,6 +147,7 @@ fn connect_two_peers_through_real_rendezvous() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_000_000,
         video_codec: Default::default(),
+        require_post_quantum: true,
     })
     .unwrap();
 

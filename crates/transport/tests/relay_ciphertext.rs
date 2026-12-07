@@ -104,6 +104,7 @@ fn relay_only_sees_ciphertext() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_000_000,
         video_codec: Default::default(),
+        require_post_quantum: false,
     })
     .unwrap();
     let viewer = Transport::spawn(TransportConfig {
@@ -112,6 +113,7 @@ fn relay_only_sees_ciphertext() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         video_bitrate_bps: 1_000_000,
         video_codec: Default::default(),
+        require_post_quantum: true,
     })
     .unwrap();
 
