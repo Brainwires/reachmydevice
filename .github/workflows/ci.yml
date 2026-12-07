@@ -221,6 +221,11 @@ jobs:
         run: cargo deny check advisories licenses bans sources
       - name: cargo-deny (web viewer lockfile)
         run: cargo deny --manifest-path apps/web-viewer/Cargo.toml --config deny.toml check advisories sources bans
+      # fuzz/ and apps/web-viewer/ have their own lockfiles that pin the workspace's
+      # path crates and rtci; 0.10.0 and 0.10.1 both shipped with them behind.
+      # Index-only resolution, no compile: seconds.
+      - name: Secondary lockfiles agree with the workspace
+        run: sh deploy/release/check-lock-drift.sh
 
   # Fuzz the untrusted-input parsers (protobuf decode, file-transfer state
   # machine, signaling frame) for a short time each. Uses nightly + cargo-fuzz;

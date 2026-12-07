@@ -12,6 +12,13 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
   the new key (removing the old one). The old key is still read as an alias when the new
   one is absent, for one release. Test: `settings::tests::legacy_allow_classical_pairing_is_an_alias`.
   See `docs/threat-model.md`, "Post-quantum".
+- **Lockfile drift check.** `deploy/release/check-lock-drift.sh` checks that
+  `fuzz/Cargo.lock` and `apps/web-viewer/Cargo.lock` pin the shared crates (the rtci engine
+  crates and the rmd path crates) at the workspace `Cargo.lock`'s versions and are current
+  for their manifests (`cargo update --workspace` would change nothing). It runs in CI's
+  supply-chain job on every trigger; 0.10.0 and 0.10.1 both shipped with these locks behind.
+  The release procedure (`deploy/release/README.md`) lists the three lockfiles and the
+  commands that refresh them.
 
 ### Security
 - **L2 — the login lockout no longer lets anyone lock an account's owner out.** The
