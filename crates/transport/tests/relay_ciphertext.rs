@@ -126,7 +126,7 @@ fn relay_only_sees_ciphertext() {
             match ev {
                 // Host's signaling -> rewrite candidates -> feed viewer.
                 TransportEvent::LocalSignal(msg) => viewer.feed_signal(rewrite_signal(msg, relay)),
-                TransportEvent::Connected => host_connected = true,
+                TransportEvent::Connected { .. } => host_connected = true,
                 // Host receives the viewer's canary over the data channel.
                 TransportEvent::Data(bytes) if bytes.as_ref() == CANARY => canary_delivered = true,
                 _ => {}
@@ -135,7 +135,7 @@ fn relay_only_sees_ciphertext() {
         for ev in drain(&viewer) {
             match ev {
                 TransportEvent::LocalSignal(msg) => host.feed_signal(rewrite_signal(msg, relay)),
-                TransportEvent::Connected => viewer_connected = true,
+                TransportEvent::Connected { .. } => viewer_connected = true,
                 _ => {}
             }
         }

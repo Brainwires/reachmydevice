@@ -171,23 +171,150 @@ impl Encoder for OpenH264Encoder {
 }
 
 /// Software H.264 decoder.
+///
+/// The input comes from the paired host over the DTLS-authenticated data path,
+/// but a compromised host is in the threat model (A6), and OpenH264 is C: the
+/// decoder is fed only what RMD's own encoder can produce. Before each access
+/// unit reaches OpenH264:
+///
+/// - NAL units of type 14 (prefix), 15 (subset SPS) and 20 (SVC slice extension)
+///   are dropped. RMD's encoder never emits SVC/MVC; these are the trigger shape of
+///   the open OpenH264 2.7.0 decoder bugs (cisco/openh264 #4080, SVC B-slice heap
+///   overflow / UAF).
+/// - A changed SPS (the host switched display or resolution) recreates the decoder
+///   first, so a dimension change never reaches a decoder holding buffers sized
+///   for the old stream (cisco/openh264 #3925, `NeedErrorCon` out-of-bounds read
+///   on an SPS dimension change). The fresh decoder picks the new SPS up from the
+///   same access unit; the host sends an IDR with every SPS, so nothing is lost.
+///
+/// Decoding is single-threaded (OpenH264's default; #4079 concerns its threaded
+/// decoder).
 pub struct OpenH264Decoder {
     decoder: openh264::decoder::Decoder,
+    /// Payload of the sequence parameter set in effect (NAL type 7, header byte
+    /// included), to detect a mid-stream SPS change.
+    active_sps: Option<Vec<u8>>,
+}
+
+/// NAL unit types the decoder never sees (SVC/MVC extensions RMD never sends).
+const DROPPED_NAL_TYPES: [u8; 3] = [14, 15, 20];
+/// Sequence parameter set.
+const NAL_SPS: u8 = 7;
+
+/// Iterate the NAL units of an Annex-B byte stream as `(start, end)` byte ranges
+/// of the whole stream, each range covering the start code *and* the NAL unit
+/// that follows it (so the ranges concatenate back to the input).
+fn annexb_nal_ranges(annexb: &[u8]) -> Vec<(usize, usize)> {
+    // Positions of every start code (3- or 4-byte), with the length of each.
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i + 3 <= annexb.len() {
+        if annexb[i] == 0 && annexb[i + 1] == 0 {
+            if annexb[i + 2] == 1 {
+                starts.push((i, 3));
+                i += 3;
+                continue;
+            }
+            if i + 4 <= annexb.len() && annexb[i + 2] == 0 && annexb[i + 3] == 1 {
+                starts.push((i, 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut ranges = Vec::with_capacity(starts.len());
+    for (k, (pos, _len)) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).map(|(p, _)| *p).unwrap_or(annexb.len());
+        ranges.push((*pos, end));
+    }
+    ranges
+}
+
+/// The NAL unit type of the unit in `range` of `annexb` (the low five bits of the
+/// byte after the start code), or `None` for an empty unit.
+fn nal_type(annexb: &[u8], range: (usize, usize)) -> Option<u8> {
+    let unit = &annexb[range.0..range.1];
+    let header = if unit.starts_with(&[0, 0, 0, 1]) {
+        unit.get(4)
+    } else {
+        unit.get(3)
+    };
+    header.map(|h| h & 0x1F)
+}
+
+/// `annexb` without the NAL units of [`DROPPED_NAL_TYPES`]. Borrows the input
+/// when nothing is dropped (the normal case).
+fn drop_svc_nal_units(annexb: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let ranges = annexb_nal_ranges(annexb);
+    let dropped =
+        |r: &(usize, usize)| nal_type(annexb, *r).is_some_and(|t| DROPPED_NAL_TYPES.contains(&t));
+    if !ranges.iter().any(dropped) {
+        return std::borrow::Cow::Borrowed(annexb);
+    }
+    let mut out = Vec::with_capacity(annexb.len());
+    for r in ranges.iter().filter(|r| !dropped(r)) {
+        out.extend_from_slice(&annexb[r.0..r.1]);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// The first SPS NAL unit (header byte and payload, no start code) in `annexb`.
+fn sequence_parameter_set(annexb: &[u8]) -> Option<&[u8]> {
+    annexb_nal_ranges(annexb)
+        .into_iter()
+        .find(|r| nal_type(annexb, *r) == Some(NAL_SPS))
+        .map(|(start, end)| {
+            let unit = &annexb[start..end];
+            if unit.starts_with(&[0, 0, 0, 1]) {
+                &unit[4..]
+            } else {
+                &unit[3..]
+            }
+        })
 }
 
 impl OpenH264Decoder {
     pub fn new() -> anyhow::Result<Self> {
-        let decoder = openh264::decoder::Decoder::new()
-            .map_err(|e| anyhow::anyhow!("openh264 decoder init: {e}"))?;
-        Ok(Self { decoder })
+        Ok(Self {
+            decoder: Self::fresh_decoder()?,
+            active_sps: None,
+        })
+    }
+
+    fn fresh_decoder() -> anyhow::Result<openh264::decoder::Decoder> {
+        openh264::decoder::Decoder::new().map_err(|e| anyhow::anyhow!("openh264 decoder init: {e}"))
+    }
+
+    /// Recreate the decoder when `annexb` carries an SPS that differs from the
+    /// one in effect. Returns whether it did (tests).
+    fn reset_on_sps_change(&mut self, annexb: &[u8]) -> anyhow::Result<bool> {
+        let Some(sps) = sequence_parameter_set(annexb) else {
+            return Ok(false);
+        };
+        match self.active_sps.as_deref() {
+            Some(active) if active == sps => Ok(false),
+            Some(_) => {
+                tracing::info!("h264: sequence parameter set changed; recreating the decoder");
+                self.decoder = Self::fresh_decoder()?;
+                self.active_sps = Some(sps.to_vec());
+                Ok(true)
+            }
+            None => {
+                self.active_sps = Some(sps.to_vec());
+                Ok(false)
+            }
+        }
     }
 }
 
 impl Decoder for OpenH264Decoder {
     fn decode(&mut self, annexb: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
+        let annexb = drop_svc_nal_units(annexb);
+        self.reset_on_sps_change(&annexb)?;
         match self
             .decoder
-            .decode(annexb)
+            .decode(&annexb)
             .map_err(|e| anyhow::anyhow!("openh264 decode: {e}"))?
         {
             Some(yuv) => {
@@ -254,5 +381,67 @@ mod tests {
             assert_eq!(frame.height, h);
             assert_eq!(frame.data.len(), (w * h * 4) as usize);
         }
+    }
+
+    /// The SVC/MVC NAL unit types RMD never sends are removed before OpenH264 sees
+    /// them (cisco/openh264 #4080's trigger shape); everything else passes through
+    /// untouched, with both start-code lengths.
+    #[test]
+    fn svc_nal_units_are_dropped_before_the_decoder() {
+        let mut au = Vec::new();
+        au.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f]); // SPS (7)
+        au.extend_from_slice(&[0, 0, 1, 0x68, 0xce, 0x3c, 0x80]); // PPS (8), 3-byte start
+        au.extend_from_slice(&[0, 0, 0, 1, 0x6e, 0xaa, 0xbb]); // prefix NAL (14)
+        au.extend_from_slice(&[0, 0, 0, 1, 0x6f, 0xcc]); // subset SPS (15)
+        au.extend_from_slice(&[0, 0, 1, 0x74, 0xdd, 0xee]); // SVC slice (20)
+        au.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]); // IDR (5)
+        let filtered = drop_svc_nal_units(&au);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f]);
+        expected.extend_from_slice(&[0, 0, 1, 0x68, 0xce, 0x3c, 0x80]);
+        expected.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]);
+        assert_eq!(filtered.as_ref(), expected.as_slice());
+        let types: Vec<u8> = annexb_nal_ranges(&filtered)
+            .into_iter()
+            .filter_map(|r| nal_type(&filtered, r))
+            .collect();
+        assert_eq!(types, vec![7, 8, 5]);
+
+        // Nothing to drop: the input is borrowed, not copied.
+        let clean = drop_svc_nal_units(&expected);
+        assert!(matches!(clean, std::borrow::Cow::Borrowed(_)));
+        // Garbage without a start code is passed through unchanged.
+        assert_eq!(drop_svc_nal_units(&[1, 2, 3]).as_ref(), &[1, 2, 3]);
+        assert_eq!(drop_svc_nal_units(&[]).as_ref(), &[] as &[u8]);
+    }
+
+    /// A changed SPS (the host switched display / resolution) recreates the
+    /// decoder instead of feeding the new dimensions to one holding buffers of the
+    /// old ones (cisco/openh264 #3925). The same SPS again, or an access unit
+    /// without one, leaves it alone.
+    #[test]
+    fn sps_change_recreates_the_decoder() {
+        let mut dec = OpenH264Decoder::new().expect("decoder");
+        let sps_a = [0u8, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0x8c, 0x8d, 0x40];
+        let sps_b = [0u8, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0x8c, 0x8d, 0x41];
+        let idr_only = [0u8, 0, 0, 1, 0x65, 0x88];
+        assert!(
+            !dec.reset_on_sps_change(&sps_a).unwrap(),
+            "first SPS: adopted"
+        );
+        assert!(
+            !dec.reset_on_sps_change(&sps_a).unwrap(),
+            "same SPS: no reset"
+        );
+        assert!(
+            !dec.reset_on_sps_change(&idr_only).unwrap(),
+            "no SPS: no reset"
+        );
+        assert!(
+            dec.reset_on_sps_change(&sps_b).unwrap(),
+            "changed SPS: reset"
+        );
+        assert_eq!(dec.active_sps.as_deref(), Some(&sps_b[4..]));
+        assert!(!dec.reset_on_sps_change(&sps_b).unwrap());
     }
 }

@@ -64,14 +64,16 @@ the adversary model and residual risks.
   **zeroized** in memory, and stored with owner-only permissions (unix `0600` **and** Windows ACL).
 
 **Authenticating the peer (anti-MITM)**
-- **Host identity proof:** the host signs a proof **bound to the session's DTLS fingerprint**; the viewer
-  accepts it only if it's valid **and** matches the device it selected **and** the key pinned for that host —
-  so a malicious relay can neither swap the host's key nor DTLS-MITM the session on reconnect.
+- **Host identity proof:** the host signs a proof **bound to both endpoints' DTLS certificates** (format v3,
+  algorithm-tagged) on every `HelloAck`; the viewer — native and browser alike — accepts it only if it's
+  valid **and** matches the device it selected **and** the key pinned for that host, and refuses a host that
+  presents no proof. A malicious relay can neither swap the host's key nor DTLS-MITM the session.
 - **TOFU** pins a host's key on first use with a 6-digit **SAS** to compare out-of-band; a later key change
   is refused.
-- **Direct QR/PAKE pairing** (no account): establish trust device-to-device via a **QR seed-transfer** (when
-  co-located) or a **SPAKE2 short code** (remote), exchanged over a stateless relay mailbox. The code's
-  secret never reaches the relay, and confirmation is directional + constant-time (reflection-safe).
+- **Direct PAKE pairing** (no account): establish trust device-to-device with a **SPAKE2 short code**
+  exchanged over a stateless relay mailbox — on the host with `rmdd pair <code>`, which also authorizes the
+  paired viewer for unattended access. The code's secret never reaches the relay, and confirmation is
+  directional + constant-time (reflection-safe).
 - **Post-quantum by default:** PAKE pairing is a **SPAKE2 + ML-KEM-1024 hybrid** (protocol v3; a 0.9.x
   device pairs as v2 with ML-KEM-768; a post-quantum version is required unless `allow_classical_pairing`
   is on), and every TLS connection the apps make offers
@@ -79,9 +81,9 @@ the adversary model and residual risks.
   [`docs/threat-model.md`](docs/threat-model.md#post-quantum).
 
 **Unattended access**
-- A host can require an **authorized-keys** allow-list; a viewer must present an ed25519 **access proof
-  bound to the DTLS fingerprint**, so an unauthorized device — or a relay replaying a captured proof — is
-  rejected. A visible on-host indicator (and optional tray) shows when a remote is connected.
+- A host can require an **authorized-keys** allow-list (`rmdd pair` fills it); a viewer must present an
+  ed25519 **access proof bound to both DTLS certificates**, so an unauthorized device — or a relay or
+  another host replaying a captured proof — is rejected, and an unauthorized peer is dropped. A visible on-host indicator (and optional tray) shows when a remote is connected.
 
 **Self-hosted rendezvous hardening**
 - Passwords hashed with **Argon2id** (pinned params); device tokens stored only as SHA-256 hashes;
@@ -90,8 +92,11 @@ the adversary model and residual risks.
 
 **Supply chain & assurance**
 - The WebRTC engine (`rtci`) comes from **crates.io**, locked by `Cargo.lock` (no git dependencies),
-  gated by **cargo-deny/cargo-audit**, with a **CycloneDX SBOM**, a pinned toolchain, and **signed** releases.
-- All `unsafe` (confined to the macOS capture FFI) is reviewed + length-guarded ([`docs/unsafe-audit.md`](docs/unsafe-audit.md));
+  gated by **cargo-deny** (advisories including transitive unsound/unmaintained crates, licences, bans,
+  sources), with a **CycloneDX SBOM**, a pinned toolchain, and **signed** releases that the installer
+  verifies against a pinned key (a verifier is required).
+- All `unsafe` (the macOS capture FFI plus a few libc / IOKit calls, inventoried in
+  [`docs/unsafe-audit.md`](docs/unsafe-audit.md)) is reviewed + length-guarded;
   the untrusted-input parsers are **fuzzed** (`cargo-fuzz`) with stable no-panic tests in CI.
 - An **independent security-review pass** was run against this codebase (it found and we fixed two
   authentication-bypass bugs in the pairing/host-proof crypto). A full third-party audit is recommended
@@ -102,17 +107,19 @@ the adversary model and residual risks.
 
 ## Install
 
-**Prebuilt (macOS Apple Silicon, Linux x86_64):**
+**Prebuilt (macOS Apple Silicon and Intel, Linux x86_64 and arm64):**
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Brainwires/reachmydevice/main/deploy/release/install.sh | sh
 ```
 
-Detects your OS/arch, downloads the latest **signed** release, verifies it
-(minisign if installed, otherwise SHA-256), and installs the client **`rmd`** +
-the host daemon **`rmdd`** into `~/.local/bin` (add it to your `PATH`). macOS
-builds are **unsigned** (no Apple Developer ID yet) — on first launch right-click →
-*Open*, or `xattr -d com.apple.quarantine ~/.local/bin/rmd`.
+Detects your OS/arch, downloads the latest **signed** release, verifies its
+minisign signature against the key pinned in the script (`minisign` or `rsign2`
+must be installed; `RMD_ALLOW_UNSIGNED=1` is the only way around it), refuses a
+downgrade, and installs the client **`rmd`** + the host daemon **`rmdd`** into
+`~/.local/bin` (add it to your `PATH`). macOS builds are **Developer ID-signed
+and notarized** (since 0.9.1). The public key is also published as
+[`deploy/release/rmd-minisign.pub`](deploy/release/rmd-minisign.pub).
 
 Other download options on the [Releases](https://github.com/Brainwires/reachmydevice/releases)
 page: a `.dmg` (viewer `.app`) for macOS, `.deb` packages (host + rendezvous) for

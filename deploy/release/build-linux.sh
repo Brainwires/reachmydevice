@@ -58,7 +58,8 @@ else
 fi
 log "Release binaries (${BINS[*]})"
 PKGARGS=(); for b in "${BINS[@]}"; do PKGARGS+=(-p "$b"); done
-"$BUILDER" build --release --target "$TARGET" "${PKGARGS[@]}"
+# --locked: the lockfile is the release (a resolver change must be a commit).
+"$BUILDER" build --release --locked --target "$TARGET" "${PKGARGS[@]}"
 
 BINDIR="target/$TARGET/release"
 
@@ -75,8 +76,11 @@ PKG="rmd-$VERSION-linux-$ARCH"
 mkdir -p "$STAGE/$PKG/bin"
 for b in "${BINS[@]}"; do bn="$(binname "$b")"; install -m 0755 "$BINDIR/$bn" "$STAGE/$PKG/bin/$bn"; done
 install -m 0755 deploy/install-host.sh "$STAGE/$PKG/install-host.sh"
-for f in README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md; do
-  [[ -f "$f" ]] && cp "$f" "$STAGE/$PKG/" || true
+# The licence travels with the binaries (Elastic-2.0: LICENSE + NOTICE); a
+# missing file is a broken release, not a warning (readiness audit 1.12).
+for f in README.md LICENSE NOTICE CHANGELOG.md; do
+  [[ -f "$f" ]] || die "missing $f (must ship in the tarball)"
+  cp "$f" "$STAGE/$PKG/"
 done
 tar -C "$STAGE" -czf "$DIST_DIR/$PKG.tar.gz" "$PKG"
 rm -rf "$STAGE"

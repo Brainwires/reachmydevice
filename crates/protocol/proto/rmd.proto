@@ -57,6 +57,20 @@ enum VideoCodec {
   VIDEO_CODEC_AV1 = 2;
 }
 
+// Signature scheme and format version of an identity proof (`Hello.signature`,
+// `HelloAck.host_proof`). Carried on the wire so the format can move (e.g. to a
+// post-quantum signature) without a flag day: a verifier rejects a proof whose
+// algorithm it does not accept.
+enum ProofAlg {
+  PROOF_ALG_UNSPECIFIED = 0;
+  // ed25519 over `"rmd-access-proof-v3" || 0x01 || role || public_key || 0x00 ||
+  // binding`, where `binding = SHA-256("rmd-dtls-pair-v1" || len || viewer_fp ||
+  // len || host_fp)` over BOTH endpoints' DTLS certificate fingerprints, taken
+  // from the verified DTLS peer certificate (not from signaling), and `role` is
+  // 0x01 for a viewer's proof, 0x02 for a host's.
+  PROOF_ALG_ED25519_V3 = 1;
+}
+
 // First message each side sends after the data channel opens.
 message Hello {
   string device_name = 1;
@@ -64,9 +78,10 @@ message Hello {
   // Reserved feature bitmask for Phase-4 negotiation (clipboard/files/audio).
   uint64 features = 3;
   // Unattended-access proof (optional). `public_key` is the 32-byte ed25519 key;
-  // `signature` is over `"rmd-access-proof-v1" || public_key`. A host with
-  // authorization enabled verifies this and checks the derived device_id against
-  // its authorized list. Empty when the viewer has no identity (LAN/dev flows).
+  // `signature` is the viewer's proof under `proof_alg` (see ProofAlg: bound to
+  // both DTLS fingerprints of this session). A host with authorization enabled
+  // verifies this and checks the derived device_id against its authorized list.
+  // Empty when the viewer has no identity (LAN/dev flows).
   bytes public_key = 4;
   bytes signature = 5;
   // Video codecs this peer can DECODE, best-preferred first (added MINOR 3).
@@ -79,6 +94,10 @@ message Hello {
   // whose `password_required=true`, then the viewer prompts and re-sends a Hello
   // carrying the password.
   string password = 7;
+  // Format of `signature` (added MINOR 8). A verifier refuses a proof whose
+  // algorithm it does not accept; UNSPECIFIED with a non-empty signature is a
+  // pre-MINOR-8 (v2) proof and is refused.
+  ProofAlg proof_alg = 8;
 }
 
 // Response to Hello. `accepted=false` carries a human-readable `reason`
@@ -89,11 +108,13 @@ message HelloAck {
   string device_name = 3;
   uint64 features = 4;
   // Host's proof of identity, bound to this DTLS session (closes first-connect
-  // MITM). `host_public_key` is the 32-byte ed25519 key; `host_proof` is a
-  // signature over `"rmd-access-proof-v2" || host_public_key || 0x00 ||
-  // dtls_fingerprint`. The viewer verifies it against the host's fingerprint from
-  // the offer, then authenticates/TOFU-pins this key. Empty when the host has no
-  // identity (LAN/dev).
+  // MITM). `host_public_key` is the 32-byte ed25519 key; `host_proof` is the
+  // host's proof under `host_proof_alg` (see ProofAlg: bound to both DTLS
+  // fingerprints of this session, role host). Present on EVERY ack the host
+  // sends (accepted, rejected, password_required), so the viewer authenticates
+  // the host before it discloses the connection password. The viewer verifies it
+  // against the fingerprints its own DTLS handshake established, then
+  // authenticates / pins this key. Empty only when the host has no identity.
   bytes host_public_key = 5;
   bytes host_proof = 6;
   // The codec the host is actually sending on the RTP track (added MINOR 3), so
@@ -105,6 +126,8 @@ message HelloAck {
   // this from other rejections, prompts the user, and re-sends a Hello with the
   // password. `reason` still carries a human-readable message.
   bool password_required = 8;
+  // Format of `host_proof` (added MINOR 8); see `Hello.proof_alg`.
+  ProofAlg host_proof_alg = 9;
 }
 
 // --- Input (viewer -> host) ------------------------------------------------

@@ -34,8 +34,25 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 
-/// A member of a pairing room: `(member_id, outbound sender)`.
-type RoomMember = (u64, mpsc::UnboundedSender<String>);
+/// A member of a pairing room: `(member_id, outbound sender)`. The sender is
+/// bounded ([`PAIR_QUEUE_FRAMES`]): a member that does not read does not grow
+/// the server's memory (M5); frames past the bound are dropped.
+type RoomMember = (u64, mpsc::Sender<String>);
+
+/// Outbound frames queued per pairing-room member. A pairing is a handful of
+/// frames (two Hellos, two confirmations); legitimate traffic never nears this.
+pub const PAIR_QUEUE_FRAMES: usize = 64;
+/// How long a pairing room — and each socket in it — may live. A pairing takes
+/// seconds; this bounds squatting and abandoned rooms.
+pub const PAIR_ROOM_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Concurrent pairing sockets one client IP may hold.
+pub const PAIR_SOCKETS_PER_IP: usize = 8;
+
+/// A pairing room: its members and when it was opened.
+struct Room {
+    members: Vec<RoomMember>,
+    created: Instant,
+}
 
 /// A connected signaling peer: who it belongs to and how to reach it.
 struct Peer {
@@ -62,6 +79,14 @@ pub const RELAY_FRAMES_PER_SEC: f64 = 16.0;
 /// Burst allowance per socket (the token bucket's capacity): lets a full ICE
 /// gather + offer go out at once without throttling.
 pub const RELAY_BURST: f64 = 64.0;
+
+/// Largest WebSocket message (and frame) either signaling socket accepts. The
+/// biggest legitimate frame is an SDP offer with its candidates (a few KiB) or a
+/// pairing Hello carrying an ML-KEM-1024 encapsulation key as hex (about 4 KiB).
+/// Without this cap tungstenite accepts 64 MiB per message, which is the budget a
+/// deeply nested JSON frame needs to exhaust the parser's stack
+/// (RUSTSEC-2026-0650 on serde_json < 1.0.157) or simply to fill the room queues.
+pub const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 /// Per-connection token bucket for inbound relay frames. Starts full; refills at
 /// [`RELAY_FRAMES_PER_SEC`] up to [`RELAY_BURST`]. Over-limit frames are dropped by
@@ -119,8 +144,10 @@ impl Default for FrameLimiter {
 pub struct Hub {
     peers: Mutex<HashMap<String, Peer>>,
     /// code → up to two members. Used by the stateless direct-pairing flow
-    /// (QR/PAKE); the relay only forwards opaque ciphertext.
-    rooms: Mutex<HashMap<String, Vec<RoomMember>>>,
+    /// (PAKE); the relay only forwards opaque ciphertext.
+    rooms: Mutex<HashMap<String, Room>>,
+    /// Open pairing sockets per client IP (M5: a cap per source).
+    pair_by_ip: Mutex<HashMap<String, usize>>,
     next_member: std::sync::atomic::AtomicU64,
 }
 
@@ -131,11 +158,27 @@ impl Hub {
 
     /// Join the pairing room for `code`. Returns this connection's member id, or
     /// `None` if the room already has two members. Notifies the existing member
-    /// that a peer joined.
-    async fn join_room(&self, code: &str, tx: mpsc::UnboundedSender<String>) -> Option<u64> {
+    /// that a peer joined. A room older than [`PAIR_ROOM_TTL`] is expired first
+    /// (its members' sockets end on their own timeout), so a squatter cannot hold
+    /// a code for longer than that.
+    async fn join_room(&self, code: &str, tx: mpsc::Sender<String>) -> Option<u64> {
+        self.join_room_at(code, tx, Instant::now()).await
+    }
+
+    async fn join_room_at(
+        &self,
+        code: &str,
+        tx: mpsc::Sender<String>,
+        now: Instant,
+    ) -> Option<u64> {
         let mut rooms = self.rooms.lock().await;
-        let members = rooms.entry(code.to_string()).or_default();
-        if members.len() >= 2 {
+        // Housekeeping: drop every expired room, not only this code's.
+        rooms.retain(|_, r| now.saturating_duration_since(r.created) < PAIR_ROOM_TTL);
+        let room = rooms.entry(code.to_string()).or_insert_with(|| Room {
+            members: Vec::new(),
+            created: now,
+        });
+        if room.members.len() >= 2 {
             return None;
         }
         let id = self
@@ -144,25 +187,50 @@ impl Hub {
         // Notify *both* sides that the room now has a peer, so each knows to send
         // its first pairing message (the newcomer learns an existing peer is here;
         // the waiter learns the newcomer arrived).
-        let already_present = !members.is_empty();
-        for (_, other) in members.iter() {
-            let _ = other.send(r#"{"peer":"joined"}"#.to_string());
+        let already_present = !room.members.is_empty();
+        for (_, other) in room.members.iter() {
+            let _ = other.try_send(r#"{"peer":"joined"}"#.to_string());
         }
         if already_present {
-            let _ = tx.send(r#"{"peer":"joined"}"#.to_string());
+            let _ = tx.try_send(r#"{"peer":"joined"}"#.to_string());
         }
-        members.push((id, tx));
+        room.members.push((id, tx));
         Some(id)
     }
 
-    /// Forward an opaque frame to the *other* member(s) of the pairing room.
+    /// Forward an opaque frame to the *other* member(s) of the pairing room. A
+    /// member whose queue is full loses the frame (never blocks the relay, never
+    /// grows memory).
     async fn relay_room(&self, code: &str, from_id: u64, text: String) {
         let rooms = self.rooms.lock().await;
-        if let Some(members) = rooms.get(code) {
-            for (id, tx) in members {
-                if *id != from_id {
-                    let _ = tx.send(text.clone());
+        if let Some(room) = rooms.get(code) {
+            for (id, tx) in &room.members {
+                if *id != from_id && tx.try_send(text.clone()).is_err() {
+                    tracing::debug!("pairing room member queue full; frame dropped");
                 }
+            }
+        }
+    }
+
+    /// Take a pairing-socket slot for `ip`; `false` when it already holds
+    /// [`PAIR_SOCKETS_PER_IP`].
+    async fn take_pair_slot(&self, ip: &str) -> bool {
+        let mut m = self.pair_by_ip.lock().await;
+        let n = m.entry(ip.to_string()).or_insert(0);
+        if *n >= PAIR_SOCKETS_PER_IP {
+            return false;
+        }
+        *n += 1;
+        true
+    }
+
+    /// Release a slot taken by [`take_pair_slot`](Self::take_pair_slot).
+    async fn release_pair_slot(&self, ip: &str) {
+        let mut m = self.pair_by_ip.lock().await;
+        if let Some(n) = m.get_mut(ip) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                m.remove(ip);
             }
         }
     }
@@ -170,12 +238,12 @@ impl Hub {
     /// Leave a pairing room; notify the remaining peer and drop empty rooms.
     async fn leave_room(&self, code: &str, id: u64) {
         let mut rooms = self.rooms.lock().await;
-        if let Some(members) = rooms.get_mut(code) {
-            members.retain(|(mid, _)| *mid != id);
-            for (_, tx) in members.iter() {
-                let _ = tx.send(r#"{"peer":"left"}"#.to_string());
+        if let Some(room) = rooms.get_mut(code) {
+            room.members.retain(|(mid, _)| *mid != id);
+            for (_, tx) in room.members.iter() {
+                let _ = tx.try_send(r#"{"peer":"left"}"#.to_string());
             }
-            if members.is_empty() {
+            if room.members.is_empty() {
                 rooms.remove(code);
             }
         }
@@ -273,7 +341,9 @@ pub async fn ws_handler(
     } else {
         return crate::error::AppError::Unauthorized.into_response();
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, cred))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, cred))
 }
 
 async fn handle_socket(
@@ -412,22 +482,45 @@ pub struct PairFrame {
 
 /// `GET /pair?code=...` — join an ephemeral 2-party pairing room (no account).
 /// The relay is a blind mailbox: it matches two parties by `code` and forwards
-/// their opaque frames. Trust comes from the QR seed / PAKE code, not the relay.
+/// their opaque frames. Trust comes from the PAKE code, not the relay. Being
+/// unauthenticated, the socket is bounded every way (M5): message size, frame
+/// rate ([`FrameLimiter`]), queue depth, lifetime ([`PAIR_ROOM_TTL`]) and
+/// sockets per client IP ([`PAIR_SOCKETS_PER_IP`]).
 pub async fn ws_pair_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Query(auth): Query<PairAuth>,
+    headers: axum::http::HeaderMap,
+    peer: Result<
+        axum::extract::ConnectInfo<std::net::SocketAddr>,
+        axum::extract::rejection::ExtensionRejection,
+    >,
 ) -> Response {
     // Bound the code length so a client can't allocate an arbitrary room key.
     if auth.code.is_empty() || auth.code.len() > 128 {
         return crate::error::AppError::BadRequest("invalid pairing code".into()).into_response();
     }
-    ws.on_upgrade(move |socket| handle_pair_socket(socket, state, auth.code))
+    let ip = crate::security::client_ip(
+        &headers,
+        peer.ok().map(|c| c.0),
+        state.config.trusted_proxy_header.as_deref(),
+    );
+    if !state.hub.take_pair_slot(&ip).await {
+        tracing::warn!(%ip, "pairing socket limit per client reached");
+        return crate::error::AppError::BadRequest("too many pairing connections".into())
+            .into_response();
+    }
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| async move {
+            handle_pair_socket(socket, state.clone(), auth.code).await;
+            state.hub.release_pair_slot(&ip).await;
+        })
 }
 
 async fn handle_pair_socket(socket: WebSocket, state: AppState, code: String) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let (tx, mut rx) = mpsc::channel::<String>(PAIR_QUEUE_FRAMES);
 
     let Some(member_id) = state.hub.join_room(&code, tx).await else {
         // Room full: tell the client and close.
@@ -449,6 +542,7 @@ async fn handle_pair_socket(socket: WebSocket, state: AppState, code: String) {
     let hub = state.hub.clone();
     let room = code.clone();
     let mut recv_task = tokio::spawn(async move {
+        let mut limiter = FrameLimiter::new();
         while let Some(Ok(msg)) = stream.next().await {
             let Message::Text(text) = msg else {
                 if matches!(msg, Message::Close(_)) {
@@ -456,6 +550,10 @@ async fn handle_pair_socket(socket: WebSocket, state: AppState, code: String) {
                 }
                 continue;
             };
+            if !limiter.allow() {
+                tracing::debug!("pairing frame rate limit exceeded; dropping frame");
+                continue;
+            }
             let frame: PairFrame = match serde_json::from_str(&text) {
                 Ok(f) => f,
                 Err(e) => {
@@ -468,9 +566,16 @@ async fn handle_pair_socket(socket: WebSocket, state: AppState, code: String) {
         }
     });
 
+    // The whole socket lives at most PAIR_ROOM_TTL: a pairing takes seconds.
+    let lifetime = tokio::time::sleep(PAIR_ROOM_TTL);
     tokio::select! {
         _ = &mut send_task => recv_task.abort(),
         _ = &mut recv_task => send_task.abort(),
+        _ = lifetime => {
+            tracing::info!("pairing socket reached its lifetime; closing");
+            send_task.abort();
+            recv_task.abort();
+        }
     }
     state.hub.leave_room(&code, member_id).await;
     tracing::info!("pairing peer left");
@@ -484,8 +589,8 @@ mod tests {
     #[tokio::test]
     async fn pairing_room_relays_between_two_members_and_rejects_third() {
         let hub = Hub::new();
-        let (txa, mut rxa) = mpsc::unbounded_channel();
-        let (txb, mut rxb) = mpsc::unbounded_channel();
+        let (txa, mut rxa) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        let (txb, mut rxb) = mpsc::channel(PAIR_QUEUE_FRAMES);
 
         let a = hub.join_room("code1", txa).await.unwrap();
         let b = hub.join_room("code1", txb).await.unwrap();
@@ -500,12 +605,145 @@ mod tests {
         assert_eq!(rxa.recv().await.unwrap(), "hi");
 
         // A third party can't join a full room.
-        let (txc, _rxc) = mpsc::unbounded_channel();
+        let (txc, _rxc) = mpsc::channel(PAIR_QUEUE_FRAMES);
         assert!(hub.join_room("code1", txc).await.is_none());
 
         // Leaving notifies the remaining peer.
         hub.leave_room("code1", a).await;
         assert_eq!(rxb.recv().await.unwrap(), r#"{"peer":"left"}"#);
+    }
+
+    /// M5: a pairing room expires after `PAIR_ROOM_TTL`: a squatter who joined a
+    /// code is gone by then and the legitimate pair can use it; a full room is
+    /// refused only while it is fresh.
+    #[tokio::test]
+    async fn pairing_rooms_expire_after_their_ttl() {
+        let hub = Hub::new();
+        let t0 = Instant::now();
+        let (txa, _rxa) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        let (txb, _rxb) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        assert!(hub.join_room_at("777", txa, t0).await.is_some());
+        assert!(hub.join_room_at("777", txb, t0).await.is_some());
+        let (txc, _rxc) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        assert!(
+            hub.join_room_at("777", txc, t0 + Duration::from_secs(1))
+                .await
+                .is_none(),
+            "full while fresh"
+        );
+        let (txd, _rxd) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        assert!(
+            hub.join_room_at("777", txd, t0 + PAIR_ROOM_TTL + Duration::from_secs(1))
+                .await
+                .is_some(),
+            "a fresh room after the TTL"
+        );
+    }
+
+    /// M5: a member that never reads cannot grow the server's memory: its queue
+    /// is bounded and further frames are dropped, while the relay keeps serving.
+    #[tokio::test]
+    async fn pairing_member_queue_is_bounded() {
+        let hub = Hub::new();
+        let (txa, _rxa) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        let (txb, mut rxb) = mpsc::channel(PAIR_QUEUE_FRAMES);
+        let a = hub.join_room("c", txa).await.unwrap();
+        let _b = hub.join_room("c", txb).await.unwrap();
+        assert_eq!(rxb.recv().await.unwrap(), r#"{"peer":"joined"}"#);
+        for i in 0..(PAIR_QUEUE_FRAMES * 4) {
+            hub.relay_room("c", a, format!("f{i}")).await; // never awaits a slow reader
+        }
+        let mut got = 0;
+        while rxb.try_recv().is_ok() {
+            got += 1;
+        }
+        assert!(
+            got <= PAIR_QUEUE_FRAMES,
+            "at most the bound is queued: {got}"
+        );
+        assert!(got >= PAIR_QUEUE_FRAMES - 1);
+    }
+
+    /// M5: one client IP may hold at most `PAIR_SOCKETS_PER_IP` pairing sockets.
+    #[tokio::test]
+    async fn pairing_sockets_are_capped_per_ip() {
+        let hub = Hub::new();
+        for _ in 0..PAIR_SOCKETS_PER_IP {
+            assert!(hub.take_pair_slot("203.0.113.9").await);
+        }
+        assert!(!hub.take_pair_slot("203.0.113.9").await, "the cap");
+        assert!(
+            hub.take_pair_slot("203.0.113.10").await,
+            "another IP is unaffected"
+        );
+        hub.release_pair_slot("203.0.113.9").await;
+        assert!(
+            hub.take_pair_slot("203.0.113.9").await,
+            "a released slot is reusable"
+        );
+    }
+
+    /// RUSTSEC-2026-0650 / -0649 (serde_json < 1.0.157): a `Value` map whose key is
+    /// serde_json's private `RawValue` marker re-parsed its string with a fresh
+    /// depth budget, so nesting such layers overflowed the stack. Both signaling
+    /// frames parse an attacker-chosen `payload: Value` (the pairing one with no
+    /// account), so a frame nested far past the 128-level limit must be *refused*
+    /// (an error), never crash. Runs on a small stack so a regression aborts loudly
+    /// instead of passing by luck on an 8 MiB main-thread stack.
+    #[test]
+    fn deeply_nested_raw_value_frames_are_refused_not_crashing() {
+        // 120 plain levels inside each of 8 RawValue re-parse layers: 960 levels.
+        let mut inner = format!("{}1{}", "[".repeat(120), "]".repeat(120));
+        for _ in 0..8 {
+            let escaped = serde_json::to_string(&inner).unwrap();
+            inner = format!("{{\"$serde_json::private::RawValue\":{escaped}}}");
+        }
+        let pair = format!("{{\"payload\":{inner}}}");
+        let relay = format!("{{\"to\":\"h:1\",\"payload\":{inner}}}");
+        assert!(
+            pair.len() < WS_MAX_MESSAGE_BYTES,
+            "fits under the message cap"
+        );
+        let outcome = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let a = serde_json::from_str::<PairFrame>(&pair).is_err();
+                let b = serde_json::from_str::<RelayFrame>(&relay).is_err();
+                (a, b)
+            })
+            .unwrap()
+            .join()
+            .expect("the parser must not overflow the stack");
+        assert_eq!(outcome, (true, true), "over-deep frames are rejected");
+    }
+
+    /// The WebSocket message cap is small enough that a maximal frame is parsed
+    /// well within the depth limit's stack budget, and large enough for the biggest
+    /// legitimate frame (an SDP offer with candidates; a pairing Hello with an
+    /// ML-KEM-1024 encapsulation key as hex).
+    #[test]
+    fn ws_message_cap_fits_legitimate_frames() {
+        // A pairing Hello with an ML-KEM-1024 encapsulation key (1568 bytes) and
+        // a SPAKE2 message, both hex, plus a name and version list.
+        let pairing_hello = serde_json::json!({
+            "payload": {
+                "pk": "ab".repeat(32),
+                "name": "x".repeat(64),
+                "m": "cd".repeat(33),
+                "ek": "ef".repeat(1568),
+                "v": 3,
+                "vs": [2, 3],
+            }
+        })
+        .to_string();
+        assert!(pairing_hello.len() < WS_MAX_MESSAGE_BYTES / 4);
+        // An SDP offer of a few KiB with a dozen candidates, relayed as a frame.
+        let offer = serde_json::json!({
+            "to": "h:1:abcdef",
+            "payload": { "type": "offer", "data": "v=0\r\n".repeat(600) }
+        })
+        .to_string();
+        assert!(offer.len() < WS_MAX_MESSAGE_BYTES);
     }
 
     #[tokio::test]

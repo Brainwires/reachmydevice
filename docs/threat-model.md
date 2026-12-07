@@ -37,21 +37,41 @@ trust boundaries, the guarantees the design provides, and residual risks.
 
 ### A2. Malicious/compromised rendezvous server
 - **Goal:** impersonate a host to a viewer (MITM), or read content.
-- **Mitigation:** content is E2EE (A1), so the server cannot read it. **The host now
-  proves its identity, bound to the session's DTLS fingerprint**, in its `HelloAck`
-  (an ed25519 signature over `"rmd-access-proof-v2" || host_pubkey || 0x00 ||
-  dtls_fingerprint`). A valid proof is **necessary but not sufficient**: the viewer
-  additionally requires the proven identity to match **both** the device the user
-  selected *and the key pinned for it* (`known_peers`) — a valid self-proof over the
-  relay's *own* key is rejected because it doesn't match the pinned key. So a server
-  that lies about the host's key is defeated (SAS/pin mismatch), and a full-DTLS-MITM
-  relay is defeated on any **reconnect** (its own key ≠ the pinned key). A changed key
-  is refused (`known_peers::trust_on_first_use`).
+- **Mitigation:** content is E2EE (A1), so the server cannot read it. **The host proves
+  its identity, bound to the session's DTLS certificates**, on every `HelloAck` it sends
+  (an ed25519 signature, format v3: `"rmd-access-proof-v3" || alg || role || host_pubkey ||
+  0x00 || binding`, where `binding` hashes **both** endpoints' certificate fingerprints;
+  each verifier takes the peer's fingerprint from the certificate its own DTLS handshake
+  verified, never from signaling — `rmd_protocol::proof`). A valid proof is **necessary
+  but not sufficient**: the viewer additionally requires the proven identity to match
+  **both** the device the user selected *and the key pinned for it* (`known_peers`) — a
+  valid self-proof over the relay's *own* key is rejected because it doesn't match the
+  pinned key — and an identified viewer **refuses a host that presents no proof** (a
+  stripped or impersonated host), before it discloses the connection password or sends a
+  clipboard change. So a server that lies about the host's key is defeated (SAS/pin
+  mismatch), and a full-DTLS-MITM relay is defeated on any **reconnect** (its own key ≠
+  the pinned key). A changed key is refused (`known_peers::trust_on_first_use`).
+- **Browser viewer:** the web viewer verifies the host proof too (`rmd_protocol::proof`,
+  the same code the native viewer runs, compiled to WASM): the session binding is computed
+  from the `a=fingerprint` of its own answer and of the host's offer — authentic in a
+  browser, whose DTLS stack refuses a peer certificate that does not match the offer's
+  fingerprint — and the proven key must match the device the user selected and the key
+  pinned for it in `localStorage` (`rmd_hostkey_<device_id>`), pinned on first use. A
+  missing, invalid or changed key ends the session ("UNVERIFIED HOST — refusing") with no
+  automatic reconnect. The browser has no device identity, so it sends no viewer proof and
+  shows no SAS: a first-use pin is labelled as such in the status bar, and the pin is per
+  browser profile (a new browser or a cleared profile is a new first use). The connection
+  password — remembered per tab or typed — is sent only after the host's signed
+  `password_required` ack has verified, never in the first `Hello`.
 - **Residual:** a server that performs a *full* DTLS MITM (its own cert on both legs)
-  can present a self-consistent proof over its own key/fingerprint; only the **SAS /
-  QR out-of-band check** catches that on the very first pairing (the SAS reflects the
-  actually-negotiated endpoints, so it differs under MITM). The new QR/PAKE pairing
-  path removes this window entirely for enrolled devices.
+  can present a self-consistent proof over its own key/fingerprint; the pin check refuses
+  it on every later connection, and only the **SAS out-of-band check** (native viewer) or
+  the PAKE pairing path catches it on the very first one (the SAS reflects the
+  actually-negotiated endpoints, so it differs under MITM). The browser viewer's first use
+  has no SAS, so its first contact is trust-on-first-use. The **PAKE pairing path** closes
+  the first-contact window for devices paired on both sides — `rmdd pair <code>` on the
+  host authorizes the viewer and the viewer pins the host's key from the same exchange —
+  because the pairing key, not the registry, is then the trust anchor.
 
 ### A3. Credential theft / brute force against the rendezvous
 - **Mitigation:** passwords hashed with **Argon2id** (explicitly pinned params:
@@ -72,41 +92,82 @@ trust boundaries, the guarantees the design provides, and residual risks.
   ACTIVE ★`; tray state in the UI).
 - **Unattended-access gate (implemented, channel-bound):** a host with
   `require_authorization` accepts a session only from a viewer whose `Hello` carries a
-  valid **access proof** — an ed25519 signature over
-  `"rmd-access-proof-v2" || public_key || 0x00 || dtls_fingerprint` — *and* whose
-  derived `device_id` is in the host's `authorized_keys` list. The signature proves the
-  viewer holds the private key for the claimed identity (not a spoofable id claim), and
-  the **DTLS-fingerprint binding ties the proof to this exact session**: a malicious
-  rendezvous that MITMs the DTLS must present its own certificate to the host, so the
-  fingerprint the host verifies no longer matches the one the viewer signed, and the
-  proof is rejected (see `host::tests::authorize_accepts_bound_proof_and_rejects_mitm`).
-  Enabled by placing device_ids in `~/.config/rmd/authorized_keys` (or
-  `RMD_AUTHORIZED_KEYS`), or with `RMD_REQUIRE_AUTH=1`.
+  valid **access proof** — the same v3 format as the host's, role *viewer*, bound to both
+  DTLS certificates — *and* whose derived `device_id` is in the host's `authorized_keys`
+  list. The signature proves the viewer holds the private key for the claimed identity
+  (not a spoofable id claim), and the **binding over both certificates ties the proof to
+  this exact session**: a malicious rendezvous that MITMs the DTLS must present its own
+  certificate to the host, and a proof harvested by one host of the account cannot be
+  presented to another (`host::tests::authorize_accepts_bound_proof_and_rejects_mitm`,
+  `authorize_rejects_a_proof_made_towards_another_host`). Nothing — no video, audio,
+  clipboard or file frame — leaves the host for a peer that is not authorized, and a
+  rejected, silent or `Hello`-spamming peer is dropped. The connection password is
+  throttled host-wide (10 failures → 30 s, doubling to an hour) and must be 8+
+  characters. Enabled by `rmdd pair <code>` (which fills `~/.config/rmd/authorized_keys`),
+  by editing that file (or `RMD_AUTHORIZED_KEYS`), or with `RMD_REQUIRE_AUTH=1`.
+- **System mode (Linux) and `RMD_SESSION_LOCK=1`:** an authorized remote session also
+  **unlocks the physical console** (`loginctl unlock-session`). The host's connection
+  password and allow-list are then equivalent to the console login — choose them as such,
+  and prefer the allow-list (pairing) over a password alone on such hosts. The broker
+  accepts a capture agent only from root, the greeter accounts, or the owner of the active
+  seat0 session, so another local account cannot substitute the screen source.
 
 ### A5. Stolen device / extracted identity key
 - **Mitigation:** the identity private key is stored `0600` in the user config dir.
   Revoking a device (delete via the console / API) invalidates its tokens server-side.
-- **Residual:** no at-rest passphrase encryption of the key in v1 (OS disk encryption is
-  the assumed control). Passphrase-wrapping the key is a hardening item.
+- **Residual:** the key is encrypted at rest (Argon2id + XChaCha20-Poly1305) under a
+  passphrase from the OS keyring by default, or `RMD_KEY_PASSPHRASE` / `key.env`; a
+  headless host without any keyring falls back to a plaintext `0600` file with a loud
+  warning, where OS disk encryption is the control. There is no key rotation path (the
+  `device_id` derives from the key, so rotation means re-registering and re-pairing).
+  Hardware-backed keys (item 2 below) remain the strongest answer.
 
 ### A6. Malicious peer content (a compromised host or viewer)
-- **Mitigation:** input injection is gated (view-only mode; unattended gating). File
-  transfers are written to a user-chosen location; clipboard sync is loop-guarded.
+- **Mitigation:** input injection is gated (view-only mode; unattended gating). An
+  incoming file is a **request** the viewer accepts or declines before anything is
+  written (the headless host, whose peer is an authorized operator, auto-accepts); files
+  are capped in size (4 GiB), may not run past their declared size, never overwrite an
+  existing file, and hostile names (control / reserved characters, device names) are
+  refused. Clipboard sync is loop-guarded and only runs once the peer is authorized /
+  verified. The native viewer's H.264 decoder (OpenH264, C) is fed only what RMD's encoder
+  produces: SVC/MVC NAL units are dropped and a changed SPS recreates the decoder.
 - **Residual:** a trusted-but-compromised peer can do what a legitimate peer can — this
   is inherent to remote control; scope trust accordingly.
 
+### A7. Denial of service against the rendezvous and the relay
+- **Goal:** take signaling or pairing down, or exhaust the VPS.
+- **Mitigation:** a per-IP rate limiter in front of every API and socket route; Argon2
+  (login *and* registration) under a concurrency gate on the blocking pool; WebSocket
+  messages capped at 64 KiB on `/ws` and `/pair`; the unauthenticated pairing mailbox has
+  a frame-rate limit, bounded per-member queues, a 120 s room / socket lifetime, at most
+  8 sockets per client IP and a six-digit channel space; coturn runs with peer deny lists,
+  `--unauthorized-ratelimit` and per-user / total / bandwidth quotas; a host drops a peer
+  that stays unauthorized. The static web app is served outside the rate budget.
+- **Residual:** volumetric floods are upstream of any of this. The per-username login
+  lockout (up to an hour after repeated failures) can be triggered by anyone who knows a
+  username, locking its owner out — a deliberate trade against credential stuffing;
+  passkey login is unaffected by a password lockout only when the account uses it.
+  **Registration posture:** the self-hosted default is closed registration
+  (`RMD_RZ_OPEN_REGISTRATION=false`); the hosted instance **reachmy.dev runs open
+  registration**, so every signed-up user can mint TURN credentials — which is why the
+  coturn hardening above is required there, not optional.
+
 ## Cryptography summary
-- **Transport:** DTLS 1.2+ with SRTP (media) and SCTP-over-DTLS (data channel) —
-  keys negotiated per session, never shared with relays.
+- **Transport:** DTLS 1.3 by default (rtci; 1.2 accepted from older peers) with SRTP
+  (media) and SCTP-over-DTLS (data channel) — keys negotiated per session, never shared
+  with relays.
 - **Pairing:** SPAKE2 (Ed25519) + ML-KEM-1024, HKDF-SHA256 over both secrets and the
   transcript (protocol v3; v2 with ML-KEM-768 against a 0.9.x device; see
   "Post-quantum"). **TLS (clients):** X25519MLKEM768
   first, then SecP384r1MLKEM1024 (no share), X25519 / P-256 / P-384.
 - **Passwords:** Argon2id, pinned 64 MiB/t=3/p=1 (PHC). **Tokens:** random 256-bit,
   stored as SHA-256.
-- **Device identity:** ed25519, encrypted at rest (Argon2id + XChaCha20-Poly1305) when
-  a passphrase is set. **SAS:** SHA-256 over the sorted key pair → 6 digits. **Identity
-  proofs** (both directions) are ed25519 signatures bound to the session DTLS fingerprint.
+- **Device identity:** ed25519, encrypted at rest (Argon2id + XChaCha20-Poly1305) under
+  the OS-keyring passphrase by default. **SAS:** SHA-256 over the sorted key pair → 6
+  digits. **Identity proofs** (both directions) are ed25519 signatures, format v3 with an
+  on-wire algorithm tag (`ProofAlg`), bound to both endpoints' DTLS certificate
+  fingerprints (`rmd_protocol::proof`); the tag is the hook for a post-quantum signature
+  later without a flag day.
 
 ## Post-quantum
 
@@ -144,9 +205,6 @@ session, so they are out of this section's reach.
   and they pair as v2 (ML-KEM-768, still post-quantum). `known_peers` records the KEM
   (`kem=ML-KEM-768` / `kem=ML-KEM-1024`) and the viewer's device list shows it, so a
   v2 pairing between two current devices is visible; pair again to get v3.
-- **QR seed-transfer.** The trust root is a 256-bit secret carried in the QR pixels,
-  a symmetric value: a quantum computer gains at most Grover's square root (128-bit
-  security). Post-quantum already; unchanged.
 - **TLS from the apps.** Every TLS connection the host and the native viewer open
   (rendezvous signaling `wss://`, the pairing mailbox, the account API) offers the
   hybrid group **X25519MLKEM768** first (`crates/session/src/tls.rs`, the WebRTC
@@ -191,15 +249,22 @@ session, so they are out of this section's reach.
   registration) on a maintained VPS.
 
 ## Open hardening items (tracked)
-1. QR/PAKE direct-pairing path (removes the A2 first-connect window and server-side
-   credentials entirely for enrolled devices).
+1. An out-of-band check (SAS) for the browser viewer's first contact; today it is
+   trust-on-first-use with the pin shown as such.
 2. Hardware-backed identity keys (TPM / Apple Secure Enclave) — non-exportable, the
    strongest answer to A5.
-3. Optional per-host password / TOTP MFA as a second factor.
+3. TOTP MFA for the account as a second factor (the per-host connection password exists).
+4. Post-quantum identity proofs (ML-DSA) behind the `ProofAlg` tag; a signed successor-key
+   statement for identity rotation first.
+5. The per-username lockout keyed on (username, client IP) with a slower global limit (A7).
 
 *(Resolved:
- — A4 unattended-access proof bound to the session DTLS fingerprint;
- — A2 host identity proof bound to DTLS on the interactive path, with TOFU pinning the
-   proven key;
+ — A4 unattended-access proof bound to both DTLS certificates (v3), unauthorized peers
+   dropped, host-global password throttle;
+ — A2 host identity proof on every ack, bound to both DTLS certificates, verified by the
+   native and the browser viewer, with a missing proof refused and the key pinned;
+ — A2 PAKE pairing on both sides (`rmdd pair`), the pairing key as the trust anchor;
+ — A6 file-transfer consent, size cap, no overwrite;
  — A5 identity key encrypted at rest (Argon2id + XChaCha20-Poly1305) + zeroized + Windows ACL;
- — A3 registration closed by default, Argon2id params pinned, per-username login lockout.)*
+ — A3 registration closed by default, Argon2id params pinned (login and registration
+   gated), per-username login lockout.)*

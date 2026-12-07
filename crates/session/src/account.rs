@@ -140,6 +140,26 @@ impl AccountClient {
         Ok(resp.into_json::<IceConfig>()?.ice_servers)
     }
 
+    /// Mint a one-time WebSocket ticket (`GET /api/ws-ticket`, bearer-authenticated)
+    /// so the signaling connection can be opened with `?ticket=` and the long-lived
+    /// device token never rides in a URL (proxy / CDN access logs, request spans;
+    /// L1). Single use, short-lived: mint one per connection attempt.
+    pub fn ws_ticket(&self, token: &str) -> anyhow::Result<String> {
+        #[derive(Deserialize)]
+        struct Resp {
+            ticket: String,
+        }
+        let url = format!("{}/api/ws-ticket", self.base);
+        let resp = run(self
+            .agent
+            .get(&url)
+            .set("Authorization", &bearer_auth(token))
+            .call())?;
+        let t = resp.into_json::<Resp>()?.ticket;
+        anyhow::ensure!(!t.is_empty(), "empty ws ticket");
+        Ok(t)
+    }
+
     /// Re-mint this device's signaling bearer token by proving possession of its
     /// identity key (`POST /api/token/refresh`) — no account password. Lets a
     /// long-running host recover on its own when its token expires or is rotated

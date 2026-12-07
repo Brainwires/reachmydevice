@@ -99,9 +99,12 @@ Local dry run (build, no upload): `RMD_NO_UPLOAD=1 deploy/release/build-macos.sh
 curl -fsSL https://raw.githubusercontent.com/Brainwires/reachmydevice/main/deploy/release/install.sh | sh
 ```
 
-Detects OS/arch, downloads the matching signed tarball, verifies it (minisign if
-installed, else SHA-256), and installs to `~/.local/bin`. Windows and non-arm64
-macOS / non-x86_64 Linux fall back to printed build-from-source instructions.
+Detects OS/arch, downloads the matching signed tarball, verifies its minisign
+signature (a verifier — `minisign` or `rsign2` — is required; the trusted comment
+must name the tarball), refuses downgrades, and installs to `~/.local/bin`.
+Prebuilt platforms: macOS x86_64 / arm64, Linux x86_64 / arm64. Windows falls back
+to printed build-from-source instructions. `deploy/release/check-release.sh <tag>`
+verifies a release has every platform's assets before it is announced.
 
 ## Signing & verification
 

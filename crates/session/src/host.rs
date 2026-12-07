@@ -17,8 +17,7 @@ use rmd_input as input;
 use rmd_protocol as proto;
 use rmd_protocol::pb::envelope::Payload;
 use rmd_transport::{
-    IceServer, SignalMsg, Transport, TransportConfig, TransportEvent, TransportRole,
-    TransportSender,
+    IceServer, Transport, TransportConfig, TransportEvent, TransportRole, TransportSender,
 };
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -145,20 +144,31 @@ struct AccessControl {
 }
 
 impl AccessControl {
-    /// Decide whether a `Hello` is authorized. `binding` is the DTLS fingerprint
-    /// of the actual session (from the viewer's answer), which the proof must be
-    /// signed over — defeating proof-replay by a malicious relay. Returns `Ok`
-    /// to accept, or an error whose message is the rejection reason.
-    fn authorize(&self, hello: &proto::Hello, binding: &[u8]) -> Result<(), String> {
+    /// Decide whether a `Hello` is authorized. `binding` is the channel binding of
+    /// the actual DTLS session ([`crate::identity::session_binding`] over the
+    /// viewer's verified certificate fingerprint and our own, as the transport
+    /// reported them on `Connected`), which the proof must be signed over —
+    /// defeating proof replay by a malicious relay or a harvesting host. `None`
+    /// (no session) rejects. Returns `Ok` to accept, or an error whose message is
+    /// the rejection reason.
+    fn authorize(&self, hello: &proto::Hello, binding: Option<&[u8; 32]>) -> Result<(), String> {
         if !self.require {
             return Ok(());
         }
         if hello.public_key.is_empty() || hello.signature.is_empty() {
             return Err("authorization required but viewer sent no identity proof".into());
         }
-        let device_id =
-            crate::identity::verify_access_proof(&hello.public_key, &hello.signature, binding)
-                .map_err(|e| format!("identity proof rejected: {e}"))?;
+        let Some(binding) = binding else {
+            return Err("no DTLS session binding for this Hello".into());
+        };
+        let device_id = crate::identity::verify_access_proof(
+            &hello.public_key,
+            &hello.signature,
+            hello.proof_alg,
+            crate::identity::ProofRole::Viewer,
+            binding,
+        )
+        .map_err(|e| format!("identity proof rejected: {e}"))?;
         if self.authorized.contains(&device_id) {
             Ok(())
         } else {
@@ -295,21 +305,36 @@ where
     let mut injector = build_injector(video.monitor_rect());
 
     // Clipboard sync: forward local clipboard changes to the viewer and apply
-    // the viewer's. Sends before a viewer connects are dropped by the transport.
+    // the viewer's. Nothing leaves for a peer that is merely DTLS-connected: like
+    // the video and audio paths, the send is gated on `authorized` (H4), so a
+    // peer that never sends an acceptable Hello sees no clipboard change.
     let clipboard = {
         let sender = transport.sender();
-        ClipboardSync::spawn(move |env| sender.send_data(Bytes::from(proto::encode(&env))))
+        ClipboardSync::spawn(gate_on(authorized.clone(), move |env| {
+            sender.send_data(Bytes::from(proto::encode(&env)))
+        }))
     };
 
     // File transfer (receive side; files land in the download dir). Events are
-    // logged since the host is headless.
+    // logged since the host is headless. Outbound frames (acks) are gated the
+    // same way.
     let (file_ev_tx, file_ev_rx) = mpsc::channel();
     let mut files = {
         let sender = transport.sender();
-        let out = Arc::new(move |env: proto::Envelope| {
+        let out = Arc::new(gate_on(authorized.clone(), move |env: proto::Envelope| {
             sender.send_data(Bytes::from(proto::encode(&env)))
-        });
-        FileTransfers::new(out, file_ev_tx, FileTransferConfig::default())
+        }));
+        // The host's peer is an authorized operator, so offers are taken without
+        // a prompt (the host is headless); the size cap and no-overwrite rules
+        // still apply.
+        FileTransfers::new(
+            out,
+            file_ev_tx,
+            FileTransferConfig {
+                auto_accept: true,
+                ..Default::default()
+            },
+        )
     };
 
     // Optional audio capture (default off, and only in builds compiled with the
@@ -349,12 +374,16 @@ where
     tracing::info!(device = %cfg.device_name, "host ready; waiting for a viewer to connect");
     on_status(HostStatus::Waiting);
 
-    // The viewer's DTLS fingerprint (from its answer), used to bind its access
-    // proof to this session.
-    let mut remote_fingerprint: Option<String> = None;
-    // Our own DTLS fingerprint, from the offer we emit — the value the host signs
-    // into its identity proof so the viewer can authenticate this endpoint.
-    let mut local_fingerprint: Option<String> = None;
+    // The channel binding of the current DTLS session: a hash over the viewer's
+    // certificate fingerprint (the certificate our DTLS handshake verified) and
+    // our own, both from the transport's `Connected` event — never from the
+    // viewer's SDP, which a relay rewrites at will (H3). The viewer's access
+    // proof must be signed over it, and our identity proof is. `None` between
+    // sessions.
+    let mut binding: Option<[u8; 32]> = None;
+    // The viewer's certificate fingerprint, for the log lines of rejected
+    // password attempts (so an operator can tell the peers apart).
+    let mut peer_fingerprint: Option<String> = None;
     // Tracks the authorized-state edge so we surface "session active" only once,
     // when the viewer actually becomes authorized (not merely DTLS-connected).
     let mut was_authorized = false;
@@ -367,15 +396,19 @@ where
     // viewer's UI — a modified viewer must not be able to bypass it. Reset per
     // connection so a new session always starts with input enabled.
     let mut view_only = false;
+    // When the current peer connected without being authorized yet, and how many
+    // Hellos it has sent that were not accepted. A peer that stays unauthorized
+    // past `AUTH_TIMEOUT`, sends more than `MAX_HELLOS_PER_CONNECTION` unaccepted
+    // Hellos, or is rejected outright is dropped: the transport rebuilds with a
+    // fresh offer, which tears the peer connection down (H4). Otherwise the
+    // rendezvous operator or any same-account device could hold an
+    // unauthenticated DTLS session open indefinitely.
+    let mut unauthorized_since: Option<Instant> = None;
+    let mut unaccepted_hellos: u32 = 0;
 
     // Control / event loop: forward peer signaling in, react to transport events.
     loop {
         while let Some(msg) = signal.try_recv() {
-            if let SignalMsg::Answer(json) = &msg {
-                if let Some(fp) = crate::identity::fingerprint_from_session_json(json) {
-                    remote_fingerprint = Some(fp);
-                }
-            }
             transport.feed_signal(msg);
         }
         // A different viewer device just took over. Tear down the current peer
@@ -396,29 +429,49 @@ where
         while let Ok(ev) = file_ev_rx.try_recv() {
             log_file_event(ev);
         }
+        // Drop a peer that has been connected without authorization for too long.
+        if let Some(since) = unauthorized_since
+            && !authorized.load(Ordering::Relaxed)
+            && since.elapsed() >= AUTH_TIMEOUT
+        {
+            tracing::warn!(
+                secs = AUTH_TIMEOUT.as_secs(),
+                "peer connected but not authorized within the limit; dropping it"
+            );
+            unauthorized_since = None;
+            transport.request_ice_restart();
+        }
         // Block briefly on transport events so the loop isn't a busy-spin.
         let Some(ev) = transport.recv_event_timeout(Duration::from_millis(4)) else {
             continue;
         };
         match ev {
             TransportEvent::LocalSignal(msg) => {
-                if let SignalMsg::Offer(json) = &msg {
-                    if let Some(fp) = crate::identity::fingerprint_from_session_json(json) {
-                        local_fingerprint = Some(fp);
-                    }
-                }
                 if let Err(e) = signal.send(&msg) {
                     tracing::warn!(error=%e, "failed to send local signaling");
                 }
             }
-            TransportEvent::Connected => {
+            TransportEvent::Connected {
+                local_fingerprint,
+                remote_fingerprint,
+            } => {
                 // DTLS is up, but the viewer is NOT trusted yet — it must send a
                 // Hello we accept. Until then no capture, no video, no input.
                 connected.store(true, Ordering::Relaxed);
                 authorized.store(false, Ordering::Relaxed);
                 was_authorized = false;
                 view_only = false;
-                tracing::info!("viewer connected (DTLS); awaiting authorization");
+                binding = Some(crate::identity::session_binding(
+                    &remote_fingerprint,
+                    &local_fingerprint,
+                ));
+                peer_fingerprint = Some(remote_fingerprint.clone());
+                unauthorized_since = Some(Instant::now());
+                unaccepted_hellos = 0;
+                tracing::info!(
+                    viewer_fingerprint = %remote_fingerprint,
+                    "viewer connected (DTLS); awaiting authorization"
+                );
             }
             TransportEvent::Disconnected => {
                 tracing::warn!("remote session ended");
@@ -426,6 +479,10 @@ where
                 authorized.store(false, Ordering::Relaxed);
                 was_authorized = false;
                 view_only = false;
+                binding = None;
+                peer_fingerprint = None;
+                unauthorized_since = None;
+                unaccepted_hellos = 0;
                 // Release any keys/buttons the viewer left held, so nothing leaks
                 // stuck into the host (or the next session) after disconnect.
                 if let Some(inj) = injector.as_deref_mut() {
@@ -439,18 +496,21 @@ where
                 on_status(HostStatus::Ended);
             }
             TransportEvent::Data(bytes) => {
-                handle_control(
+                let send = |env: proto::Envelope| {
+                    transport.send_data(Bytes::from(proto::encode(&env)));
+                };
+                let outcome = handle_control(
                     &bytes,
-                    &transport,
+                    &send,
                     &mut injector,
                     &clipboard,
                     &mut files,
                     video.as_mut(),
                     &access,
                     &authorized,
-                    remote_fingerprint.as_deref().unwrap_or_default().as_bytes(),
+                    binding.as_ref(),
+                    peer_fingerprint.as_deref().unwrap_or("-"),
                     cfg.identity.as_deref(),
-                    local_fingerprint.as_deref().unwrap_or_default().as_bytes(),
                     &cfg.device_name,
                     to_proto_codec(cfg.video_codec),
                     cfg.connect_password.as_deref(),
@@ -458,6 +518,25 @@ where
                     &zoom,
                     &mut view_only,
                 );
+                let drop_peer = match outcome {
+                    ControlOutcome::Accepted => {
+                        unauthorized_since = None;
+                        unaccepted_hellos = 0;
+                        false
+                    }
+                    ControlOutcome::Rejected => true,
+                    ControlOutcome::PasswordPending => {
+                        unaccepted_hellos = unaccepted_hellos.saturating_add(1);
+                        unaccepted_hellos > MAX_HELLOS_PER_CONNECTION
+                    }
+                    ControlOutcome::Other => false,
+                };
+                if drop_peer {
+                    tracing::warn!("dropping the unauthorized peer (rebuilding the session)");
+                    authorized.store(false, Ordering::Relaxed);
+                    unauthorized_since = None;
+                    transport.request_ice_restart();
+                }
                 // The viewer just became authorized (accepted Hello) — surface the
                 // active session once, and start streaming.
                 if authorized.load(Ordering::Relaxed) && !was_authorized {
@@ -998,8 +1077,46 @@ fn spawn_encode_thread(
     Ok(())
 }
 
-/// Handle one control-channel message from the viewer.
-#[allow(clippy::too_many_arguments)]
+/// Wrap a host → viewer sender so it sends only while the peer is authorized.
+/// Used for every host-originated data (clipboard, file-transfer frames): the
+/// authorization gate on inbound messages alone would still let the host *push*
+/// to a peer that merely completed DTLS (H4).
+fn gate_on<F>(authorized: Arc<AtomicBool>, send: F) -> impl Fn(proto::Envelope) + Send + Sync
+where
+    F: Fn(proto::Envelope) + Send + Sync,
+{
+    move |env| {
+        if authorized.load(Ordering::Relaxed) {
+            send(env)
+        } else {
+            tracing::debug!("not sending to an unauthorized peer");
+        }
+    }
+}
+
+/// How long a peer may stay DTLS-connected without an accepted `Hello` before
+/// the host drops it. Long enough for a person to type the connection password
+/// (the viewer prompts after the first ack).
+const AUTH_TIMEOUT: Duration = Duration::from_secs(90);
+/// Unaccepted `Hello`s one peer connection may send (the password dialogue is
+/// one Hello per attempt, and the throttle slows them) before it is dropped.
+const MAX_HELLOS_PER_CONNECTION: u32 = 8;
+
+/// What [`handle_control`] did with a message, for the session loop's
+/// peer-dropping policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlOutcome {
+    /// A `Hello` was accepted: the peer is authorized.
+    Accepted,
+    /// A `Hello` was rejected (version, codec, identity): drop the peer.
+    Rejected,
+    /// A `Hello` passed the identity checks but the password is missing / wrong /
+    /// throttled: the peer may retry (bounded by `MAX_HELLOS_PER_CONNECTION`).
+    PasswordPending,
+    /// Anything else (or a message dropped by a gate).
+    Other,
+}
+
 /// The authorization gate, as a pure predicate so a regression test can pin the
 /// exact allowlist. Before a viewer is authorized (its `Hello` accepted), ONLY a
 /// `Hello` may be processed; every other control message — input injection, file
@@ -1029,48 +1146,92 @@ fn verify_connect_password(configured: Option<&str>, supplied: &str) -> bool {
     }
 }
 
-/// Per-connection brute-force throttle for the connection password. In
+/// Brute-force throttle for the connection password, in two layers. In
 /// password-only mode the password is the sole gate, so an attacker who can
-/// complete DTLS could otherwise guess unlimited times on one connection (M5).
-/// After a few misses each further attempt is locked out for an escalating,
-/// capped window; a correct password resets it. (Re-connecting resets too, but
-/// each reconnect pays the DTLS-handshake cost.)
+/// complete DTLS could otherwise guess without limit:
+///
+/// - **Per connection:** after [`THROTTLE_AFTER`] misses each further attempt
+///   is locked out for an escalating window capped at [`THROTTLE_MAX_SECS`];
+///   reset when the peer disconnects (a reconnect costs a DTLS handshake).
+/// - **Host-global (M6):** failures from *every* connection accumulate for the
+///   host's lifetime; after [`GLOBAL_THROTTLE_AFTER`] of them the host refuses
+///   password checks for [`GLOBAL_THROTTLE_BASE_SECS`], doubling per further
+///   failure up to [`GLOBAL_THROTTLE_MAX_SECS`]. Reconnecting does not help.
+///
+/// A correct password clears both.
 struct PasswordThrottle {
     failures: u32,
     locked_until: Option<Instant>,
+    global_failures: u32,
+    global_locked_until: Option<Instant>,
 }
 
-/// Misses before lockout kicks in.
+/// Misses before the per-connection lockout kicks in.
 const THROTTLE_AFTER: u32 = 3;
-/// Maximum lockout window.
+/// Maximum per-connection lockout window.
 const THROTTLE_MAX_SECS: u64 = 30;
+/// Misses from any peer before the host-global lockout kicks in.
+const GLOBAL_THROTTLE_AFTER: u32 = 10;
+/// First host-global lockout window; doubles per further failure.
+const GLOBAL_THROTTLE_BASE_SECS: u64 = 30;
+/// Longest host-global lockout window (one hour).
+const GLOBAL_THROTTLE_MAX_SECS: u64 = 3600;
 
 impl PasswordThrottle {
     fn new() -> Self {
         Self {
             failures: 0,
             locked_until: None,
+            global_failures: 0,
+            global_locked_until: None,
         }
     }
 
-    /// True while a lockout window is active (reject without evaluating a guess).
+    /// True while a lockout window — per connection or host-global — is active
+    /// (reject without evaluating a guess).
     fn locked(&self) -> bool {
-        self.locked_until.is_some_and(|t| Instant::now() < t)
+        self.locked_at(Instant::now())
     }
 
-    /// Record a wrong guess and arm/extend the lockout once past the grace count.
+    fn locked_at(&self, now: Instant) -> bool {
+        self.locked_until.is_some_and(|t| now < t)
+            || self.global_locked_until.is_some_and(|t| now < t)
+    }
+
+    /// Record a wrong guess and arm/extend the lockouts once past the grace counts.
     fn record_failure(&mut self) {
+        self.record_failure_at(Instant::now());
+    }
+
+    fn record_failure_at(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         if self.failures >= THROTTLE_AFTER {
             let steps = (self.failures - THROTTLE_AFTER + 1) as u64;
             let secs = (steps * 2).min(THROTTLE_MAX_SECS);
-            self.locked_until = Some(Instant::now() + Duration::from_secs(secs));
+            self.locked_until = Some(now + Duration::from_secs(secs));
+        }
+        self.global_failures = self.global_failures.saturating_add(1);
+        if self.global_failures >= GLOBAL_THROTTLE_AFTER {
+            let exp = (self.global_failures - GLOBAL_THROTTLE_AFTER).min(20);
+            let secs = GLOBAL_THROTTLE_BASE_SECS
+                .saturating_mul(1u64 << exp)
+                .min(GLOBAL_THROTTLE_MAX_SECS);
+            self.global_locked_until = Some(now + Duration::from_secs(secs));
         }
     }
 
+    /// The peer disconnected: fresh per-connection state. The host-global
+    /// counter is kept — that is the point of it.
     fn reset(&mut self) {
         self.failures = 0;
         self.locked_until = None;
+    }
+
+    /// A correct password: clear both layers.
+    fn clear(&mut self) {
+        self.reset();
+        self.global_failures = 0;
+        self.global_locked_until = None;
     }
 }
 
@@ -1093,32 +1254,32 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn handle_control(
     bytes: &[u8],
-    transport: &Transport,
+    send: &dyn Fn(proto::Envelope),
     injector: &mut Option<Box<dyn input::Injector>>,
     clipboard: &ClipboardSync,
     files: &mut FileTransfers,
     video: &mut dyn VideoPlane,
     access: &AccessControl,
     authorized: &AtomicBool,
-    channel_binding: &[u8],
+    binding: Option<&[u8; 32]>,
+    peer_fingerprint: &str,
     host_identity: Option<&crate::identity::DeviceIdentity>,
-    local_fingerprint: &[u8],
     device_name: &str,
     host_codec: proto::VideoCodec,
     connect_password: Option<&str>,
     pw_throttle: &mut PasswordThrottle,
     zoom: &Mutex<codec::CropRect>,
     view_only: &mut bool,
-) {
+) -> ControlOutcome {
     let env = match proto::decode(bytes) {
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(error=%e, "undecodable control message");
-            return;
+            return ControlOutcome::Other;
         }
     };
     let Some(payload) = env.payload else {
-        return;
+        return ControlOutcome::Other;
     };
 
     // AUTHORIZATION GATE. Only a `Hello` is processed before the viewer is
@@ -1128,20 +1289,20 @@ fn handle_control(
     // HelloAck alone gates nothing.
     if !authorization_permits(&payload, authorized.load(Ordering::Relaxed)) {
         tracing::debug!("dropping control message from unauthorized viewer");
-        return;
+        return ControlOutcome::Other;
     }
 
     // VIEW-ONLY GATE. Host-side enforcement of the viewer's `ViewOnly` toggle:
     // while on, input events are dropped here regardless of what the viewer sends.
     if view_only_suppresses(&payload, *view_only) {
         tracing::debug!("dropping input event: session is view-only");
-        return;
+        return ControlOutcome::Other;
     }
 
     // File-transfer payloads are handled by the transfer manager (only reached
     // once authorized, per the gate above).
     if files.handle(&payload) {
-        return;
+        return ControlOutcome::Other;
     }
     match payload {
         Payload::Hello(h) => {
@@ -1150,40 +1311,62 @@ fn handle_control(
             let decision = proto::check_compatibility(env.protocol_major)
                 .map_err(|e| format!("{e}"))
                 .and_then(|()| check_codec_compatible(&h, host_codec))
-                .and_then(|()| access.authorize(&h, channel_binding));
+                .and_then(|()| access.authorize(&h, binding));
             // 4. Connection password (RealVNC-style). Checked separately from the
             // chain above so a missing/wrong password gets a *distinguishable* ack
             // (`password_required`), prompting the viewer to ask + retry — but only
             // once the device-identity checks passed, so we never prompt an
             // otherwise-rejected peer. Brute-force throttled per connection (M5).
+            // Every ack the host sends carries its identity proof (bound to this
+            // DTLS session), the `password_required` ones included: the viewer
+            // authenticates the host BEFORE it discloses the connection password.
+            let signed = |ack: proto::Envelope| match (host_identity, binding) {
+                (Some(id), Some(binding)) => proto::with_host_proof(
+                    ack,
+                    id.public_key_bytes().to_vec(),
+                    id.access_proof(crate::identity::ProofRole::Host, binding)
+                        .to_vec(),
+                ),
+                (Some(_), None) => {
+                    tracing::error!("no DTLS session binding; sending an unsigned HelloAck");
+                    ack
+                }
+                (None, _) => ack,
+            };
             if decision.is_ok() {
                 if pw_throttle.locked() {
                     authorized.store(false, Ordering::Relaxed);
-                    let ack = proto::hello_ack_password_required(
+                    let ack = signed(proto::hello_ack_password_required(
                         "too many password attempts; wait and retry",
-                    );
-                    transport.send_data(Bytes::from(proto::encode(&ack)));
+                    ));
+                    send(ack);
                     tracing::warn!(
-                        viewer = %h.device_name,
+                        viewer = ?h.device_name,
+                        peer = %peer_fingerprint,
                         failures = pw_throttle.failures,
+                        global_failures = pw_throttle.global_failures,
                         "connection-password attempts throttled"
                     );
-                    return;
+                    return ControlOutcome::PasswordPending;
                 }
                 if !verify_connect_password(connect_password, &h.password) {
                     pw_throttle.record_failure();
                     authorized.store(false, Ordering::Relaxed);
-                    let ack = proto::hello_ack_password_required("connection password required");
-                    transport.send_data(Bytes::from(proto::encode(&ack)));
+                    let ack = signed(proto::hello_ack_password_required(
+                        "connection password required",
+                    ));
+                    send(ack);
                     tracing::warn!(
-                        viewer = %h.device_name,
+                        viewer = ?h.device_name,
+                        peer = %peer_fingerprint,
                         failures = pw_throttle.failures,
+                        global_failures = pw_throttle.global_failures,
                         "viewer supplied wrong/no connection password"
                     );
-                    return;
+                    return ControlOutcome::PasswordPending;
                 }
-                // Correct password — clear any accumulated backoff.
-                pw_throttle.reset();
+                // Correct password — clear any accumulated backoff, host-wide.
+                pw_throttle.clear();
             }
             match decision {
                 Ok(()) => {
@@ -1198,29 +1381,23 @@ fn handle_control(
                     video.resume();
                     // Prove the host's identity bound to this DTLS session so the
                     // viewer can authenticate the real endpoint (closes A2 MITM).
-                    let ack = match host_identity {
-                        Some(id) => proto::hello_ack_ok_signed(
-                            device_name,
-                            0,
-                            id.public_key_bytes().to_vec(),
-                            id.access_proof(local_fingerprint).to_vec(),
-                            host_codec,
-                        ),
-                        None => proto::hello_ack_ok(device_name, 0, host_codec),
-                    };
-                    transport.send_data(Bytes::from(proto::encode(&ack)));
+                    let ack = signed(proto::hello_ack_ok(device_name, 0, host_codec));
+                    send(ack);
                     // Advertise the host's displays so the viewer can switch monitors.
                     let list = proto::display_list(video.descriptors());
-                    transport.send_data(Bytes::from(proto::encode(&list)));
-                    tracing::info!(viewer = %h.device_name, "viewer accepted");
+                    send(list);
+                    tracing::info!(viewer = ?h.device_name, "viewer accepted");
+                    return ControlOutcome::Accepted;
                 }
                 Err(reason) => {
                     // Stay unauthorized: the peer's subsequent messages keep being
-                    // dropped, and no screen is streamed.
+                    // dropped, no screen is streamed, and the session loop drops
+                    // the peer connection (H4).
                     authorized.store(false, Ordering::Relaxed);
-                    let ack = proto::hello_ack_reject(reason.clone());
-                    transport.send_data(Bytes::from(proto::encode(&ack)));
-                    tracing::warn!(%reason, viewer = %h.device_name, "rejected viewer");
+                    let ack = signed(proto::hello_ack_reject(reason.clone()));
+                    send(ack);
+                    tracing::warn!(%reason, viewer = ?h.device_name, "rejected viewer");
+                    return ControlOutcome::Rejected;
                 }
             }
         }
@@ -1252,7 +1429,7 @@ fn handle_control(
         }
         Payload::Ping(p) => {
             let pong = proto::pong(p.t_micros);
-            transport.send_data(Bytes::from(proto::encode(&pong)));
+            send(pong);
         }
         Payload::Clipboard(update) => clipboard.apply_remote(update),
         Payload::RequestKeyframe(_) => video.request_keyframe(),
@@ -1282,6 +1459,7 @@ fn handle_control(
         }
         _ => {}
     }
+    ControlOutcome::Other
 }
 
 /// Log a file-transfer event (the host is headless; the viewer surfaces these
@@ -1421,14 +1599,19 @@ mod tests {
         }
     }
 
+    use crate::identity::{ProofRole, session_binding};
+
+    const FP_V: &str = "SHA-256 AA:BB:CC";
+    const FP_H: &str = "SHA-256 11:22:33";
+
     /// Build a viewer `Hello` carrying an access proof bound to `binding`.
-    fn authed_hello(id: &DeviceIdentity, binding: &[u8]) -> proto::Hello {
+    fn authed_hello(id: &DeviceIdentity, binding: &[u8; 32]) -> proto::Hello {
         let env = proto::hello_authenticated(
             "viewer",
             proto::Role::Viewer,
             0,
             id.public_key_bytes().to_vec(),
-            id.access_proof(binding).to_vec(),
+            id.access_proof(ProofRole::Viewer, binding).to_vec(),
         );
         match env.payload.unwrap() {
             proto::pb::envelope::Payload::Hello(h) => h,
@@ -1439,8 +1622,8 @@ mod tests {
     #[test]
     fn authorize_accepts_bound_proof_and_rejects_mitm() {
         let id = DeviceIdentity::generate().unwrap();
-        let fp = b"SHA-256 AA:BB:CC";
-        let hello = authed_hello(&id, fp);
+        let binding = session_binding(FP_V, FP_H);
+        let hello = authed_hello(&id, &binding);
 
         let mut authorized = HashSet::new();
         authorized.insert(id.device_id());
@@ -1449,30 +1632,128 @@ mod tests {
             authorized,
         };
 
-        // Correct device + matching session fingerprint → accepted.
-        assert!(access.authorize(&hello, fp).is_ok());
+        // Correct device + matching session binding → accepted.
+        assert!(access.authorize(&hello, Some(&binding)).is_ok());
 
-        // Same proof but a DIFFERENT fingerprint (a relay that MITM'd the DTLS
-        // and had to present its own cert) → rejected.
-        assert!(access.authorize(&hello, b"SHA-256 99:88:77").is_err());
+        // Same proof but a DIFFERENT viewer fingerprint (a relay that MITM'd the
+        // DTLS and had to present its own cert towards us) → rejected.
+        let relay = session_binding("SHA-256 99:88:77", FP_H);
+        assert!(access.authorize(&hello, Some(&relay)).is_err());
+        // No session at all → rejected.
+        assert!(access.authorize(&hello, None).is_err());
+    }
+
+    /// H3: the binding covers the HOST's own certificate too. A proof the viewer
+    /// made towards another host (same viewer certificate fingerprint, other host
+    /// fingerprint) — harvested by that host, or made for an injected answer —
+    /// does not verify here, whatever signaling claimed.
+    #[test]
+    fn authorize_rejects_a_proof_made_towards_another_host() {
+        let id = DeviceIdentity::generate().unwrap();
+        let mut authorized = HashSet::new();
+        authorized.insert(id.device_id());
+        let access = AccessControl {
+            require: true,
+            authorized,
+        };
+        // Our session: viewer FP_V, our own certificate FP_H.
+        let ours = session_binding(FP_V, FP_H);
+        // The viewer's proof towards host B (certificate 44:55:66).
+        let towards_b = authed_hello(&id, &session_binding(FP_V, "SHA-256 44:55:66"));
+        assert!(access.authorize(&towards_b, Some(&ours)).is_err());
+        // The genuine proof towards us still passes.
+        assert!(
+            access
+                .authorize(&authed_hello(&id, &ours), Some(&ours))
+                .is_ok()
+        );
+    }
+
+    /// A v2-format proof (no `proof_alg`) is refused even for an authorized
+    /// device: the format is versioned and the old one is gone.
+    #[test]
+    fn authorize_refuses_an_unversioned_proof() {
+        let id = DeviceIdentity::generate().unwrap();
+        let mut authorized = HashSet::new();
+        authorized.insert(id.device_id());
+        let access = AccessControl {
+            require: true,
+            authorized,
+        };
+        let binding = session_binding(FP_V, FP_H);
+        let mut hello = authed_hello(&id, &binding);
+        hello.proof_alg = proto::ProofAlg::Unspecified as i32;
+        assert!(access.authorize(&hello, Some(&binding)).is_err());
     }
 
     #[test]
     fn authorize_rejects_unknown_device_and_missing_proof() {
         let id = DeviceIdentity::generate().unwrap();
-        let fp = b"SHA-256 AA:BB:CC";
+        let binding = session_binding(FP_V, FP_H);
         let access = AccessControl {
             require: true,
             authorized: HashSet::new(), // empty → nobody authorized
         };
-        assert!(access.authorize(&authed_hello(&id, fp), fp).is_err());
+        assert!(
+            access
+                .authorize(&authed_hello(&id, &binding), Some(&binding))
+                .is_err()
+        );
 
         // No proof at all is rejected when authorization is required.
         let bare = match proto::hello("v", proto::Role::Viewer, 0).payload.unwrap() {
             proto::pb::envelope::Payload::Hello(h) => h,
             _ => unreachable!(),
         };
-        assert!(access.authorize(&bare, fp).is_err());
+        assert!(access.authorize(&bare, Some(&binding)).is_err());
+    }
+
+    /// M6: the connection-password throttle is host-global as well as per
+    /// connection: reconnecting (which resets the per-connection layer) does not
+    /// buy fresh guesses once the host-wide count is past its threshold, the
+    /// lockout grows per further failure up to an hour, and a correct password
+    /// clears it.
+    #[test]
+    fn password_throttle_survives_reconnects_and_backs_off() {
+        use super::{
+            GLOBAL_THROTTLE_AFTER, GLOBAL_THROTTLE_BASE_SECS, GLOBAL_THROTTLE_MAX_SECS,
+            PasswordThrottle,
+        };
+        use std::time::Instant;
+        let mut t = PasswordThrottle::new();
+        let t0 = Instant::now();
+        // 50 connect / one wrong guess / disconnect cycles.
+        let mut locked_at_cycle = None;
+        for cycle in 0..50u32 {
+            if t.locked_at(t0) {
+                locked_at_cycle.get_or_insert(cycle);
+            } else {
+                t.record_failure_at(t0);
+            }
+            t.reset(); // disconnect: per-connection state gone, global kept
+        }
+        let locked = locked_at_cycle.expect("the host-global lockout engages");
+        assert_eq!(
+            locked, GLOBAL_THROTTLE_AFTER,
+            "after {GLOBAL_THROTTLE_AFTER} failures"
+        );
+        assert!(t.locked_at(t0), "still locked after the last reconnect");
+        // The first global window is the base; it is not over 29 s in.
+        assert!(t.locked_at(t0 + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS - 1)));
+        assert!(!t.locked_at(t0 + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS + 1)));
+        // Further failures double the window, capped at an hour.
+        let later = t0 + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS + 1);
+        t.record_failure_at(later);
+        assert!(t.locked_at(later + Duration::from_secs(GLOBAL_THROTTLE_BASE_SECS * 2 - 1)));
+        for _ in 0..30 {
+            t.record_failure_at(later);
+        }
+        assert!(t.locked_at(later + Duration::from_secs(GLOBAL_THROTTLE_MAX_SECS - 1)));
+        assert!(!t.locked_at(later + Duration::from_secs(GLOBAL_THROTTLE_MAX_SECS + 1)));
+        // A correct password clears both layers.
+        t.clear();
+        assert!(!t.locked_at(later));
+        assert_eq!(t.global_failures, 0);
     }
 
     #[test]
@@ -1498,7 +1779,227 @@ mod tests {
             proto::pb::envelope::Payload::Hello(h) => h,
             _ => unreachable!(),
         };
-        assert!(access.authorize(&bare, b"").is_ok());
+        assert!(access.authorize(&bare, None).is_ok());
+    }
+
+    /// A video plane that records what the session asked of it.
+    #[derive(Default)]
+    struct FakeVideo {
+        resumed: bool,
+    }
+    impl super::VideoPlane for FakeVideo {
+        fn descriptors(&self) -> Vec<proto::DisplayDescriptor> {
+            vec![proto::DisplayDescriptor {
+                id: 0,
+                width: 640,
+                height: 480,
+                name: "Display 1".into(),
+                primary: true,
+            }]
+        }
+        fn resume(&mut self) {
+            self.resumed = true;
+        }
+        fn pause(&mut self) {
+            self.resumed = false;
+        }
+        fn select(&mut self, _id: u32) {}
+        fn set_show_cursor(&mut self, _show: bool) {}
+        fn request_keyframe(&mut self) {}
+        fn monitor_rect(&self) -> Option<rmd_input::MonitorRect> {
+            None
+        }
+    }
+
+    /// Everything `handle_control` needs besides the message, with a capturing
+    /// sender. `require` = unattended-access allow-list enforced.
+    struct Harness {
+        sent: std::sync::Arc<std::sync::Mutex<Vec<proto::Envelope>>>,
+        clipboard: crate::clipboard::ClipboardSync,
+        files: crate::filexfer::FileTransfers,
+        video: FakeVideo,
+        access: AccessControl,
+        authorized: std::sync::atomic::AtomicBool,
+        binding: [u8; 32],
+        host_id: DeviceIdentity,
+        throttle: super::PasswordThrottle,
+        zoom: std::sync::Mutex<rmd_codec::CropRect>,
+        view_only: bool,
+        injector: Option<Box<dyn rmd_input::Injector>>,
+        password: Option<&'static str>,
+    }
+
+    impl Harness {
+        fn new(authorized_ids: HashSet<String>, require: bool) -> Self {
+            let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (ev_tx, _ev_rx) = std::sync::mpsc::channel();
+            let files = crate::filexfer::FileTransfers::new(
+                std::sync::Arc::new(|_| {}),
+                ev_tx,
+                crate::filexfer::FileTransferConfig {
+                    download_dir: std::env::temp_dir(),
+                    ..Default::default()
+                },
+            );
+            Self {
+                sent,
+                clipboard: crate::clipboard::ClipboardSync::spawn(|_| {}),
+                files,
+                video: FakeVideo::default(),
+                access: AccessControl {
+                    require,
+                    authorized: authorized_ids,
+                },
+                authorized: std::sync::atomic::AtomicBool::new(false),
+                binding: session_binding(FP_V, FP_H),
+                host_id: DeviceIdentity::generate().unwrap(),
+                throttle: super::PasswordThrottle::new(),
+                zoom: std::sync::Mutex::new(rmd_codec::CropRect::FULL),
+                view_only: false,
+                injector: None,
+                password: None,
+            }
+        }
+
+        fn feed(&mut self, env: &proto::Envelope) -> super::ControlOutcome {
+            let sent = self.sent.clone();
+            let send = move |e: proto::Envelope| sent.lock().unwrap().push(e);
+            super::handle_control(
+                &proto::encode(env),
+                &send,
+                &mut self.injector,
+                &self.clipboard,
+                &mut self.files,
+                &mut self.video,
+                &self.access,
+                &self.authorized,
+                Some(&self.binding),
+                "SHA-256 AA:BB:CC",
+                Some(&self.host_id),
+                "host",
+                proto::VideoCodec::H264,
+                self.password,
+                &mut self.throttle,
+                &self.zoom,
+                &mut self.view_only,
+            )
+        }
+
+        fn sent_payloads(&self) -> Vec<Payload> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e.payload.clone())
+                .collect()
+        }
+    }
+
+    fn viewer_hello_env(id: &DeviceIdentity, binding: &[u8; 32]) -> proto::Envelope {
+        proto::hello_authenticated(
+            "viewer",
+            proto::Role::Viewer,
+            0,
+            id.public_key_bytes().to_vec(),
+            id.access_proof(ProofRole::Viewer, binding).to_vec(),
+        )
+    }
+
+    /// H4: a `Hello` from a device that is not on the allow-list is answered with a
+    /// signed reject and reported `Rejected`, which the session loop turns into a
+    /// dropped peer connection; the peer never becomes authorized and nothing but
+    /// the reject ack is sent to it.
+    #[test]
+    fn rejected_hello_is_reported_for_dropping_and_sends_only_the_reject() {
+        let intruder = DeviceIdentity::generate().unwrap();
+        let mut h = Harness::new(HashSet::new(), true);
+        let binding = h.binding;
+        let outcome = h.feed(&viewer_hello_env(&intruder, &binding));
+        assert_eq!(outcome, super::ControlOutcome::Rejected);
+        assert!(!h.authorized.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!h.video.resumed, "no capture for a rejected peer");
+        let sent = h.sent_payloads();
+        assert_eq!(sent.len(), 1, "exactly the reject ack: {sent:?}");
+        match &sent[0] {
+            Payload::HelloAck(a) => {
+                assert!(!a.accepted);
+                assert!(!a.password_required);
+                assert!(!a.host_proof.is_empty(), "the reject is signed (H1)");
+            }
+            other => panic!("expected a HelloAck, got {other:?}"),
+        }
+    }
+
+    /// An accepted `Hello` authorizes the peer, starts the video plane, and sends
+    /// the signed ack plus the display list; a wrong password keeps the peer
+    /// unauthorized and pending (retry allowed, bounded by the session loop).
+    #[test]
+    fn accepted_hello_authorizes_and_password_dialogue_stays_pending() {
+        let viewer = DeviceIdentity::generate().unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(viewer.device_id());
+        let mut h = Harness::new(allowed, true);
+        h.password = Some("taco");
+        let binding = h.binding;
+
+        // No password yet: pending, signed password_required, still unauthorized.
+        let outcome = h.feed(&viewer_hello_env(&viewer, &binding));
+        assert_eq!(outcome, super::ControlOutcome::PasswordPending);
+        assert!(!h.authorized.load(std::sync::atomic::Ordering::Relaxed));
+        match h.sent_payloads().last() {
+            Some(Payload::HelloAck(a)) => {
+                assert!(a.password_required);
+                assert!(!a.host_proof.is_empty(), "password_required is signed (H1)");
+            }
+            other => panic!("expected a HelloAck, got {other:?}"),
+        }
+
+        // Right password: accepted, authorized, ack + display list.
+        let with_pw = proto::with_password(viewer_hello_env(&viewer, &binding), "taco");
+        let outcome = h.feed(&with_pw);
+        assert_eq!(outcome, super::ControlOutcome::Accepted);
+        assert!(h.authorized.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(h.video.resumed);
+        let sent = h.sent_payloads();
+        assert!(matches!(sent[sent.len() - 2], Payload::HelloAck(ref a) if a.accepted));
+        assert!(matches!(sent[sent.len() - 1], Payload::DisplayList(_)));
+    }
+
+    /// H4: before authorization, inbound control messages other than `Hello` get
+    /// no reply at all — not even a `Pong` — and host-originated sends behind
+    /// `gate_on` are dropped until the peer is authorized.
+    #[test]
+    fn nothing_is_sent_to_an_unauthorized_peer() {
+        let mut h = Harness::new(HashSet::new(), true);
+        assert_eq!(h.feed(&proto::ping(7)), super::ControlOutcome::Other);
+        assert_eq!(
+            h.feed(&proto::request_keyframe()),
+            super::ControlOutcome::Other
+        );
+        assert!(
+            h.sent_payloads().is_empty(),
+            "no reply before authorization"
+        );
+
+        let authorized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let gated = {
+            let out = out.clone();
+            super::gate_on(authorized.clone(), move |env: proto::Envelope| {
+                out.lock().unwrap().push(env)
+            })
+        };
+        gated(proto::clipboard_text("secret from the password manager", 1));
+        assert!(
+            out.lock().unwrap().is_empty(),
+            "clipboard held back pre-auth"
+        );
+        authorized.store(true, std::sync::atomic::Ordering::Relaxed);
+        gated(proto::clipboard_text("now", 2));
+        assert_eq!(out.lock().unwrap().len(), 1);
+        authorized.store(false, std::sync::atomic::Ordering::Relaxed);
+        gated(proto::clipboard_text("after disconnect", 3));
+        assert_eq!(out.lock().unwrap().len(), 1, "gate closes again");
     }
 
     /// A synthetic BGRA frame with a moving gradient (mirrors `tests/pipeline.rs`).
@@ -1550,14 +2051,14 @@ mod tests {
             for ev in drain(host) {
                 match ev {
                     TransportEvent::LocalSignal(s) => viewer.feed_signal(s),
-                    TransportEvent::Connected => *hc = true,
+                    TransportEvent::Connected { .. } => *hc = true,
                     _ => {}
                 }
             }
             for ev in drain(viewer) {
                 match ev {
                     TransportEvent::LocalSignal(s) => host.feed_signal(s),
-                    TransportEvent::Connected => *vc = true,
+                    TransportEvent::Connected { .. } => *vc = true,
                     TransportEvent::Video { .. } => *video += 1,
                     _ => {}
                 }

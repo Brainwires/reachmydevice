@@ -5,6 +5,8 @@
 # Check all targets we actually ship on.
 targets = [
     "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
 ]
@@ -14,6 +16,13 @@ all-features = true
 version = 2
 # Fail the build on any crate with a known security advisory or a yanked release.
 yanked = "deny"
+# Unsound and unmaintained advisories on TRANSITIVE crates too (the default scope,
+# `workspace`, reports direct dependencies only, which let heapless 0.7's nine
+# unsound advisories, event-listener and rustix sit silently in the lockfile until
+# the 2026-12-07 dependency audit). Each transitive hit is either fixed by an
+# update or ignored below with a reason.
+unsound = "all"
+unmaintained = "all"
 # Add specific RUSTSEC IDs here ONLY with a written justification + expiry.
 # Everything below is a TRANSITIVE dependency with no reachable exploit path in
 # what we ship, and no upstream fix currently available. Security-audited
@@ -50,6 +59,11 @@ ignore = [
     # The fix (libsqlite3-sys >=0.39) needs sqlx 0.9, which requires Rust 1.94
     # (toolchain pinned at 1.92). Added 2026-11-30; revisit with the toolchain bump.
     "RUSTSEC-2026-0459",
+    # glib 0.18 `VariantStrIter` unsound — via tray-icon / muda / gtk 0.18 (the
+    # Linux `tray` feature only). `VariantStrIter` is never called (the tray builds
+    # a static menu). The fix needs gtk-rs 0.20 / GTK4, i.e. upstream tray-icon.
+    # Added 2026-12-07 with the `unsound = "all"` scope; revisit with tray-icon.
+    "RUSTSEC-2024-0429",
 ]
 
 [licenses]

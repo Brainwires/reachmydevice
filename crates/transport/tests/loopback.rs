@@ -54,7 +54,7 @@ impl Bridge {
         while let Some(ev) = host.try_event() {
             match ev {
                 TransportEvent::LocalSignal(msg) => viewer.feed_signal(msg),
-                TransportEvent::Connected => self.host_connected = true,
+                TransportEvent::Connected { .. } => self.host_connected = true,
                 TransportEvent::Disconnected => self.host_connected = false,
                 TransportEvent::Data(d) => self.host_data.push(d),
                 TransportEvent::Video { .. } => {} // host never receives video
@@ -64,7 +64,7 @@ impl Bridge {
         while let Some(ev) = viewer.try_event() {
             match ev {
                 TransportEvent::LocalSignal(msg) => host.feed_signal(msg),
-                TransportEvent::Connected => self.viewer_connected = true,
+                TransportEvent::Connected { .. } => self.viewer_connected = true,
                 TransportEvent::Disconnected => self.viewer_connected = false,
                 TransportEvent::Video { annexb, .. } => {
                     if self.video_annexb.is_none() {

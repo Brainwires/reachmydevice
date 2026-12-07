@@ -331,6 +331,12 @@ fn identity_path() -> std::path::PathBuf {
     rmd_session::settings::config_dir().join("identity.key")
 }
 
+///
+/// Fails closed: without its identity the host cannot prove itself to viewers,
+/// and an identified viewer refuses a host that presents no proof (H1), so a
+/// keyring hiccup must not silently downgrade every session. Like
+/// [`park_unconfigured`], it parks rather than exits so a supervised daemon does
+/// not restart-loop (L8).
 fn load_host_identity() -> Option<std::sync::Arc<rmd_session::DeviceIdentity>> {
     match rmd_session::DeviceIdentity::load_or_create(&identity_path()) {
         Ok(id) => {
@@ -338,8 +344,16 @@ fn load_host_identity() -> Option<std::sync::Arc<rmd_session::DeviceIdentity>> {
             Some(std::sync::Arc::new(id))
         }
         Err(e) => {
-            tracing::warn!(error=%e, "could not load host identity; viewers can't verify this host");
-            None
+            tracing::error!(
+                error = %e,
+                path = %identity_path().display(),
+                "could not load the host identity; refusing to serve without it (viewers \
+                 would see an unverifiable host). Fix the key file / keyring access \
+                 (RMD_KEY_PASSPHRASE, key.env) and restart the service. Idling."
+            );
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
         }
     }
 }
@@ -430,6 +444,174 @@ fn should_park_open_relay(
     has_rendezvous && !require_authorization && !has_connect_password && !allow_open_relay
 }
 
+/// `rmdd pair <code>` (M3): run the SPAKE2 + ML-KEM pairing with the viewer that
+/// shows `code` (the viewer's "Pair" screen), through the rendezvous' blind
+/// pairing mailbox (`/pair`), and on success append the viewer's `device_id` to
+/// `authorized_keys`. A non-empty `authorized_keys` turns `require_authorization`
+/// on at the next start, so from then on only paired devices can connect; the
+/// pairing key — not the registry — is the trust anchor, in both directions
+/// (the viewer pins the host's key from the same exchange). The relay learns
+/// neither the code's secret part nor the key.
+fn run_pair_command(args: &[String]) -> anyhow::Result<()> {
+    use rmd_session::pairing_client::{PairingPolicy, pair_pake_with};
+    use rmd_session::settings::{self as sset, SettingsStore};
+    let code = args
+        .get(1)
+        .filter(|c| !c.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("usage: rmdd pair <code>   (the code the viewer shows under Pair)")
+        })?;
+    let id = rmd_session::DeviceIdentity::load_or_create(&identity_path())?;
+    let settings = SettingsStore::load(&id, &SettingsStore::default_path()).ok();
+    let rendezvous_url = settings
+        .as_ref()
+        .and_then(|s| s.get(sset::KEY_RENDEZVOUS_URL).map(str::to_string))
+        .or_else(|| std::env::var("RMD_RENDEZVOUS_URL").ok())
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no rendezvous URL: `rmdd set rendezvous_url wss://<host>/ws` first (the pairing \
+                 mailbox lives on the same server)"
+            )
+        })?;
+    let base = pairing_ws_base(&rendezvous_url);
+    let name = std::env::var("RMD_NAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "rmd-host".to_string());
+    let policy = PairingPolicy {
+        allow_classical: settings
+            .as_ref()
+            .and_then(|s| s.get(sset::KEY_ALLOW_CLASSICAL_PAIRING))
+            .is_some_and(|v| v == "true" || v == "1"),
+    };
+    println!("pairing with the viewer through {base}/pair … (waiting for the other device)");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let peer = rt.block_on(pair_pake_with(&base, code.trim(), &id, &name, policy))?;
+    let kem = peer
+        .kem
+        .map(|k| k.name())
+        .unwrap_or("classical (no post-quantum KEM)");
+    // Authorize the paired device: `device_id` is the hash of the key the PAKE
+    // authenticated, and the host checks every viewer proof against this list.
+    let path = std::env::var("RMD_AUTHORIZED_KEYS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| rmd_session::settings::config_dir().join("authorized_keys"));
+    let added = authorize_device_id(&path, &peer.device_id, &peer.name, kem)?;
+    println!(
+        "paired with {:?} (device {}; {}) — {}",
+        peer.name,
+        peer.device_id,
+        kem,
+        if added {
+            format!("added to {}", path.display())
+        } else {
+            format!("already in {}", path.display())
+        }
+    );
+    println!(
+        "unattended access is now enforced for this host: only devices in authorized_keys may \
+         connect. Restart the service (`rmdd restart`) to apply."
+    );
+    Ok(())
+}
+
+/// Append `device_id` to the `authorized_keys` file (created `0600`) unless it is
+/// already listed. Returns whether it was added.
+fn authorize_device_id(
+    path: &std::path::Path,
+    device_id: &str,
+    name: &str,
+    kem: &str,
+) -> anyhow::Result<bool> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let listed = existing
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or("").trim())
+        .any(|l| l == device_id);
+    if listed {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path)?;
+    use std::io::Write;
+    let sep = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    // The name is peer-supplied: keep it to printable ASCII on this one line.
+    let safe_name: String = name
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(64)
+        .collect();
+    writeln!(f, "{sep}{device_id}  # {safe_name} (paired, {kem})")?;
+    Ok(true)
+}
+
+/// The WebSocket base of the pairing mailbox from the configured rendezvous URL
+/// (`wss://host/ws` → `wss://host`; `https://host` → `wss://host`).
+fn pairing_ws_base(server_url: &str) -> String {
+    let s = server_url.trim().trim_end_matches('/');
+    let s = s.strip_suffix("/ws").unwrap_or(s);
+    if let Some(rest) = s.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if s.starts_with("ws://") || s.starts_with("wss://") {
+        s.to_string()
+    } else {
+        format!("wss://{s}")
+    }
+}
+
+/// Settings whose values are secrets: never taken from argv when omitted, read
+/// from stdin instead (L4).
+fn is_secret_key(key: &str) -> bool {
+    key == rmd_session::settings::KEY_PASSWORD || key == rmd_session::settings::KEY_TOKEN
+}
+
+/// Read one line from stdin for a secret setting (prompting on a terminal).
+fn read_secret_from_stdin(key: &str) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if std::io::stdin().is_terminal() {
+        eprint!("{key}: ");
+        std::io::stderr().flush().ok();
+    }
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let value = line.trim_end_matches(['\r', '\n']).to_string();
+    anyhow::ensure!(!value.is_empty(), "no value given on stdin");
+    Ok(value)
+}
+
+/// Shortest connection password accepted (M6: the password is the sole gate of
+/// a password-only host, and the throttle slows guessing but does not stop it).
+const MIN_CONNECT_PASSWORD_LEN: usize = 8;
+
+/// Policy on setting values (the connection password's minimum length).
+fn validate_setting(key: &str, value: &str) -> Result<(), String> {
+    if key == rmd_session::settings::KEY_PASSWORD
+        && value.chars().count() < MIN_CONNECT_PASSWORD_LEN
+    {
+        return Err(format!(
+            "the connection password must be at least {MIN_CONNECT_PASSWORD_LEN} characters"
+        ));
+    }
+    Ok(())
+}
+
 /// Handle the `rmdd set|unset|list` settings subcommands. These load (or
 /// first-run create) the device identity, open the encrypted settings store, and
 /// mutate it — then exit without starting a session. `list` prints keys only,
@@ -447,11 +629,19 @@ fn run_settings_command(args: &[String]) -> anyhow::Result<()> {
             let key = args
                 .get(1)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("usage: rmdd set <key> <value>"))?;
-            let value = args
-                .get(2)
-                .ok_or_else(|| anyhow::anyhow!("usage: rmdd set <key> <value>"))?;
-            store.set(key.clone(), value.clone());
+                .ok_or_else(|| anyhow::anyhow!("usage: rmdd set <key> [<value>]"))?;
+            // A secret (`password`, `token`) may be omitted on the command line
+            // and is then read from stdin, so it stays out of shell history and
+            // `ps` (L4): `rmdd set password` then type it, or pipe it in.
+            let value = match args.get(2) {
+                Some(v) => v.clone(),
+                None if is_secret_key(key) => read_secret_from_stdin(key)?,
+                None => anyhow::bail!("usage: rmdd set <key> <value>"),
+            };
+            if let Err(why) = validate_setting(key, &value) {
+                anyhow::bail!("refusing to set '{key}': {why}");
+            }
+            store.set(key.clone(), value);
             store.save(&id, &path)?;
             println!("set '{key}' ({})", path.display());
         }
@@ -1250,7 +1440,10 @@ fn main() -> anyhow::Result<()> {
                      rmdd                 start the host\n  \
                      rmdd set <k> <v>     store a secret setting (encrypted at rest)\n  \
                      rmdd unset <k>       remove a setting\n  \
-                     rmdd list            list setting keys (values never printed)\n\n\
+                     rmdd list            list setting keys (values never printed)\n  \
+                     rmdd pair <code>     pair a viewer: run the PAKE with the code the\n  \
+                                          viewer shows, then authorize that device for\n  \
+                                          unattended access (authorized_keys)\n\n\
                      Daemon (background service — systemd --user / launchd):\n  \
                      rmdd enable          install + enable autostart, start it\n  \
                      rmdd disable         disable autostart\n  \
@@ -1272,8 +1465,10 @@ fn main() -> anyhow::Result<()> {
                      RMD_NAME            device name (default: hostname)\n  \
                      RMD_CODEC           h264 (default) | av1\n  \
                      RMD_ICE             STUN/TURN URL(s)\n\n\
-                     Note: `set <k> <v>` takes the value inline, so it can appear in \
-                     shell history; clear it or use a subshell if that matters.",
+                     Note: `set password` / `set token` without a value read it from \
+                     stdin (prompting on a terminal), keeping the secret out of shell \
+                     history and `ps`. The connection password must be at least 8 \
+                     characters.",
                     env!("CARGO_PKG_VERSION"),
                     setup_help,
                 );
@@ -1291,6 +1486,11 @@ fn main() -> anyhow::Result<()> {
         Some("set") | Some("unset") | Some("list")
     ) {
         return run_settings_command(&args);
+    }
+    // `rmdd pair <code>`: enrol a viewer over the PAKE pairing path and authorize
+    // it for unattended access. Runs and exits.
+    if args.first().map(String::as_str) == Some("pair") {
+        return run_pair_command(&args);
     }
     // Daemon management (`rmdd enable|disable|status|start|stop|restart`) — routes
     // to the platform init system (systemd --user / launchd). Runs and exits.
@@ -1633,5 +1833,68 @@ mod tests {
 
         // A malformed (unquoted) line is rejected so the caller can append instead.
         assert!(splice_cmdline("GRUB_CMDLINE_LINUX_DEFAULT=quiet", key, &missing).is_none());
+    }
+
+    /// M6: `rmdd set password` refuses a short password (the password is the only
+    /// gate of a password-only host); other keys are unaffected.
+    #[test]
+    fn connect_password_needs_eight_characters() {
+        use super::validate_setting;
+        use rmd_session::settings::{KEY_PASSWORD, KEY_TOKEN};
+        assert!(validate_setting(KEY_PASSWORD, "short").is_err());
+        assert!(validate_setting(KEY_PASSWORD, "1234567").is_err());
+        assert!(validate_setting(KEY_PASSWORD, "12345678").is_ok());
+        assert!(
+            validate_setting(KEY_PASSWORD, "ünïcödé!").is_ok(),
+            "chars, not bytes"
+        );
+        assert!(validate_setting(KEY_TOKEN, "x").is_ok());
+        assert!(validate_setting("fps", "30").is_ok());
+        assert!(super::is_secret_key(KEY_PASSWORD) && super::is_secret_key(KEY_TOKEN));
+        assert!(!super::is_secret_key("fps"));
+    }
+
+    /// M3: `rmdd pair` records the paired device once, with a sanitised comment,
+    /// in a `0600` file; the mailbox base is derived from the rendezvous URL.
+    #[test]
+    fn pair_command_authorizes_the_device_once() {
+        let dir = std::env::temp_dir().join(format!("rmd-pair-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("authorized_keys");
+        let a = "ab".repeat(16);
+        let c = "cd".repeat(16);
+        assert!(super::authorize_device_id(&path, &a, "Lap\ntop\u{1b}", "ML-KEM-1024").unwrap());
+        assert!(!super::authorize_device_id(&path, &a, "Laptop", "ML-KEM-1024").unwrap());
+        assert!(super::authorize_device_id(&path, &c, "Phone", "ML-KEM-768").unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.lines().next().unwrap().starts_with(&a));
+        assert!(text.contains("# Laptop (paired, ML-KEM-1024)"), "{text}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        // The loader in `authorized_device_ids` reads these lines back.
+        let ids: Vec<String> = text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(ids, vec![a, c]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            super::pairing_ws_base("wss://app.reachmy.dev/ws"),
+            "wss://app.reachmy.dev"
+        );
+        assert_eq!(
+            super::pairing_ws_base("https://rz.example/"),
+            "wss://rz.example"
+        );
+        assert_eq!(super::pairing_ws_base("rz.example"), "wss://rz.example");
     }
 }
