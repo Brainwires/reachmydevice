@@ -453,7 +453,7 @@ fn should_park_open_relay(
 /// (the viewer pins the host's key from the same exchange). The relay learns
 /// neither the code's secret part nor the key.
 fn run_pair_command(args: &[String]) -> anyhow::Result<()> {
-    use rmd_session::pairing_client::{PairingPolicy, pair_pake_with};
+    use rmd_session::pairing_client::pair_pake;
     use rmd_session::settings::{self as sset, SettingsStore};
     let code = args
         .get(1)
@@ -478,17 +478,11 @@ fn run_pair_command(args: &[String]) -> anyhow::Result<()> {
     let name = std::env::var("RMD_NAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .unwrap_or_else(|_| "rmd-host".to_string());
-    let policy = PairingPolicy {
-        allow_classical: settings
-            .as_ref()
-            .and_then(|s| s.get(sset::KEY_ALLOW_CLASSICAL_PAIRING))
-            .is_some_and(|v| v == "true" || v == "1"),
-    };
     println!("pairing with the viewer through {base}/pair … (waiting for the other device)");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let peer = rt.block_on(pair_pake_with(&base, code.trim(), &id, &name, policy))?;
+    let peer = rt.block_on(pair_pake(&base, code.trim(), &id, &name))?;
     let kem = peer
         .kem
         .map(|k| k.name())
@@ -1515,6 +1509,15 @@ fn main() -> anyhow::Result<()> {
         Some("setup-linux") | Some("setup-input")
     ) {
         return run_setup_linux(&args);
+    }
+    // Find the X session (for a host started over SSH) while the process is still
+    // single-threaded, and export it for libraries that read DISPLAY/XAUTHORITY
+    // themselves (the clipboard). Capture and XTEST dial it explicitly anyway, so
+    // nothing mutates the environment once threads exist (L6).
+    #[cfg(target_os = "linux")]
+    // SAFETY: only argument parsing has run; no thread has been spawned yet.
+    unsafe {
+        rmd_input::x11_session::export_to_env();
     }
     // System-mode capture agent (Linux, opt-in): connects to the broker's Unix
     // socket, captures the current graphical session, and streams encoded H.264.

@@ -10,9 +10,10 @@
 //! pairing key resists a recorded-transcript quantum attack (see
 //! [`crate::pairing`]). Each Hello lists the versions its sender speaks and the
 //! highest common one runs: a 0.9.x device (v2, ML-KEM-768, no list) pairs as v2,
-//! which is post-quantum too. A peer that offers only v1 is refused unless
-//! [`PairingPolicy::allow_classical`] is set; a pairing made that way is reported
-//! as classical ([`PairedPeer::post_quantum`] false).
+//! which is post-quantum too. A peer that offers only v1 (classical SPAKE2) is
+//! always refused with [`CLASSICAL_REFUSED`] (L10): a relay that deletes `v` and
+//! `vs` from both Hellos makes each side look like a pre-0.9 device, so honouring
+//! v1 on request would let the relay force a classical pairing.
 
 use crate::identity::DeviceIdentity;
 use crate::pairing;
@@ -26,29 +27,21 @@ pub struct PairedPeer {
     pub device_id: String,
     pub public_key: [u8; 32],
     pub name: String,
-    /// True for a v2 (SPAKE2 + ML-KEM-768) or v3 (SPAKE2 + ML-KEM-1024) pairing;
-    /// false for a classical v1 pairing, which only
-    /// [`PairingPolicy::allow_classical`] permits.
+    /// True for a v2 (SPAKE2 + ML-KEM-768) or v3 (SPAKE2 + ML-KEM-1024) pairing,
+    /// which is every pairing this version completes (v1 is refused). Kept for
+    /// the `known_peers` pin, which still reads classical marks of older pairings.
     pub post_quantum: bool,
-    /// The pairing protocol version that keyed this pairing: 1, 2 or 3.
+    /// The pairing protocol version that keyed this pairing: 2 or 3.
     pub version: u8,
-    /// The ML-KEM parameter set of a post-quantum pairing (`None` for v1).
+    /// The ML-KEM parameter set of the pairing.
     pub kem: Option<pairing::Kem>,
 }
 
-/// What a pairing accepts from the other device.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PairingPolicy {
-    /// Pair with a device that offers only the classical v1 protocol (SPAKE2
-    /// alone, no post-quantum protection). Off by default: such a device is
-    /// refused with [`CLASSICAL_REFUSED`]. The `allow_classical_pairing` setting.
-    pub allow_classical: bool,
-}
-
-/// The error a pairing gives when the other device speaks only v1.
+/// The error a pairing gives when the other device offers only v1 — a
+/// ReachMyDevice before 0.9, or a relay that removed the version fields.
 pub const CLASSICAL_REFUSED: &str = "the other device offers only classical pairing \
-(an older ReachMyDevice without post-quantum protection). Update ReachMyDevice on it, \
-or turn on \"Allow classical pairing\" to pair anyway";
+(a ReachMyDevice before 0.9 without post-quantum protection, or a relay that removed \
+the version fields). Update ReachMyDevice on it; classical pairing is not supported";
 
 /// Our pairing messages, carried opaquely by the relay inside `{"payload": …}`.
 #[derive(Serialize, Deserialize)]
@@ -83,31 +76,13 @@ enum PairMsg {
     Confirm { tag: String },
 }
 
-/// Pair with a peer over `relay_ws_base` (e.g. `ws://host:port`) using `code`,
-/// with the default policy: post-quantum (v2 or v3) required.
+/// Pair with a peer over `relay_ws_base` (e.g. `ws://host:port`) using `code`.
+/// Post-quantum (v2 or v3) is required: a v1-only peer is refused.
 pub async fn pair_pake(
     relay_ws_base: &str,
     code: &str,
     identity: &DeviceIdentity,
     device_name: &str,
-) -> anyhow::Result<PairedPeer> {
-    pair_pake_with(
-        relay_ws_base,
-        code,
-        identity,
-        device_name,
-        PairingPolicy::default(),
-    )
-    .await
-}
-
-/// [`pair_pake`] with an explicit [`PairingPolicy`].
-pub async fn pair_pake_with(
-    relay_ws_base: &str,
-    code: &str,
-    identity: &DeviceIdentity,
-    device_name: &str,
-    policy: PairingPolicy,
 ) -> anyhow::Result<PairedPeer> {
     let (channel, secret) = pairing::split_code(code)?;
     let url = format!(
@@ -242,8 +217,8 @@ pub async fn pair_pake_with(
     //    0.9.x (`v: 2`, speaks v2 only) or older (no `v`, v1 only).
     let version = negotiate_version(peer_v, peer_vs.as_deref())?;
 
-    // 4. Derive the shared key (bound to both identities): v3 or v2 when the peer
-    //    speaks it, v1 only when the policy allows a classical pairing.
+    // 4. Derive the shared key (bound to both identities): v3 or v2. v1 never
+    //    gets here (`negotiate_version` refuses it).
     let (our_role, peer_role) = pairing::role_labels(&our_pubkey, &peer_pubkey);
     let kem = pairing::Kem::for_version(version);
     let key = if let Some(kem) = kem {
@@ -337,14 +312,7 @@ pub async fn pair_pake_with(
         });
         pairing::derive_key_pq(kem, &spake_key, &kem_secret, &our_pubkey, &peer_pubkey, &th)
     } else {
-        if !policy.allow_classical {
-            anyhow::bail!(CLASSICAL_REFUSED);
-        }
-        tracing::warn!(
-            peer = %crate::identity::device_id_from_public_key(&peer_pubkey),
-            "pairing with a v1 device: classical (not post-quantum), allowed by allow_classical_pairing"
-        );
-        pairing::pake_finish(exchange, &peer_msg, &our_pubkey, &peer_pubkey)?
+        anyhow::bail!(CLASSICAL_REFUSED);
     };
 
     // 5. Exchange **directional** confirmation tags. We send the tag for our role
@@ -387,10 +355,10 @@ const MAX_VERSIONS: usize = 16;
 
 /// The version to run with a peer that sent `v` and, from 0.10, the list `vs`.
 ///
-/// With a list: the highest version in both lists, or v1 if the list offers only
-/// that. Without one the peer is 0.9.x (`v >= 2`: v2 only) or older (v1 only).
-/// v1 is returned only when nothing post-quantum is common; the caller applies
-/// [`PairingPolicy::allow_classical`].
+/// With a list: the highest version in both lists. Without one the peer is 0.9.x
+/// (`v >= 2`: v2 only) or older (v1 only). A peer whose only common version is v1
+/// is refused with [`CLASSICAL_REFUSED`] — whether it really is pre-0.9 or a
+/// relay stripped `v` and `vs` cannot be told apart, so v1 is never run (L10).
 fn negotiate_version(v: Option<u8>, vs: Option<&[u8]>) -> anyhow::Result<u8> {
     let legacy;
     let theirs = match vs {
@@ -403,11 +371,10 @@ fn negotiate_version(v: Option<u8>, vs: Option<&[u8]>) -> anyhow::Result<u8> {
     if let Some(version) = pairing::negotiate(pairing::SUPPORTED_VERSIONS, theirs) {
         return Ok(version);
     }
-    anyhow::ensure!(
-        theirs.contains(&1),
-        "the other device speaks no pairing protocol version this one does ({theirs:?})"
-    );
-    Ok(1)
+    if theirs.contains(&1) {
+        anyhow::bail!(CLASSICAL_REFUSED);
+    }
+    anyhow::bail!("the other device speaks no pairing protocol version this one does ({theirs:?})")
 }
 
 #[cfg(test)]
@@ -422,9 +389,12 @@ mod tests {
         assert_eq!(negotiate_version(Some(2), None).unwrap(), 2);
         // A list wins over `v`.
         assert_eq!(negotiate_version(Some(3), Some(&[2])).unwrap(), 2);
-        // A device before 0.9 (no `v`, no list) → v1, left to the policy.
-        assert_eq!(negotiate_version(None, None).unwrap(), 1);
-        assert_eq!(negotiate_version(Some(1), Some(&[1])).unwrap(), 1);
+        // A device before 0.9 (no `v`, no list) — or a relay that stripped both
+        // fields — offers only v1: refused, never run (L10).
+        for (v, vs) in [(None, None), (Some(1), Some(&[1u8][..]))] {
+            let err = negotiate_version(v, vs).unwrap_err();
+            assert_eq!(err.to_string(), CLASSICAL_REFUSED);
+        }
         // Nothing in common.
         assert!(negotiate_version(Some(9), Some(&[9])).is_err());
     }

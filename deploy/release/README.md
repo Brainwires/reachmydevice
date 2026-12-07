@@ -28,6 +28,9 @@ per-host webhook build lives in the private `rmd-ci` repo.
 - `build-macos.sh` — macOS artifacts + `.app`/`.dmg`; run on a Mac.
 - `install.sh` — the `curl | sh` end-user installer (detect OS/arch, verify, install).
 - `setup-keys.sh` — one-time: generate the minisign signing key + pin its pubkey.
+- `check-release.sh` — after publishing: every platform's assets are on the release.
+- `check-lock-drift.sh` — before tagging (and in CI): `fuzz/Cargo.lock` and
+  `apps/web-viewer/Cargo.lock` agree with the workspace `Cargo.lock`.
 - `rmd-minisign.pub` — the committed public key (created by `setup-keys.sh`).
 
 ## One-time setup
@@ -78,8 +81,27 @@ profile (`RMD_NOTARY_PROFILE` in the build's environment).
 
 ## Cutting a release
 
+The tree has **three lockfiles**, and all three must move with a version bump or a
+dependency bump of a shared crate (the rmd path crates, `rtci*`): 0.10.0 and 0.10.1
+both shipped with the two secondary locks behind and broke `--locked` builds.
+
+| Lockfile | Workspace | Pins of shared crates |
+|----------|-----------|-----------------------|
+| `Cargo.lock` | the main workspace | everything |
+| `fuzz/Cargo.lock` | the fuzz harness (own workspace, nightly) | rmd-protocol, rmd-session, rmd-rendezvous and every rmd crate under them, rtci* |
+| `apps/web-viewer/Cargo.lock` | the browser viewer (own workspace, wasm32) | rmd-protocol |
+
 ```sh
-# Bump the workspace version in Cargo.toml first, commit, then:
+# 1. Bump the workspace version in Cargo.toml (and any rtci requirement), then
+#    refresh all three locks:
+cargo update --workspace
+cargo update --workspace --manifest-path fuzz/Cargo.toml
+cargo update --workspace --manifest-path apps/web-viewer/Cargo.toml
+#    (after `cargo update -p rtci…` in the workspace, run the same `-p … --precise`
+#    against the other two manifests)
+# 2. Check they agree (CI's supply-chain job runs the same check):
+sh deploy/release/check-lock-drift.sh
+# 3. Commit all three locks with the bump, then:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 

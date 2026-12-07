@@ -1,0 +1,15 @@
+# Renew coturn's TURN-over-TLS certificate (deploy/coturn/issue-turn-cert.sh renew).
+# A user unit: install under ~/.config/systemd/user/ for the account that owns
+# ~/rmd-coturn and is in the `docker` group, with lingering on
+# (`loginctl enable-linger <user>`). Adjust the paths and TURN_DOMAIN to the host.
+[Unit]
+Description=Renew the TURN-over-TLS certificate for coturn
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=TURN_DOMAIN=biscuits.brainwires.net
+Environment=RMD_ACME_CHALLENGE=dns-cloudflare
+Environment=RMD_CF_CREDENTIALS=%h/.secrets/cloudflare-dns.ini
+ExecStart=/bin/sh %h/rmd-dev/deploy/coturn/issue-turn-cert.sh renew

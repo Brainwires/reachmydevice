@@ -147,10 +147,11 @@ async fn load_passkeys(pool: &sqlx::SqlitePool, user_id: i64) -> AppResult<Vec<P
 /// account. Returns the creation options + a one-time ceremony `state` id.
 pub async fn register_start(
     State(state): State<AppState>,
+    crate::security::ClientIp(ip): crate::security::ClientIp,
     headers: HeaderMap,
 ) -> AppResult<Json<serde_json::Value>> {
     let wa = webauthn(&state)?;
-    let user_id = api::authed_user(&state, &headers).await?;
+    let user_id = api::authed_user(&state, &headers, &ip).await?;
     let username = username_of(&state.pool, user_id).await?;
     let uuid = Uuid::from_u128(user_id as u64 as u128);
     let existing: Vec<CredentialID> = load_passkeys(&state.pool, user_id)
@@ -181,11 +182,12 @@ pub struct RegisterFinish {
 /// `POST /api/webauthn/register/finish` — verify + store the new passkey.
 pub async fn register_finish(
     State(state): State<AppState>,
+    crate::security::ClientIp(ip): crate::security::ClientIp,
     headers: HeaderMap,
     Json(body): Json<RegisterFinish>,
 ) -> AppResult<Json<serde_json::Value>> {
     let wa = webauthn(&state)?;
-    let user_id = api::authed_user(&state, &headers).await?;
+    let user_id = api::authed_user(&state, &headers, &ip).await?;
     let (owner, reg) = state
         .webauthn_reg
         .take_reg(&body.state)
@@ -313,10 +315,11 @@ pub async fn login_finish(
 /// `GET /api/webauthn/credentials` — list the caller's registered passkeys.
 pub async fn list_credentials(
     State(state): State<AppState>,
+    crate::security::ClientIp(ip): crate::security::ClientIp,
     headers: HeaderMap,
 ) -> AppResult<Json<serde_json::Value>> {
     webauthn(&state)?;
-    let user_id = api::authed_user(&state, &headers).await?;
+    let user_id = api::authed_user(&state, &headers, &ip).await?;
     let rows: Vec<(i64, Option<String>, i64, Option<i64>)> = sqlx::query_as(
         "SELECT id, name, created_at, last_used_at FROM webauthn_credentials \
          WHERE user_id = ? ORDER BY created_at",
@@ -341,11 +344,12 @@ pub struct DeleteCred {
 /// `POST /api/webauthn/credentials/delete` — remove one of the caller's passkeys.
 pub async fn delete_credential(
     State(state): State<AppState>,
+    crate::security::ClientIp(ip): crate::security::ClientIp,
     headers: HeaderMap,
     Json(b): Json<DeleteCred>,
 ) -> AppResult<Json<serde_json::Value>> {
     webauthn(&state)?;
-    let user_id = api::authed_user(&state, &headers).await?;
+    let user_id = api::authed_user(&state, &headers, &ip).await?;
     let res = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
         .bind(b.id)
         .bind(user_id)

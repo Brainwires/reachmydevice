@@ -5606,6 +5606,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
  "pipewire",
+ "rmd-input",
  "rmd-protocol",
  "thiserror 2.0.18",
  "tokio",

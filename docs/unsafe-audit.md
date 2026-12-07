@@ -8,15 +8,17 @@ FFI calls at the edges. Counts are `unsafe` tokens per file, SAFETY comments inc
 | File | Sites | What | Status |
 |---|---|---|---|
 | `crates/capture/src/mac.rs` | 44 | ScreenCaptureKit FFI (section 1 below) | reviewed, length-guarded |
-| `crates/capture/src/linux.rs` | 3 | `std::env::set_var` / `remove_var` of `DISPLAY` for the X11 backend | **unsound under concurrency** (see 2) |
+| `crates/input/src/x11_session.rs` | 2 | `export_to_env`: `std::env::set_var` of the discovered `DISPLAY` / `XAUTHORITY` (an `unsafe fn` plus its block) | sound: called only before any thread exists (see 2) |
+| `apps/host/src/main.rs` | 1 | the call to `export_to_env` at the top of `main` | single-threaded at that point (see 2) |
 | `crates/session/src/power.rs` | 7 | IOKit `IOPMAssertion*` + `CFString` FFI (macOS), `SetThreadExecutionState` (Windows) | trivially bounded |
 | `crates/session/src/agent.rs` | 4 | `libc::getuid` (×3) and the agent's process-setup libc call | trivially bounded |
 | `crates/session/src/rendezvous.rs` | 7 | `getrlimit` + `fcntl(F_GETFD/F_SETFD)` loop before the self-exec, and its test's `pipe`/`fcntl`/`write`/`read`/`close` | bounded; replaced `close()` (see 3) |
 | `crates/session/src/settings.rs` | 1 | `libc::flock` on the settings lock file | trivially bounded |
 | `crates/session/src/broker.rs` | 1 | `libc::getpwnam` to resolve greeter uids at startup | reads one field of a static buffer, single-threaded |
 
-Every other crate — `transport`, `protocol`, `input`, `codec`, `ipc`, `entitlement`, the
-rendezvous and the apps — contains **zero** `unsafe` (input uses safe
+Every other crate and file — `transport`, `protocol`, `codec`, `ipc`, `entitlement`,
+`capture/src/linux.rs`, the rest of `input`, the rendezvous and the other apps —
+contains **zero** `unsafe` (input uses safe
 `core-graphics`/`x11rb` wrappers; codec's C interop lives inside `openh264`/`audiopus`;
 audio playback uses `cpal`).
 
@@ -57,13 +59,20 @@ the slice never outlives the lock/retain:
 lifecycle calls with null-checks where the API may return null. No raw slice/pointer
 arithmetic.
 
-## 2. `crates/capture/src/linux.rs`: environment mutation (open item)
+## 2. X session discovery: environment mutation only before threads (L6, fixed)
 `std::env::set_var` / `remove_var` are `unsafe` in edition 2024 because `getenv` on
-another thread races them (undefined behaviour per the Rust docs). The capture backend
-sets `DISPLAY` for `x11rb` while the host's other threads (TLS, DNS, `tracing`) may read
-the environment. Low practical likelihood on the host's startup path, but the proper fix
-— pass the display name to `x11rb` explicitly, or set it before any thread exists — is
-tracked (security review L6) and not yet done.
+another thread races them (undefined behaviour per the Rust docs). The X11 capture
+backend used to `set_var` candidate `DISPLAY` / `XAUTHORITY` values while probing for the
+session — at capture start, long after the runtime, TLS, DNS and `tracing` threads exist
+(security review L6). Now `rmd_input::x11_session` probes without touching the
+environment: it passes the display string to x11rb's parser and the
+`MIT-MAGIC-COOKIE-1` it reads from the candidate Xauthority file to
+`RustConnection::connect_to_stream_with_auth_info`; capture and the XTEST injector both
+dial through it. The one remaining `set_var` is `export_to_env`, an `unsafe fn` whose
+contract is "before any thread exists", called once at the top of `rmdd`'s `main` (after
+argument parsing, before any runtime or thread) so libraries that read the variables
+themselves (arboard's X11 clipboard) find the session too. Test:
+`x11_session::tests::probing_a_session_does_not_touch_the_environment`.
 
 ## 3. `crates/session/src/rendezvous.rs`: preparing the self-exec
 `mark_inherited_fds_cloexec` iterates `3..RLIMIT_NOFILE` (capped) calling

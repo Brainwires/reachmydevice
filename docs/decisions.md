@@ -12,9 +12,9 @@ verifies the MAC, applies the FIPS 203 section 7.2 check, encapsulates and retur
 ciphertext; the key is HKDF-SHA256(salt `rmd-pairing-v2-pq`, ikm `spake_key ‖
 kem_ss`, info sorted identity keys ‖ SHA-256 transcript of both identities, names,
 SPAKE2 messages, `ek` and `ct`). The confirmation tags are computed from that key.
-The Hello carries `v: 2`; a peer without it (v1) is **refused** unless the
-`allow_classical_pairing` setting is on, in which case v1 runs and the pin is marked
-`classical`. (2) Every TLS client connection offers X25519MLKEM768 first, built in
+The Hello carries `v: 2`; a peer without it (v1) is **refused** (until the 2026-12-07
+amendment below, the `allow_classical_pairing` setting let v1 run with the pin marked
+`classical`; that option is gone). (2) Every TLS client connection offers X25519MLKEM768 first, built in
 `rmd-session` (`tls.rs`) on the WebRTC engine's rustls provider
 (`rtci_dtls::rustls_provider::ring_crypto_provider`: ring plus the pure-Rust
 X25519MLKEM768, KAT-tested in rtci). (3) Media DTLS picks up DTLS 1.3 with
@@ -29,8 +29,12 @@ a quantum computer during the session, not after it.
 security if Ed25519 falls. MAC'ing the encapsulation key under the SPAKE2 output
 keeps the relay from substituting its own; binding the transcript makes a swapped
 ciphertext a confirmation failure. Requiring v2 by default (pre-launch, no installed
-base to protect) keeps a relay from forcing a downgrade: stripping `v` only works
-against a user who turned on `allow_classical_pairing`. For TLS, rustls's ring
+base to protect) keeps a relay from forcing a downgrade. **Amendment 2026-12-07 (security review L10):**
+the opt-in classical v1 path is removed altogether. A relay that deletes `v` and `vs`
+from both Hellos made each side see a pre-0.9 peer and, with `allow_classical_pairing`
+on, pair classically with only a `classical` mark in `known_peers`. A pre-0.9 device
+cannot hold a session with 0.10 anyway (the identity-proof format changed in 0.10.0), so
+v1 had nothing left to serve; both sides now refuse it. For TLS, rustls's ring
 provider has no post-quantum group and switching to aws-lc-rs would add a C/CMake
 crypto build to every target; `rustls-post-quantum` also needs aws-lc-rs. rtci 0.6.5
 ships the hybrid on ring for its own TLS (TURN over TLS) and DTLS 1.3, tested against
@@ -53,8 +57,8 @@ FIPS 203 section 7.2 type and modulus checks for k = 4), its own domain tags (ke
 salt `rmd-pairing-v3-pq`, MAC-key salt `rmd-pairing-v3-pq-ek-mac`). Negotiation: each
 Hello carries `vs`, the versions its sender speaks (`[3, 2]`), next to `v` (now 3); the
 highest common version runs. A 0.9.x device sends `v: 2` and no list and pairs as v2
-(ML-KEM-768, post-quantum too): v2 is **not** refused. v1 (classical) stays refused
-unless `allow_classical_pairing`. When both Hellos carry a list, the transcript hash
+(ML-KEM-768, post-quantum too): v2 is **not** refused. v1 (classical) is refused
+(since the L10 amendment, without exception). When both Hellos carry a list, the transcript hash
 starts with `rmd-pairing-v3-pq-transcript`, then the negotiated version, the v2 fields,
 and both lists as each device sent and received them, for a v3 and a v2 result alike.
 Against a 0.9.x peer the v2 transcript is 0.9.x's, byte for byte. `known_peers`
