@@ -24,6 +24,28 @@ use sqlx::SqlitePool;
 
 // --- request/response bodies ----------------------------------------------
 
+/// Longest username accepted at registration (bytes). Keeps the Argon2 input and
+/// the throttle map's keys bounded.
+const MAX_USERNAME_LEN: usize = 64;
+/// Longest password hashed (bytes); Argon2 cost does not grow with it, but there
+/// is no reason to accept megabytes.
+const MAX_PASSWORD_LEN: usize = 1024;
+
+/// Hash a password under the Argon2 concurrency gate on the blocking pool — the
+/// one way any handler may run Argon2 (see `authenticate_user`).
+pub(crate) async fn hash_password_gated(
+    gate: std::sync::Arc<tokio::sync::Semaphore>,
+    password: String,
+) -> anyhow::Result<String> {
+    let _permit = gate
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("argon2 gate closed"))?;
+    tokio::task::spawn_blocking(move || auth::hash_password(&password))
+        .await
+        .map_err(|e| anyhow::anyhow!("argon2 task: {e}"))?
+}
+
 #[derive(Deserialize)]
 pub struct RegisterUser {
     username: String,
@@ -84,9 +106,13 @@ pub async fn register_user(
     State(state): State<AppState>,
     Json(body): Json<RegisterUser>,
 ) -> AppResult<Json<serde_json::Value>> {
-    if body.username.trim().is_empty() || body.password.len() < 8 {
+    if body.username.trim().is_empty()
+        || body.username.len() > MAX_USERNAME_LEN
+        || body.password.len() < 8
+        || body.password.len() > MAX_PASSWORD_LEN
+    {
         return Err(AppError::BadRequest(
-            "username required; password must be at least 8 chars".into(),
+            "username required (at most 64 bytes); password must be 8 to 1024 chars".into(),
         ));
     }
     let open = registration_open(&state).await?;
@@ -111,7 +137,12 @@ pub async fn register_user(
     if !effective_open && !allow_bootstrap {
         return Err(AppError::RegistrationClosed);
     }
-    let hash = auth::hash_password(&body.password).map_err(AppError::Internal)?;
+    // Argon2id (64 MiB, t=3) runs under the same concurrency gate and on the
+    // blocking pool as the login path (M8): a burst of registrations must not
+    // pin the async workers or allocate 64 MiB per request without bound.
+    let hash = hash_password_gated(state.argon2_gate.clone(), body.password.clone())
+        .await
+        .map_err(AppError::Internal)?;
     match crate::db::create_user_if_allowed(
         &state.pool,
         &body.username,
@@ -1054,5 +1085,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// M8: the registration hash runs under the Argon2 gate. With the gate's only
+    /// permit held, the hash does not start; once released, it completes.
+    #[tokio::test]
+    async fn register_hash_waits_for_the_argon2_gate() {
+        use std::sync::Arc;
+        use std::time::Duration;
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = gate.clone().acquire_owned().await.unwrap();
+        let task = tokio::spawn(super::hash_password_gated(gate.clone(), "pw".repeat(8)));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!task.is_finished(), "the hash must wait for the gate");
+        drop(held);
+        let hash = tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .expect("completes once the permit is free")
+            .unwrap()
+            .unwrap();
+        assert!(hash.starts_with("$argon2id$"));
     }
 }
