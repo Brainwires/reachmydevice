@@ -1,18 +1,65 @@
 name: CI
 
+# Triggers: pull requests, pushes to the long-lived branches, release tags, and a
+# manual run. No cron. CI compute is the bottleneck (readiness audit 3.8: fuzz was
+# 40 % of all job-minutes and rebuilt from scratch every run; `push` runs were
+# half of all CI time and re-tested trees their PR had just tested), so:
+#
+# - The full suites (macOS, Linux build+test, fuzz, Windows) run on pull requests,
+#   on pushes to `main`, on `v*` tags and on manual dispatch. A push to
+#   `development` is the merge of a PR that was just tested, so it runs only the
+#   cheap gates (format, clippy, supply chain).
+# - Fuzz is cached (`fuzz/` is its own workspace with its own lockfile) and, on
+#   pull requests, runs only when the fuzzed code or the fuzz harness changed.
+# - The Windows job (non-blocking, four portable crates) runs on `main`, tags and
+#   dispatch only.
+# - Superseded runs of the same PR are cancelled.
 on:
   push:
     branches: [master, main, development]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
+  # What changed, for the path-gated fuzz job (a PR only; pushes / tags /
+  # dispatch run everything). A tiny job, no toolchain.
+  changes:
+    name: changes
+    # The self-hosted Linux runner RUNNER_LINUX_X64 names, else ubuntu-24.04 (always the image on a fork's pull_request).
+    runs-on: ${{ fromJSON((startsWith(github.event_name, 'pull_request') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || (startsWith(vars.RUNNER_LINUX_X64, '[') && vars.RUNNER_LINUX_X64 || format('"{0}"', vars.RUNNER_LINUX_X64 || 'ubuntu-24.04'))) }}
+    outputs:
+      fuzz: ${{ steps.diff.outputs.fuzz }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "fuzz=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          base="${{ github.event.pull_request.base.sha }}"
+          if git diff --name-only "$base...HEAD" | grep -Eq \
+            '^(fuzz/|crates/protocol/|crates/session/src/(filexfer|pairing|pairing_client)\.rs|apps/rendezvous/src/signaling\.rs|\.github/workflows/ci\.yml)'; then
+            echo "fuzz=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "fuzz=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # macOS: the full native stack (ScreenCaptureKit/VideoToolbox path). Gating.
   build-macos:
     name: build & test (macOS)
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/development' }}
     # macos-14 is being retired (brownouts from 2026-10; EOL 2026-11-02); macos-15 is arm64 too.
     runs-on: macos-15
     # The runner ships CMake 4.x, which dropped compatibility with pre-3.5
@@ -43,11 +90,15 @@ jobs:
         timeout-minutes: 30
         run: cargo test --all
 
-  # Linux: the portable crates (protocol, transport, codec, input, capture,
-  # session, rendezvous, signal-dev) build and their tests run. capture/input
-  # compile as "unsupported" stubs until the X11 backends land (Phase 3).
+  # Linux: the portable crates and the Linux-only ones (ipc, input, entitlement,
+  # host: the system-mode broker/agent and the systemd unit text live there) build
+  # and their tests run; the X11 capture/input backends are smoke-tested against
+  # Xvfb; the rendezvous is also tested with `passkeys`; the browser viewer is
+  # type-checked for wasm32 (it is deployed to production from this tree and was
+  # not built in CI before).
   build-linux:
     name: build & test (Linux)
+    if: ${{ github.event_name != 'push' || github.ref != 'refs/heads/development' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -66,15 +117,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Clippy (portable crates)
+        with:
+          workspaces: |
+            . -> target
+            apps/web-viewer -> target
+      - name: Clippy (portable + Linux-only crates)
         run: >
           cargo clippy
           -p rmd-protocol -p rmd-transport -p rmd-codec
           -p rmd-input -p rmd-capture -p rmd-session
           -p rmd-rendezvous -p rmd-signal-dev
+          -p rmd-ipc -p rmd-entitlement -p rmd-host
           --all-targets -- -D warnings
-      - name: Test (portable crates)
+      - name: Test (portable + Linux-only crates)
         # Bound a hung test (a flaky deadlock has run 60+ min before) so it fails
         # fast instead of blocking the whole run. Generous vs. normal compile+test.
         timeout-minutes: 30
@@ -82,6 +139,12 @@ jobs:
           cargo test
           -p rmd-protocol -p rmd-transport -p rmd-codec
           -p rmd-session -p rmd-rendezvous
+          -p rmd-ipc -p rmd-input -p rmd-entitlement -p rmd-host
+      - name: Test rendezvous with passkeys
+        timeout-minutes: 15
+        run: cargo test -p rmd-rendezvous --features passkeys
+      - name: Web viewer (wasm32) type-check
+        run: cargo check --manifest-path apps/web-viewer/Cargo.toml --target wasm32-unknown-unknown --locked
       # Validate the X11 capture + input backends against a headless Xvfb server.
       - name: X11 backends smoke (Xvfb)
         run: |
@@ -97,11 +160,44 @@ jobs:
           DISPLAY=:99 cargo run -q -p rmd-capture --example capture_smoke
           DISPLAY=:99 cargo run -q -p rmd-input --example input_smoke
 
-  # Supply-chain gate: advisories, licenses, banned crates, and — critically —
-  # that no external git/unknown sources sneak in (the WebRTC engine, rtci, comes
-  # from crates.io). cargo-deny's `check advisories` already scans the
-  # RustSec DB, so a separate cargo-audit pass is redundant (and the docker action
-  # tripped over the pinned rust-toolchain) — dropped it; the job name is unchanged.
+  # The cheap gate that also runs on a push to development: format and clippy of
+  # the workspace (everything heavier ran on the PR that was merged).
+  check:
+    name: check (format, clippy)
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/development' }}
+    # The self-hosted Linux runner RUNNER_LINUX_X64 names, else ubuntu-24.04 (always the image on a fork's pull_request).
+    runs-on: ${{ fromJSON((startsWith(github.event_name, 'pull_request') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || (startsWith(vars.RUNNER_LINUX_X64, '[') && vars.RUNNER_LINUX_X64 || format('"{0}"', vars.RUNNER_LINUX_X64 || 'ubuntu-24.04'))) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            nasm pkg-config clang \
+            libx11-dev libxext-dev libxtst-dev libxdamage-dev libxcb1-dev \
+            libxkbcommon-dev libwayland-dev libasound2-dev \
+            libpipewire-0.3-dev libspa-0.2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: >
+          cargo clippy
+          -p rmd-protocol -p rmd-transport -p rmd-codec
+          -p rmd-input -p rmd-capture -p rmd-session
+          -p rmd-rendezvous -p rmd-signal-dev
+          -p rmd-ipc -p rmd-entitlement -p rmd-host
+          --all-targets -- -D warnings
+
+  # Supply-chain gate: advisories (direct and transitive, unsound and unmaintained
+  # included — deny.toml), licenses, banned crates, and — critically — that no
+  # external git/unknown sources sneak in (the WebRTC engine, rtci, comes from
+  # crates.io). cargo-deny's `check advisories` already scans the RustSec DB, so a
+  # separate cargo-audit pass is redundant — dropped; the job name is unchanged.
+  # Runs on every trigger: it is 30 s.
   supply-chain:
     name: supply chain (deny + audit)
     runs-on: ubuntu-latest
@@ -117,12 +213,21 @@ jobs:
           tool: cargo-deny
       - name: cargo-deny
         run: cargo deny check advisories licenses bans sources
+      - name: cargo-deny (web viewer lockfile)
+        run: cargo deny --manifest-path apps/web-viewer/Cargo.toml check advisories sources bans
 
   # Fuzz the untrusted-input parsers (protobuf decode, file-transfer state
   # machine, signaling frame) for a short time each. Uses nightly + cargo-fuzz;
   # the crates' stable `*_fuzz_smoke`/`fuzz_smoke` tests run in the normal jobs.
+  # Path-gated on pull requests (see `changes`); always on main / tags / dispatch;
+  # never on a push to development. The fuzz workspace's target dir is cached
+  # under its own key (it is a separate workspace with its own `Cargo.lock`), so
+  # the ASAN build is not redone from scratch every run (about 9 of the job's 12
+  # minutes were that rebuild).
   fuzz:
     name: fuzz (short)
+    needs: changes
+    if: ${{ needs.changes.outputs.fuzz == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/development') }}
     runs-on: ubuntu-latest
     # cargo-fuzz needs nightly (-Z sanitizer flags). The repo's rust-toolchain.toml
     # pins 1.92.0 and overrides the installed nightly per-directory, so force
@@ -150,6 +255,8 @@ jobs:
         with:
           toolchain: nightly-2026-07-20
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --locked
       - name: Run fuzz targets (60s each)
@@ -159,8 +266,11 @@ jobs:
           done
 
   # Windows: Phase 3 target. Build the portable, non-GUI crates only for now.
+  # Non-blocking and never failed in 70 runs, so it runs where it gates a release:
+  # main, tags and manual dispatch.
   build-windows:
     name: build (Windows) [Phase 3]
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: windows-latest
     continue-on-error: true
     steps:

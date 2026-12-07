@@ -239,6 +239,21 @@ other way round. Update both ends.
   before building (the build died deep inside `libspa-sys` after minutes otherwise), names
   them in the apt hint, and builds with `--locked`.
 
+### CI
+- **About 60 % fewer job-minutes per merged PR** (readiness audit 3.8), with more coverage:
+  the fuzz workspace has a committed `fuzz/Cargo.lock` and its own `rust-cache` key (the
+  ASAN rebuild was ~9 of its 12 minutes, 40 % of all CI time) and runs on pull requests only
+  when the fuzzed code changed, always on `main`, tags and dispatch; a push to
+  `development` (the merge of a PR that was just tested) runs only format / clippy / supply
+  chain instead of the full suites; the non-blocking Windows build runs on `main`, tags and
+  dispatch; superseded PR runs are cancelled. Triggers: push, pull request, `v*` tags,
+  manual dispatch (no cron). Added coverage: the Linux job tests `rmd-ipc`, `rmd-input`,
+  `rmd-entitlement` and `rmd-host` (system-mode broker/agent, unit generation), the
+  rendezvous with `--features passkeys`, type-checks the browser viewer for wasm32 (never
+  built in CI before), runs the installer verification harness, and cargo-deny also scans the
+  web viewer's lockfile. The `rendezvous_e2e` startup flake (5 s address timeout while the
+  database migrated on a busy runner) is fixed by binding before `init_state`.
+
 ## [0.9.4] - 2026-12-06
 
 rtci 0.6.8: a lost packet is asked for at once, and a bug that could silence the viewer's

@@ -94,9 +94,13 @@ fn connect_two_peers_through_real_rendezvous() {
                 token_ttl_secs: None,
                 turn: None,
             };
-            let state = init_state(cfg).await.unwrap();
+            // Bind and publish the address BEFORE opening + migrating the database:
+            // `init_state` has taken longer than the 5 s the test waited on a busy
+            // runner (CI 47493695586); a client that connects early just waits in
+            // the accept backlog until `serve` starts.
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             addr_tx.send(listener.local_addr().unwrap()).unwrap();
+            let state = init_state(cfg).await.unwrap();
             serve(state, listener).await.unwrap();
         });
     });
