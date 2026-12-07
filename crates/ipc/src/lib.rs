@@ -30,8 +30,9 @@ pub const DEFAULT_SOCKET_PATH: &str = "/run/rmd/agent.sock";
 pub const SOCKET_PATH_ENV: &str = "RMD_AGENT_SOCKET";
 
 /// Hard cap on a single framed message (safety against a corrupt/huge length
-/// prefix). 64 MiB is far above any real encoded access unit.
-const MAX_FRAME_BYTES: u32 = 64 * 1024 * 1024;
+/// prefix, and against a local peer making the broker allocate at will: M4).
+/// An encoded 4K key frame is well under 2 MiB; 8 MiB leaves ample room.
+const MAX_FRAME_BYTES: u32 = 8 * 1024 * 1024;
 
 /// Resolve the socket path: [`SOCKET_PATH_ENV`] if set, else [`DEFAULT_SOCKET_PATH`].
 pub fn socket_path() -> std::path::PathBuf {

@@ -111,6 +111,15 @@ other way round. Update both ends.
   `filexfer::tests::chunk_past_the_offered_size_is_refused_without_writing`,
   `oversized_or_badly_named_offers_are_refused_before_any_write`,
   `offers_wait_for_consent_unless_auto_accept`, `received_file_never_overwrites_an_existing_one`.
+- **M4 — the system-mode broker accepts a capture agent only from root, the greeter accounts,
+  or the owner of the active seat0 session.** It accepted any uid ≥ 1000, so any local account
+  on a multi-user Linux host in system mode could connect to `/run/rmd/agent.sock`, send
+  `Hello` and replace the real session's capture with frames of its choosing while the remote
+  operator's input still went to the real session. The broker now asks logind
+  (`loginctl show-seat seat0 -p ActiveSession`, `show-session … -p User`) at connect time;
+  `RMD_BROKER_ALLOW_UIDS` (comma-separated) adds uids for setups without a seat0. The IPC frame
+  cap drops from 64 MiB to 8 MiB. Test: `broker::tests::
+  only_root_greeter_and_the_active_seat0_user_may_feed_the_broker`.
 - **M6 — the connection-password throttle is host-global.** It was per connection and reset
   on disconnect, so each reconnect (one DTLS handshake) bought three fresh guesses. Failures
   from every peer now accumulate for the host's lifetime: after 10 the host refuses password

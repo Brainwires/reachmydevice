@@ -409,11 +409,19 @@ async fn agent_conn(
     writer.abort();
 }
 
-/// Which peer uids may feed the broker. Socket file permissions are the primary
-/// gate (rmd-group only); this is defense in depth.
+/// Which peer uids may feed the broker. The socket is world-connectable (the
+/// greeter cannot hold the `rmd` group), so this check is THE gate (M4): only
+/// root, the display-manager greeter accounts, and the user who owns the
+/// **active session on seat0** (asked of logind at connect time) may become the
+/// screen source. Any other local account would otherwise be able to replace the
+/// real session's capture with frames of its choosing while the remote
+/// operator's input still lands in the real session.
 struct AllowedUids {
     /// Greeter accounts (gdm/sddm/lightdm) resolved at startup.
     greeters: Vec<u32>,
+    /// Extra uids from `RMD_BROKER_ALLOW_UIDS` (comma-separated), for setups
+    /// without a logind seat0 (nested / virtual displays). Empty by default.
+    extra: Vec<u32>,
 }
 
 impl AllowedUids {
@@ -422,13 +430,80 @@ impl AllowedUids {
             .iter()
             .filter_map(|n| uid_of(n))
             .collect();
-        Self { greeters }
+        let extra = std::env::var("RMD_BROKER_ALLOW_UIDS")
+            .ok()
+            .map(|v| v.split(',').filter_map(|s| s.trim().parse().ok()).collect())
+            .unwrap_or_default();
+        Self { greeters, extra }
     }
 
-    /// Accept root, regular users (uid ≥ 1000), and the display-manager greeter
-    /// accounts. Rejects other system accounts.
+    /// Accept root, the greeter accounts, the configured extra uids, and the uid
+    /// of the active seat0 session (queried now).
     fn permits(&self, uid: u32) -> bool {
-        uid == 0 || uid >= 1000 || self.greeters.contains(&uid)
+        self.permits_with(uid, active_seat0_uid())
+    }
+
+    /// [`permits`](Self::permits) with the active seat0 uid supplied (tests).
+    fn permits_with(&self, uid: u32, active_seat0: Option<u32>) -> bool {
+        uid == 0
+            || self.greeters.contains(&uid)
+            || self.extra.contains(&uid)
+            || active_seat0 == Some(uid)
+    }
+}
+
+/// The uid owning the active logind session on `seat0`, via
+/// `loginctl show-seat seat0 -p ActiveSession` and `show-session <id> -p User`.
+/// `None` when there is no seat0, no active session, or logind is absent.
+fn active_seat0_uid() -> Option<u32> {
+    let out = std::process::Command::new("loginctl")
+        .args(["show-seat", "seat0", "-p", "ActiveSession", "--value"])
+        .output()
+        .ok()?;
+    let session = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || session.is_empty() {
+        return None;
+    }
+    let out = std::process::Command::new("loginctl")
+        .args(["show-session", &session, "-p", "User", "--value"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AllowedUids;
+
+    /// M4: an arbitrary local account (uid >= 1000) is NOT a valid screen source;
+    /// only root, the greeters, an explicitly allowed uid, and the owner of the
+    /// active seat0 session are.
+    #[test]
+    fn only_root_greeter_and_the_active_seat0_user_may_feed_the_broker() {
+        let allowed = AllowedUids {
+            greeters: vec![120],
+            extra: vec![1500],
+        };
+        // The active seat0 session belongs to uid 1000.
+        assert!(allowed.permits_with(0, Some(1000)));
+        assert!(allowed.permits_with(120, Some(1000)));
+        assert!(allowed.permits_with(1000, Some(1000)));
+        assert!(
+            allowed.permits_with(1500, Some(1000)),
+            "RMD_BROKER_ALLOW_UIDS"
+        );
+        assert!(
+            !allowed.permits_with(1001, Some(1000)),
+            "another local user"
+        );
+        assert!(!allowed.permits_with(65534, Some(1000)), "nobody");
+        assert!(!allowed.permits_with(999, Some(1000)), "a system account");
+        // Without an active seat0 session only root / greeters / extras pass.
+        assert!(!allowed.permits_with(1000, None));
+        assert!(allowed.permits_with(0, None));
     }
 }
 
