@@ -248,6 +248,17 @@ pub async fn register_device(
         }
     };
 
+    // A device that presents an identity key must register under that key's
+    // fingerprint (L3): otherwise anyone could squat another user's `device_id`
+    // (shown in UIs) and lock that device out ("already registered to another
+    // account"). The console's placeholder `public_key: "browser"` (no key) is
+    // exempt — it is not a key — as is any other non-key string.
+    if !device_id_is_for_key(&body.device_id, &body.public_key) {
+        return Err(AppError::BadRequest(
+            "device_id must be the fingerprint of public_key".into(),
+        ));
+    }
+
     // Find or create the device, enforcing single ownership.
     let existing: Option<(i64, i64)> =
         sqlx::query_as("SELECT id, user_id FROM devices WHERE device_id = ?")
@@ -295,6 +306,15 @@ pub async fn register_device(
         token,
         device_id: body.device_id,
     }))
+}
+
+/// Whether `device_id` is the fingerprint of `public_key` when the latter is an
+/// actual 32-byte hex key; a non-key string (the console's `"browser"`) passes.
+fn device_id_is_for_key(device_id: &str, public_key: &str) -> bool {
+    match hex::decode(public_key) {
+        Ok(pk) if pk.len() == 32 => device_id_from_public_key(&pk) == device_id,
+        _ => true,
+    }
 }
 
 /// Issue a fresh bearer token for `device_pk`: invalidate the device's prior
@@ -1105,5 +1125,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(hash.starts_with("$argon2id$"));
+    }
+
+    /// L3: a registration that presents a real key must use that key's
+    /// fingerprint as `device_id`; a placeholder (the browser console) is exempt.
+    #[test]
+    fn device_registration_binds_device_id_to_the_key() {
+        let pk = [9u8; 32];
+        let hex_pk = hex::encode(pk);
+        let id = super::device_id_from_public_key(&pk);
+        assert!(super::device_id_is_for_key(&id, &hex_pk));
+        assert!(!super::device_id_is_for_key(
+            "ab".repeat(16).as_str(),
+            &hex_pk
+        ));
+        assert!(
+            !super::device_id_is_for_key(&id.to_uppercase(), &hex_pk) || id == id.to_uppercase()
+        );
+        assert!(super::device_id_is_for_key("anything", "browser"));
+        assert!(super::device_id_is_for_key("anything", ""));
     }
 }

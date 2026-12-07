@@ -186,7 +186,19 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
             .route("/app/", get(webviewer_unavailable))
     };
 
-    app.layer(tower_http::trace::TraceLayer::new_for_http())
+    // The request span carries method + path only: a `?token=` / `?ticket=`
+    // query must not land in the logs (L1).
+    app.layer(
+        tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |req: &axum::http::Request<_>| {
+                tracing::info_span!(
+                    "request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                )
+            },
+        ),
+    )
 }
 
 /// Serve the app on an already-bound listener (keeps `axum` out of callers).

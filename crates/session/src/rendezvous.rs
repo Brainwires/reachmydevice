@@ -176,6 +176,25 @@ fn mark_inherited_fds_cloexec() {
     }
 }
 
+/// The `/ws` URL for one connection attempt: `?ticket=` when a one-time ticket was
+/// minted, else the deprecated `?token=` form (the token then appears in the URL).
+fn signaling_url(ws_url: &str, token: &str, ticket: Option<&str>) -> String {
+    match ticket {
+        Some(t) => format!("{ws_url}?ticket={t}"),
+        None => format!("{ws_url}?token={token}"),
+    }
+}
+
+/// Mint a one-time WebSocket ticket over the REST API (blocking client on the
+/// blocking pool) with the bearer token in the `Authorization` header.
+async fn mint_ws_ticket(ws_url: &str, token: &str) -> anyhow::Result<String> {
+    let base = crate::account::rest_base_from_ws(ws_url);
+    let token = token.to_string();
+    tokio::task::spawn_blocking(move || crate::account::AccountClient::new(&base).ws_ticket(&token))
+        .await
+        .map_err(|e| anyhow::anyhow!("ws-ticket task: {e}"))?
+}
+
 /// How long [`restart_in_place`] (and the host's signal handler) waits for the
 /// transport drivers to release their TURN allocations before exiting.
 pub const TURN_RELEASE_BEFORE_EXIT: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -268,11 +287,20 @@ async fn run(
 
     loop {
         // (Re)connect + re-authenticate (registers this device's socket again).
-        // The token is in the URL, so rebuild it each attempt — a 401 refresh below
-        // may have replaced it. `connect_async` is wrapped in a timeout so a wedged
-        // resolver can't hang the loop indefinitely (see CONNECT_TIMEOUT); a timeout
-        // is treated as a connect failure so it counts toward the watchdog.
-        let url = format!("{ws_url}?token={token}");
+        // Prefer a one-time ticket minted with the bearer token in a header, so
+        // the long-lived token stays out of the URL (L1); a server without
+        // `/api/ws-ticket` (or an unreachable REST side) falls back to `?token=`.
+        // Rebuilt each attempt — a ticket is single use, and a 401 refresh below
+        // may have replaced the token. `connect_async` is wrapped in a timeout so
+        // a wedged resolver can't hang the loop indefinitely (see CONNECT_TIMEOUT);
+        // a timeout is treated as a connect failure so it counts toward the watchdog.
+        let url = match mint_ws_ticket(&ws_url, &token).await {
+            Ok(ticket) => signaling_url(&ws_url, &token, Some(&ticket)),
+            Err(e) => {
+                tracing::debug!(error = %e, "no ws ticket; connecting with the bearer token");
+                signaling_url(&ws_url, &token, None)
+            }
+        };
         // TLS: the app's client config (X25519MLKEM768 offered first; tls.rs).
         let attempt = tokio::time::timeout(
             CONNECT_TIMEOUT,
@@ -466,6 +494,21 @@ async fn run(
             Err(e) => tracing::warn!(error = %e, "rendezvous connection lost; reconnecting"),
         }
         tokio::time::sleep(backoff).await;
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::signaling_url;
+
+    /// L1: with a ticket the long-lived bearer token is not in the URL at all.
+    #[test]
+    fn signaling_url_keeps_the_token_out_when_a_ticket_exists() {
+        let with = signaling_url("wss://rz.example/ws", "SECRET-TOKEN", Some("t1"));
+        assert_eq!(with, "wss://rz.example/ws?ticket=t1");
+        assert!(!with.contains("SECRET-TOKEN"));
+        let without = signaling_url("wss://rz.example/ws", "SECRET-TOKEN", None);
+        assert_eq!(without, "wss://rz.example/ws?token=SECRET-TOKEN");
     }
 }
 

@@ -177,6 +177,22 @@ other way round. Update both ends.
   like login (it ran inline on the async executor, 64 MiB and ~100 ms per request, outside
   `argon2_gate`); usernames are capped at 64 bytes and passwords at 1024. Test:
   `api::tests::register_hash_waits_for_the_argon2_gate`.
+- **Lows.** L1: native clients mint a one-time ticket (`GET /api/ws-ticket`, bearer in a
+  header) and open `/ws?ticket=`; the 90-day device token no longer rides in the URL (a
+  server without the endpoint falls back to `?token=`), and the rendezvous' request span
+  carries method + path only, never the query. L3: a device registering with a real key must
+  use that key's fingerprint as `device_id` (squatting another user's id is refused; the
+  console's `"browser"` placeholder is exempt). L4: `rmdd set password|token` read the secret
+  from stdin when omitted (see M6). L5: peer-supplied device names are logged with `{:?}`.
+  L7: `docs/unsafe-audit.md` is a real inventory again. L8: `rmdd` parks without an identity
+  (see H1). **Deferred:** L2 (lockout keyed on username + client IP: needs a design for the
+  passkey / shared-IP cases; the trade-off is now documented in the threat model, A7),
+  L6 (`set_var` race in the X11 capture backend: pass the display to `x11rb` instead;
+  documented in the unsafe audit), L9 (`Zeroizing` settings values: touches the whole
+  settings API), L10 (`allow_classical_pairing` per-pairing confirmation / dropping v1: a UX
+  change on the viewer's pairing screen). INFO items: the pairing-code alphabet comment and
+  modulo bias are fixed (rejection sampling); `/api/ice`'s Google STUN fallback and the
+  `x-forwarded-for` first-element note remain as they were.
 - **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
   lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
   marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses
