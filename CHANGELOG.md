@@ -4,6 +4,8 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
 Security fix train from the 2026-12-07 reviews (security review of 0.9.4, readiness/docs/testing
 audit, dependency audit). **Breaking between 0.9.x and this version:** the identity-proof format
 changed (see Security); a 0.9.x viewer and a host of this version refuse each other, and the
