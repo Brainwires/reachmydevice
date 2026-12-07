@@ -88,7 +88,7 @@ fn end_to_end_encode_transport_decode() {
                 TransportEvent::LocalSignal(SignalMsg::Candidate(s)) => {
                     viewer.feed_signal(SignalMsg::Candidate(s))
                 }
-                TransportEvent::Connected => host_connected = true,
+                TransportEvent::Connected { .. } => host_connected = true,
                 _ => {}
             }
         }
@@ -103,7 +103,7 @@ fn end_to_end_encode_transport_decode() {
                 TransportEvent::LocalSignal(SignalMsg::Candidate(s)) => {
                     host.feed_signal(SignalMsg::Candidate(s))
                 }
-                TransportEvent::Connected => viewer_connected = true,
+                TransportEvent::Connected { .. } => viewer_connected = true,
                 TransportEvent::Video { annexb, .. } => {
                     if let Ok(Some(frame)) = decoder.decode(&annexb) {
                         decoded_dims = Some((frame.width, frame.height));

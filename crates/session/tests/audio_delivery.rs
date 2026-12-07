@@ -73,14 +73,14 @@ fn audio_survives_encode_transport_decode() {
         for ev in drain(&host) {
             match ev {
                 TransportEvent::LocalSignal(msg) => viewer.feed_signal(msg),
-                TransportEvent::Connected => host_connected = true,
+                TransportEvent::Connected { .. } => host_connected = true,
                 _ => {}
             }
         }
         for ev in drain(&viewer) {
             match ev {
                 TransportEvent::LocalSignal(msg) => host.feed_signal(msg),
-                TransportEvent::Connected => viewer_connected = true,
+                TransportEvent::Connected { .. } => viewer_connected = true,
                 TransportEvent::Data(bytes) => {
                     // The real delivered bytes → protocol envelope → Opus → PCM.
                     if let Ok(env) = proto::decode(&bytes) {

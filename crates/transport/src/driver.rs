@@ -657,8 +657,14 @@ async fn event_loop(
         drain_events(driver, event_tx, state, &mut connected);
 
         // 2b. A lost connection (host) or a new-session offer (viewer) asks us to
-        //     rebuild a fresh peer connection rather than patch this one.
+        //     rebuild a fresh peer connection rather than patch this one. A session
+        //     that was up is over now: say so, so the app drops what it derived
+        //     from it (authorization, channel binding) before anything from the
+        //     next peer connection arrives (H3).
         if state.rebuild {
+            if connected {
+                let _ = event_tx.send(TransportEvent::Disconnected);
+            }
             return Ok(LoopOutcome::Reconnect(state.pending_offer.take()));
         }
 
@@ -959,7 +965,12 @@ fn drain_events(
                 RTCPeerConnectionState::Connected => {
                     if !*connected {
                         *connected = true;
-                        let _ = event_tx.send(TransportEvent::Connected);
+                        let (local_fingerprint, remote_fingerprint) =
+                            session_fingerprints(driver.pc_mut());
+                        let _ = event_tx.send(TransportEvent::Connected {
+                            local_fingerprint,
+                            remote_fingerprint,
+                        });
                     }
                 }
                 // Connection lost. A browser reload (or any reconnect) brings a
@@ -1028,6 +1039,51 @@ fn drain_events(
             _ => {}
         }
     }
+}
+
+/// The DTLS certificate fingerprints of a connected session, RFC 8122 form
+/// (`"SHA-256 AB:CD:…"`, upper case): ours from the local description the engine
+/// wrote from our own certificate, the peer's as the SHA-256 of the DER
+/// certificate its DTLS handshake verified (`get_remote_certificates`, empty
+/// until the handshake completes, so only read once the connection is up). The
+/// peer's `a=fingerprint` SDP line is never used: it is unauthenticated signaling
+/// that a relay rewrites at will.
+fn session_fingerprints(pc: &RTCPeerConnection) -> (String, String) {
+    let local = pc
+        .local_description()
+        .and_then(|d| fingerprint_from_sdp(&d.sdp))
+        .unwrap_or_default();
+    let remote = pc
+        .dtls_transports()
+        .first()
+        .and_then(|t| t.get_remote_certificates().first().cloned())
+        .map(|der| certificate_fingerprint(&der))
+        .unwrap_or_default();
+    if local.is_empty() || remote.is_empty() {
+        tracing::warn!(
+            local = local.is_empty(),
+            remote = remote.is_empty(),
+            "transport: a DTLS fingerprint is unavailable on Connected"
+        );
+    }
+    (local, remote)
+}
+
+/// RFC 8122 SHA-256 fingerprint of a DER certificate, as `"SHA-256 AB:CD:…"`.
+pub fn certificate_fingerprint(der: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(der);
+    let hex: Vec<String> = digest.iter().map(|b| format!("{b:02X}")).collect();
+    format!("SHA-256 {}", hex.join(":"))
+}
+
+/// The first `a=fingerprint:` attribute of an SDP, normalised to the form of
+/// [`certificate_fingerprint`] (`"SHA-256 AB:CD:…"`).
+pub fn fingerprint_from_sdp(sdp: &str) -> Option<String> {
+    sdp.lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("a=fingerprint:"))
+        .map(|rest| rest.trim().to_ascii_uppercase())
 }
 
 /// Drain inbound RTP (→ reassembled video) and data-channel messages.

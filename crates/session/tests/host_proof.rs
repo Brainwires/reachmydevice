@@ -34,10 +34,10 @@ impl Signaling for ChanSignaling {
     }
 }
 
-/// How the fake host answers each viewer `Hello`. Gets the Hello, the host's own
-/// DTLS fingerprint (from its offer; what the proof is bound to) and the
-/// fingerprints the transport reported, returns the envelopes to send back.
-type OnHello = Arc<dyn Fn(&proto::Hello, &str, &str) -> Vec<proto::Envelope> + Send + Sync>;
+/// How the fake host answers each viewer `Hello`. Gets the Hello and the
+/// session's channel binding (from the fingerprints the transport reported on
+/// `Connected`; what the proofs are bound to), returns the envelopes to send back.
+type OnHello = Arc<dyn Fn(&proto::Hello, &[u8; 32]) -> Vec<proto::Envelope> + Send + Sync>;
 
 /// What the fake host observed.
 #[derive(Default)]
@@ -65,16 +65,9 @@ fn start(on_hello: OnHello) -> (ViewerSession, Arc<Mutex<Seen>>) {
         std::thread::Builder::new()
             .name("fake-host".into())
             .spawn(move || {
-                let mut local_fp = String::new();
-                let mut remote_fp = String::new();
+                let mut binding = [0u8; 32];
                 loop {
                     while let Ok(msg) = viewer_to_host_rx.try_recv() {
-                        if let SignalMsg::Answer(json) = &msg
-                            && let Some(fp) =
-                                rmd_session::identity::fingerprint_from_session_json(json)
-                        {
-                            remote_fp = fp;
-                        }
                         host.feed_signal(msg);
                     }
                     let Some(ev) = host.recv_event_timeout(Duration::from_millis(4)) else {
@@ -82,22 +75,26 @@ fn start(on_hello: OnHello) -> (ViewerSession, Arc<Mutex<Seen>>) {
                     };
                     match ev {
                         TransportEvent::LocalSignal(msg) => {
-                            if let SignalMsg::Offer(json) = &msg
-                                && let Some(fp) =
-                                    rmd_session::identity::fingerprint_from_session_json(json)
-                            {
-                                local_fp = fp;
-                            }
                             if host_to_viewer_tx.send(msg).is_err() {
                                 return;
                             }
+                        }
+                        TransportEvent::Connected {
+                            local_fingerprint,
+                            remote_fingerprint,
+                        } => {
+                            // Host side: the viewer is the remote.
+                            binding = rmd_session::identity::session_binding(
+                                &remote_fingerprint,
+                                &local_fingerprint,
+                            );
                         }
                         TransportEvent::Data(bytes) => {
                             if let Ok(env) = proto::decode(&bytes)
                                 && let Some(Payload::Hello(h)) = env.payload
                             {
                                 seen.lock().unwrap().hellos.push(h.clone());
-                                for reply in on_hello(&h, &local_fp, &remote_fp) {
+                                for reply in on_hello(&h, &binding) {
                                     host.send_data(bytes::Bytes::from(proto::encode(&reply)));
                                 }
                             }
@@ -184,7 +181,7 @@ fn is_unverified_identity(u: &ViewerUpdate) -> bool {
 /// a password, and refuses to send one even when told to.
 #[test]
 fn password_required_without_host_proof_is_refused_and_no_password_leaves() {
-    let (viewer, seen) = start(Arc::new(|_h, _lfp, _rfp| {
+    let (viewer, seen) = start(Arc::new(|_h, _binding| {
         vec![proto::hello_ack_password_required(
             "connection password required",
         )]
@@ -225,7 +222,7 @@ fn password_required_without_host_proof_is_refused_and_no_password_leaves() {
 /// for the pinned device) must not yield `Paired(true)`.
 #[test]
 fn accepted_ack_without_host_proof_is_not_paired() {
-    let (viewer, _seen) = start(Arc::new(|_h, _lfp, _rfp| {
+    let (viewer, _seen) = start(Arc::new(|_h, _binding| {
         vec![proto::hello_ack_ok("imposter", 0, proto::VideoCodec::H264)]
     }));
     let updates = wait_for(&viewer, connect_timeout(), |u| {
@@ -260,12 +257,13 @@ fn signed_acks_prompt_for_the_password_and_pair() {
     let host_id = Arc::new(DeviceIdentity::generate().unwrap());
     let expected_id = host_id.device_id();
     let hid = host_id.clone();
-    let (viewer, seen) = start(Arc::new(move |h, local_fp, _remote_fp| {
+    let (viewer, seen) = start(Arc::new(move |h, binding| {
         let sign = |env: proto::Envelope| {
             proto::with_host_proof(
                 env,
                 hid.public_key_bytes().to_vec(),
-                hid.access_proof(local_fp.as_bytes()).to_vec(),
+                hid.access_proof(rmd_session::identity::ProofRole::Host, binding)
+                    .to_vec(),
             )
         };
         if h.password == "hunter2" {
@@ -313,6 +311,39 @@ fn signed_acks_prompt_for_the_password_and_pair() {
     );
     let hellos = seen.lock().unwrap().hellos.clone();
     assert!(hellos.iter().any(|h| h.password == "hunter2"));
+}
+
+/// H3 (viewer side): a host proof signed over a binding that is not this
+/// session's — the host's own fingerprint replaced, as a replayed `HelloAck` from
+/// another session would carry — is refused even though the key would verify.
+#[test]
+fn host_proof_over_another_sessions_binding_is_refused() {
+    let host_id = Arc::new(DeviceIdentity::generate().unwrap());
+    let hid = host_id.clone();
+    let (viewer, _seen) = start(Arc::new(move |_h, _binding| {
+        let other = rmd_session::identity::session_binding("SHA-256 00:11", "SHA-256 22:33");
+        vec![proto::with_host_proof(
+            proto::hello_ack_ok("host", 0, proto::VideoCodec::H264),
+            hid.public_key_bytes().to_vec(),
+            hid.access_proof(rmd_session::identity::ProofRole::Host, &other)
+                .to_vec(),
+        )]
+    }));
+    let updates = wait_for(&viewer, connect_timeout(), |u| {
+        matches!(u, ViewerUpdate::Paired(_))
+    });
+    assert!(
+        updates.iter().any(is_unverified_identity),
+        "unverified: {}",
+        describe(&updates)
+    );
+    assert!(
+        !updates
+            .iter()
+            .any(|u| matches!(u, ViewerUpdate::Paired(true))),
+        "never paired: {}",
+        describe(&updates)
+    );
 }
 
 fn describe(updates: &[ViewerUpdate]) -> String {

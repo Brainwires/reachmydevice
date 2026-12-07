@@ -19,6 +19,9 @@ serde_json.workspace = true
 
 # Random SSRC generation for the video send track.
 rand = "0.9"
+# SHA-256 of the peer's DTLS certificate (DER) for the `Connected` event's channel
+# binding (RFC 8122 fingerprint form). Pure Rust.
+sha2 = "0.10"
 
 # WebRTC via the sans-IO `rtci` engine (crates.io; MIT OR Apache-2.0), the
 # successor of the vendored `rtc` fork (ADR-0003). Everything we use

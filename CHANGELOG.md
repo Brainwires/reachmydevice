@@ -29,6 +29,44 @@ other way round. Update both ends.
   `host_proof_verifies_only_under_its_key_and_binding`, and the loopback
   `tests/host_proof.rs` (`password_required_without_host_proof_is_refused_and_no_password_leaves`,
   `accepted_ack_without_host_proof_is_not_paired`, `signed_acks_prompt_for_the_password_and_pair`).
+- **H3 — identity proofs are bound to both DTLS certificates, taken from the verified
+  peer certificate, in a versioned format; the transport reports a rebuild as `Disconnected`.**
+  The viewer's access proof and the host's identity proof used to sign only the signer's own
+  DTLS fingerprint, and each verifier took the value to compare against from the peer's SDP
+  (`a=fingerprint`), which it re-read on every `Answer` / `Offer`. A proof harvested by one
+  host of an account (or replayed from one session) could be presented to another host of the
+  same account by queueing it on the data channel and injecting a second `Answer` carrying the
+  harvested fingerprint; the transport's rebuild on that second answer did not emit
+  `Disconnected`, so the authorization it granted survived. Now:
+  - `TransportEvent::Connected { local_fingerprint, remote_fingerprint }`: the remote
+    fingerprint is the SHA-256 of the DER certificate the DTLS handshake **verified**
+    (`get_remote_certificates`), the local one is our own certificate's as the engine wrote
+    it into our local description; the peer's SDP is no longer parsed for it
+    (`identity::fingerprint_from_session_json` / `dtls_fingerprint_from_sdp` are gone).
+  - Proof format **v3** (`rmd-access-proof-v3`, protocol MINOR 8): the signed message is
+    `tag ‖ alg ‖ role ‖ public_key ‖ 0 ‖ binding`, with
+    `binding = SHA-256("rmd-dtls-pair-v1" ‖ len ‖ viewer_fp ‖ len ‖ host_fp)` over **both**
+    fingerprints (`identity::session_binding`), a role byte (viewer / host) and an algorithm
+    byte. The wire carries the algorithm (`ProofAlg`; `Hello.proof_alg`,
+    `HelloAck.host_proof_alg`), the first of the `alg` fields the post-quantum migration
+    table asks for, so a later signature scheme (ML-DSA) needs no flag day. A v2 proof
+    (`PROOF_ALG_UNSPECIFIED`) is refused. Both certificates are generated afresh per peer
+    connection, so the verifier's own certificate is the fresh challenge: a proof made
+    towards one host is useless towards any other, which removes the harvest-and-replay class.
+  - The transport emits `Disconnected` on **every** session rebuild (a second answer / offer
+    after negotiation, a requested restart) before anything from the next peer connection,
+    and the host and viewer drop their binding, authorization, view-only and password
+    state on it.
+  - **Breaking:** a 0.9.x viewer and a host of this version refuse each other's proofs (and
+    the other way round); update both ends. The browser viewer sends no viewer proof (as
+    before) and gets the host's proof under the new rules (see H2).
+  Tests: `driver::tests::connected_reports_the_dtls_fingerprints_of_both_certificates`,
+  `a_second_answer_after_negotiation_emits_disconnected_before_the_rebuild` (virtual time),
+  `identity::tests::access_proof_is_bound_to_both_fingerprints`,
+  `access_proof_role_is_not_interchangeable`, `access_proof_requires_the_v3_algorithm_tag`,
+  `host::tests::authorize_rejects_a_proof_made_towards_another_host`,
+  `authorize_refuses_an_unversioned_proof`, and `tests/host_proof.rs::
+  host_proof_over_another_sessions_binding_is_refused`.
 - **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
   lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
   marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses

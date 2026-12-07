@@ -17,8 +17,7 @@ use rmd_input as input;
 use rmd_protocol as proto;
 use rmd_protocol::pb::envelope::Payload;
 use rmd_transport::{
-    IceServer, SignalMsg, Transport, TransportConfig, TransportEvent, TransportRole,
-    TransportSender,
+    IceServer, Transport, TransportConfig, TransportEvent, TransportRole, TransportSender,
 };
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -145,20 +144,31 @@ struct AccessControl {
 }
 
 impl AccessControl {
-    /// Decide whether a `Hello` is authorized. `binding` is the DTLS fingerprint
-    /// of the actual session (from the viewer's answer), which the proof must be
-    /// signed over — defeating proof-replay by a malicious relay. Returns `Ok`
-    /// to accept, or an error whose message is the rejection reason.
-    fn authorize(&self, hello: &proto::Hello, binding: &[u8]) -> Result<(), String> {
+    /// Decide whether a `Hello` is authorized. `binding` is the channel binding of
+    /// the actual DTLS session ([`crate::identity::session_binding`] over the
+    /// viewer's verified certificate fingerprint and our own, as the transport
+    /// reported them on `Connected`), which the proof must be signed over —
+    /// defeating proof replay by a malicious relay or a harvesting host. `None`
+    /// (no session) rejects. Returns `Ok` to accept, or an error whose message is
+    /// the rejection reason.
+    fn authorize(&self, hello: &proto::Hello, binding: Option<&[u8; 32]>) -> Result<(), String> {
         if !self.require {
             return Ok(());
         }
         if hello.public_key.is_empty() || hello.signature.is_empty() {
             return Err("authorization required but viewer sent no identity proof".into());
         }
-        let device_id =
-            crate::identity::verify_access_proof(&hello.public_key, &hello.signature, binding)
-                .map_err(|e| format!("identity proof rejected: {e}"))?;
+        let Some(binding) = binding else {
+            return Err("no DTLS session binding for this Hello".into());
+        };
+        let device_id = crate::identity::verify_access_proof(
+            &hello.public_key,
+            &hello.signature,
+            hello.proof_alg,
+            crate::identity::ProofRole::Viewer,
+            binding,
+        )
+        .map_err(|e| format!("identity proof rejected: {e}"))?;
         if self.authorized.contains(&device_id) {
             Ok(())
         } else {
@@ -349,12 +359,13 @@ where
     tracing::info!(device = %cfg.device_name, "host ready; waiting for a viewer to connect");
     on_status(HostStatus::Waiting);
 
-    // The viewer's DTLS fingerprint (from its answer), used to bind its access
-    // proof to this session.
-    let mut remote_fingerprint: Option<String> = None;
-    // Our own DTLS fingerprint, from the offer we emit — the value the host signs
-    // into its identity proof so the viewer can authenticate this endpoint.
-    let mut local_fingerprint: Option<String> = None;
+    // The channel binding of the current DTLS session: a hash over the viewer's
+    // certificate fingerprint (the certificate our DTLS handshake verified) and
+    // our own, both from the transport's `Connected` event — never from the
+    // viewer's SDP, which a relay rewrites at will (H3). The viewer's access
+    // proof must be signed over it, and our identity proof is. `None` between
+    // sessions.
+    let mut binding: Option<[u8; 32]> = None;
     // Tracks the authorized-state edge so we surface "session active" only once,
     // when the viewer actually becomes authorized (not merely DTLS-connected).
     let mut was_authorized = false;
@@ -371,11 +382,6 @@ where
     // Control / event loop: forward peer signaling in, react to transport events.
     loop {
         while let Some(msg) = signal.try_recv() {
-            if let SignalMsg::Answer(json) = &msg {
-                if let Some(fp) = crate::identity::fingerprint_from_session_json(json) {
-                    remote_fingerprint = Some(fp);
-                }
-            }
             transport.feed_signal(msg);
         }
         // A different viewer device just took over. Tear down the current peer
@@ -402,23 +408,28 @@ where
         };
         match ev {
             TransportEvent::LocalSignal(msg) => {
-                if let SignalMsg::Offer(json) = &msg {
-                    if let Some(fp) = crate::identity::fingerprint_from_session_json(json) {
-                        local_fingerprint = Some(fp);
-                    }
-                }
                 if let Err(e) = signal.send(&msg) {
                     tracing::warn!(error=%e, "failed to send local signaling");
                 }
             }
-            TransportEvent::Connected => {
+            TransportEvent::Connected {
+                local_fingerprint,
+                remote_fingerprint,
+            } => {
                 // DTLS is up, but the viewer is NOT trusted yet — it must send a
                 // Hello we accept. Until then no capture, no video, no input.
                 connected.store(true, Ordering::Relaxed);
                 authorized.store(false, Ordering::Relaxed);
                 was_authorized = false;
                 view_only = false;
-                tracing::info!("viewer connected (DTLS); awaiting authorization");
+                binding = Some(crate::identity::session_binding(
+                    &remote_fingerprint,
+                    &local_fingerprint,
+                ));
+                tracing::info!(
+                    viewer_fingerprint = %remote_fingerprint,
+                    "viewer connected (DTLS); awaiting authorization"
+                );
             }
             TransportEvent::Disconnected => {
                 tracing::warn!("remote session ended");
@@ -426,6 +437,7 @@ where
                 authorized.store(false, Ordering::Relaxed);
                 was_authorized = false;
                 view_only = false;
+                binding = None;
                 // Release any keys/buttons the viewer left held, so nothing leaks
                 // stuck into the host (or the next session) after disconnect.
                 if let Some(inj) = injector.as_deref_mut() {
@@ -448,9 +460,8 @@ where
                     video.as_mut(),
                     &access,
                     &authorized,
-                    remote_fingerprint.as_deref().unwrap_or_default().as_bytes(),
+                    binding.as_ref(),
                     cfg.identity.as_deref(),
-                    local_fingerprint.as_deref().unwrap_or_default().as_bytes(),
                     &cfg.device_name,
                     to_proto_codec(cfg.video_codec),
                     cfg.connect_password.as_deref(),
@@ -1100,9 +1111,8 @@ fn handle_control(
     video: &mut dyn VideoPlane,
     access: &AccessControl,
     authorized: &AtomicBool,
-    channel_binding: &[u8],
+    binding: Option<&[u8; 32]>,
     host_identity: Option<&crate::identity::DeviceIdentity>,
-    local_fingerprint: &[u8],
     device_name: &str,
     host_codec: proto::VideoCodec,
     connect_password: Option<&str>,
@@ -1150,7 +1160,7 @@ fn handle_control(
             let decision = proto::check_compatibility(env.protocol_major)
                 .map_err(|e| format!("{e}"))
                 .and_then(|()| check_codec_compatible(&h, host_codec))
-                .and_then(|()| access.authorize(&h, channel_binding));
+                .and_then(|()| access.authorize(&h, binding));
             // 4. Connection password (RealVNC-style). Checked separately from the
             // chain above so a missing/wrong password gets a *distinguishable* ack
             // (`password_required`), prompting the viewer to ask + retry — but only
@@ -1159,13 +1169,18 @@ fn handle_control(
             // Every ack the host sends carries its identity proof (bound to this
             // DTLS session), the `password_required` ones included: the viewer
             // authenticates the host BEFORE it discloses the connection password.
-            let signed = |ack: proto::Envelope| match host_identity {
-                Some(id) => proto::with_host_proof(
+            let signed = |ack: proto::Envelope| match (host_identity, binding) {
+                (Some(id), Some(binding)) => proto::with_host_proof(
                     ack,
                     id.public_key_bytes().to_vec(),
-                    id.access_proof(local_fingerprint).to_vec(),
+                    id.access_proof(crate::identity::ProofRole::Host, binding)
+                        .to_vec(),
                 ),
-                None => ack,
+                (Some(_), None) => {
+                    tracing::error!("no DTLS session binding; sending an unsigned HelloAck");
+                    ack
+                }
+                (None, _) => ack,
             };
             if decision.is_ok() {
                 if pw_throttle.locked() {
@@ -1425,14 +1440,19 @@ mod tests {
         }
     }
 
+    use crate::identity::{ProofRole, session_binding};
+
+    const FP_V: &str = "SHA-256 AA:BB:CC";
+    const FP_H: &str = "SHA-256 11:22:33";
+
     /// Build a viewer `Hello` carrying an access proof bound to `binding`.
-    fn authed_hello(id: &DeviceIdentity, binding: &[u8]) -> proto::Hello {
+    fn authed_hello(id: &DeviceIdentity, binding: &[u8; 32]) -> proto::Hello {
         let env = proto::hello_authenticated(
             "viewer",
             proto::Role::Viewer,
             0,
             id.public_key_bytes().to_vec(),
-            id.access_proof(binding).to_vec(),
+            id.access_proof(ProofRole::Viewer, binding).to_vec(),
         );
         match env.payload.unwrap() {
             proto::pb::envelope::Payload::Hello(h) => h,
@@ -1443,8 +1463,8 @@ mod tests {
     #[test]
     fn authorize_accepts_bound_proof_and_rejects_mitm() {
         let id = DeviceIdentity::generate().unwrap();
-        let fp = b"SHA-256 AA:BB:CC";
-        let hello = authed_hello(&id, fp);
+        let binding = session_binding(FP_V, FP_H);
+        let hello = authed_hello(&id, &binding);
 
         let mut authorized = HashSet::new();
         authorized.insert(id.device_id());
@@ -1453,30 +1473,80 @@ mod tests {
             authorized,
         };
 
-        // Correct device + matching session fingerprint → accepted.
-        assert!(access.authorize(&hello, fp).is_ok());
+        // Correct device + matching session binding → accepted.
+        assert!(access.authorize(&hello, Some(&binding)).is_ok());
 
-        // Same proof but a DIFFERENT fingerprint (a relay that MITM'd the DTLS
-        // and had to present its own cert) → rejected.
-        assert!(access.authorize(&hello, b"SHA-256 99:88:77").is_err());
+        // Same proof but a DIFFERENT viewer fingerprint (a relay that MITM'd the
+        // DTLS and had to present its own cert towards us) → rejected.
+        let relay = session_binding("SHA-256 99:88:77", FP_H);
+        assert!(access.authorize(&hello, Some(&relay)).is_err());
+        // No session at all → rejected.
+        assert!(access.authorize(&hello, None).is_err());
+    }
+
+    /// H3: the binding covers the HOST's own certificate too. A proof the viewer
+    /// made towards another host (same viewer certificate fingerprint, other host
+    /// fingerprint) — harvested by that host, or made for an injected answer —
+    /// does not verify here, whatever signaling claimed.
+    #[test]
+    fn authorize_rejects_a_proof_made_towards_another_host() {
+        let id = DeviceIdentity::generate().unwrap();
+        let mut authorized = HashSet::new();
+        authorized.insert(id.device_id());
+        let access = AccessControl {
+            require: true,
+            authorized,
+        };
+        // Our session: viewer FP_V, our own certificate FP_H.
+        let ours = session_binding(FP_V, FP_H);
+        // The viewer's proof towards host B (certificate 44:55:66).
+        let towards_b = authed_hello(&id, &session_binding(FP_V, "SHA-256 44:55:66"));
+        assert!(access.authorize(&towards_b, Some(&ours)).is_err());
+        // The genuine proof towards us still passes.
+        assert!(
+            access
+                .authorize(&authed_hello(&id, &ours), Some(&ours))
+                .is_ok()
+        );
+    }
+
+    /// A v2-format proof (no `proof_alg`) is refused even for an authorized
+    /// device: the format is versioned and the old one is gone.
+    #[test]
+    fn authorize_refuses_an_unversioned_proof() {
+        let id = DeviceIdentity::generate().unwrap();
+        let mut authorized = HashSet::new();
+        authorized.insert(id.device_id());
+        let access = AccessControl {
+            require: true,
+            authorized,
+        };
+        let binding = session_binding(FP_V, FP_H);
+        let mut hello = authed_hello(&id, &binding);
+        hello.proof_alg = proto::ProofAlg::Unspecified as i32;
+        assert!(access.authorize(&hello, Some(&binding)).is_err());
     }
 
     #[test]
     fn authorize_rejects_unknown_device_and_missing_proof() {
         let id = DeviceIdentity::generate().unwrap();
-        let fp = b"SHA-256 AA:BB:CC";
+        let binding = session_binding(FP_V, FP_H);
         let access = AccessControl {
             require: true,
             authorized: HashSet::new(), // empty → nobody authorized
         };
-        assert!(access.authorize(&authed_hello(&id, fp), fp).is_err());
+        assert!(
+            access
+                .authorize(&authed_hello(&id, &binding), Some(&binding))
+                .is_err()
+        );
 
         // No proof at all is rejected when authorization is required.
         let bare = match proto::hello("v", proto::Role::Viewer, 0).payload.unwrap() {
             proto::pb::envelope::Payload::Hello(h) => h,
             _ => unreachable!(),
         };
-        assert!(access.authorize(&bare, fp).is_err());
+        assert!(access.authorize(&bare, Some(&binding)).is_err());
     }
 
     #[test]
@@ -1502,7 +1572,7 @@ mod tests {
             proto::pb::envelope::Payload::Hello(h) => h,
             _ => unreachable!(),
         };
-        assert!(access.authorize(&bare, b"").is_ok());
+        assert!(access.authorize(&bare, None).is_ok());
     }
 
     /// A synthetic BGRA frame with a moving gradient (mirrors `tests/pipeline.rs`).
@@ -1554,14 +1624,14 @@ mod tests {
             for ev in drain(host) {
                 match ev {
                     TransportEvent::LocalSignal(s) => viewer.feed_signal(s),
-                    TransportEvent::Connected => *hc = true,
+                    TransportEvent::Connected { .. } => *hc = true,
                     _ => {}
                 }
             }
             for ev in drain(viewer) {
                 match ev {
                     TransportEvent::LocalSignal(s) => host.feed_signal(s),
-                    TransportEvent::Connected => *vc = true,
+                    TransportEvent::Connected { .. } => *vc = true,
                     TransportEvent::Video { .. } => *video += 1,
                     _ => {}
                 }

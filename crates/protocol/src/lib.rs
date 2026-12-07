@@ -20,8 +20,8 @@ pub mod pb {
 pub use pb::{
     AudioFrame, Bye, ClipboardKind, ClipboardUpdate, DisplayDescriptor, DisplayList, Envelope,
     FileAck, FileCancel, FileChunk, FileComplete, FileOffer, Hello, HelloAck, InputEvent, KeyEvent,
-    MouseButton, MouseMove, MouseScroll, Ping, Pong, RequestKeyframe, Role, SelectDisplay, SetZoom,
-    VideoCodec, ViewOnly, envelope, input_event,
+    MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, RequestKeyframe, Role,
+    SelectDisplay, SetZoom, VideoCodec, ViewOnly, envelope, input_event,
 };
 
 /// Protocol major version. **Incompatible across mismatches** — bump only on a
@@ -37,8 +37,12 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// MINOR 6 added the connection password (`Hello.password`,
 ///   `HelloAck.password_required`);
 /// MINOR 7 added digital zoom (`SetZoom`: viewer-driven crop rect the host
-///   magnifies and remaps pointer coords through).
-pub const PROTOCOL_MINOR: u32 = 7;
+///   magnifies and remaps pointer coords through);
+/// MINOR 8 versioned the identity proofs (`ProofAlg`; `Hello.proof_alg`,
+///   `HelloAck.host_proof_alg`) and moved them to the v3 format bound to both
+///   DTLS fingerprints. Not backward compatible for the proofs: a v2 proof is
+///   refused (pre-1.0 break, both ends update together).
+pub const PROTOCOL_MINOR: u32 = 8;
 
 /// Errors from encoding/decoding or handshake validation.
 #[derive(Debug, thiserror::Error)]
@@ -127,6 +131,7 @@ pub fn hello(device_name: impl Into<String>, role: Role, features: u64) -> Envel
         signature: Vec::new(),
         supported_video_codecs: native_supported_codecs(),
         password: String::new(),
+        proof_alg: ProofAlg::Unspecified as i32,
     }))
 }
 
@@ -148,6 +153,7 @@ pub fn hello_authenticated(
         signature,
         supported_video_codecs: native_supported_codecs(),
         password: String::new(),
+        proof_alg: ProofAlg::Ed25519V3 as i32,
     }))
 }
 
@@ -177,6 +183,7 @@ pub fn hello_ack_ok(
         host_proof: Vec::new(),
         video_codec: video_codec as i32,
         password_required: false,
+        host_proof_alg: ProofAlg::Unspecified as i32,
     }))
 }
 
@@ -198,6 +205,7 @@ pub fn hello_ack_ok_signed(
         host_proof,
         video_codec: video_codec as i32,
         password_required: false,
+        host_proof_alg: ProofAlg::Ed25519V3 as i32,
     }))
 }
 
@@ -213,6 +221,7 @@ pub fn with_host_proof(
     if let Some(pb::envelope::Payload::HelloAck(a)) = env.payload.as_mut() {
         a.host_public_key = host_public_key;
         a.host_proof = host_proof;
+        a.host_proof_alg = ProofAlg::Ed25519V3 as i32;
     }
     env
 }
@@ -228,6 +237,7 @@ pub fn hello_ack_reject(reason: impl Into<String>) -> Envelope {
         host_proof: Vec::new(),
         video_codec: VideoCodec::Unspecified as i32,
         password_required: false,
+        host_proof_alg: ProofAlg::Unspecified as i32,
     }))
 }
 
@@ -243,6 +253,7 @@ pub fn hello_ack_password_required(reason: impl Into<String>) -> Envelope {
         host_proof: Vec::new(),
         video_codec: VideoCodec::Unspecified as i32,
         password_required: true,
+        host_proof_alg: ProofAlg::Unspecified as i32,
     }))
 }
 

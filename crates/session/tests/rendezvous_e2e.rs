@@ -156,7 +156,7 @@ fn connect_two_peers_through_real_rendezvous() {
         for ev in drain(&host) {
             match ev {
                 TransportEvent::LocalSignal(msg) => host_rzv.send(&msg).unwrap(),
-                TransportEvent::Connected => host_connected = true,
+                TransportEvent::Connected { .. } => host_connected = true,
                 TransportEvent::Data(b) if b.as_ref() == b"ping-through-rendezvous" => {
                     data_delivered = true
                 }
@@ -171,7 +171,7 @@ fn connect_two_peers_through_real_rendezvous() {
         for ev in drain(&viewer) {
             match ev {
                 TransportEvent::LocalSignal(msg) => viewer_rzv.send(&msg).unwrap(),
-                TransportEvent::Connected => viewer_connected = true,
+                TransportEvent::Connected { .. } => viewer_connected = true,
                 _ => {}
             }
         }

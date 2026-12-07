@@ -151,6 +151,16 @@ struct Bridge {
     video: Option<Bytes>,
     host_data: Vec<Bytes>,
     viewer_data: Vec<Bytes>,
+    /// `(local, remote)` fingerprints each side reported on `Connected`.
+    host_fingerprints: Option<(String, String)>,
+    viewer_fingerprints: Option<(String, String)>,
+    /// The host's connection events in order: `true` = Connected, `false` =
+    /// Disconnected.
+    host_log: Vec<bool>,
+    /// Offers the host emitted (one per peer connection it built).
+    host_offers: usize,
+    /// The viewer's last answer, as relayed (replayed by the second-answer test).
+    viewer_answer: Option<String>,
 }
 
 impl Bridge {
@@ -161,11 +171,25 @@ impl Bridge {
                     if let SignalMsg::Candidate(c) = &msg {
                         self.host_candidates.push(c.clone());
                     }
+                    if let SignalMsg::Offer(_) = &msg {
+                        self.host_offers += 1;
+                    }
                     if let Some(viewer) = viewer {
                         let _ = viewer.cmd.send(DriverCmd::Signal(msg));
                     }
                 }
-                TransportEvent::Connected => self.host_connected = true,
+                TransportEvent::Connected {
+                    local_fingerprint,
+                    remote_fingerprint,
+                } => {
+                    self.host_connected = true;
+                    self.host_log.push(true);
+                    self.host_fingerprints = Some((local_fingerprint, remote_fingerprint));
+                }
+                TransportEvent::Disconnected => {
+                    self.host_connected = false;
+                    self.host_log.push(false);
+                }
                 TransportEvent::Data(d) => self.host_data.push(d),
                 _ => {}
             }
@@ -176,9 +200,19 @@ impl Bridge {
         while let Ok(event) = viewer.events.try_recv() {
             match event {
                 TransportEvent::LocalSignal(msg) => {
+                    if let SignalMsg::Answer(a) = &msg {
+                        self.viewer_answer = Some(a.clone());
+                    }
                     let _ = host.cmd.send(DriverCmd::Signal(msg));
                 }
-                TransportEvent::Connected => self.viewer_connected = true,
+                TransportEvent::Connected {
+                    local_fingerprint,
+                    remote_fingerprint,
+                } => {
+                    self.viewer_connected = true;
+                    self.viewer_fingerprints = Some((local_fingerprint, remote_fingerprint));
+                }
+                TransportEvent::Disconnected => self.viewer_connected = false,
                 TransportEvent::Video { annexb, .. } => {
                     self.video.get_or_insert(annexb);
                 }
@@ -336,6 +370,156 @@ fn host_and_viewer_carry_video_and_data_on_virtual_time() {
         "host -> viewer data"
     );
     assert_eq!(ended, (true, true), "both shut down and confirm");
+}
+
+/// `Connected` carries the DTLS fingerprints of the session: each side's remote
+/// one is the SHA-256 of the certificate its DTLS handshake verified, and it
+/// equals the other side's local one (what the engine wrote into its own
+/// description) — so the access proofs bind to the real endpoints, not to
+/// whatever the signaling path claimed (H3).
+#[test]
+fn connected_reports_the_dtls_fingerprints_of_both_certificates() {
+    let runtime = MockRuntime::new();
+    runtime.net().set_links(
+        HOST_IP,
+        VIEWER_IP,
+        LinkConfig::new().with_delay(Duration::from_millis(10)),
+    );
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        vec![],
+    );
+    let (viewer, viewer_loop) = peer(
+        &runtime,
+        TransportRole::Viewer,
+        SocketAddr::new(VIEWER_IP, 0),
+        vec![],
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        for _ in 0..2_000 {
+            bridge.pump(&host, Some(&viewer));
+            if bridge.connected() {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let host_done = shut_down(&host);
+        let viewer_done = shut_down(&viewer);
+        confirmed(&runtime, &host_done, 1_000).await;
+        confirmed(&runtime, &viewer_done, 1_000).await;
+        bridge
+    };
+    let (bridge, host_result, viewer_result) =
+        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    host_result.expect("host loop");
+    viewer_result.expect("viewer loop");
+    assert!(bridge.connected(), "both peers connect");
+    let (host_local, host_remote) = bridge.host_fingerprints.expect("host fingerprints");
+    let (viewer_local, viewer_remote) = bridge.viewer_fingerprints.expect("viewer fingerprints");
+    for fp in [&host_local, &host_remote, &viewer_local, &viewer_remote] {
+        assert!(
+            fp.starts_with("SHA-256 ") && fp.len() == "SHA-256 ".len() + 95,
+            "RFC 8122 SHA-256 form: {fp:?}"
+        );
+        assert_eq!(fp.as_str(), fp.to_ascii_uppercase(), "upper case: {fp:?}");
+    }
+    assert_eq!(
+        host_remote, viewer_local,
+        "the host's verified peer certificate is the viewer's own"
+    );
+    assert_eq!(
+        viewer_remote, host_local,
+        "the viewer's verified peer certificate is the host's own"
+    );
+    assert_ne!(
+        host_local, viewer_local,
+        "two certificates, two fingerprints"
+    );
+}
+
+/// A second answer after negotiation makes the host rebuild its peer connection
+/// (a re-announcing viewer). The session that was up is over at that moment, so
+/// `Disconnected` is emitted before the rebuild — and before any later
+/// `Connected` — so the app voids the old session's authorization and channel
+/// binding (H3: without this, a proof the attacker queued on the old data channel
+/// could be judged against a fingerprint from the injected answer).
+#[test]
+fn a_second_answer_after_negotiation_emits_disconnected_before_the_rebuild() {
+    let runtime = MockRuntime::new();
+    runtime.net().set_links(
+        HOST_IP,
+        VIEWER_IP,
+        LinkConfig::new().with_delay(Duration::from_millis(10)),
+    );
+    let (host, host_loop) = peer(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        vec![],
+    );
+    let (viewer, viewer_loop) = peer(
+        &runtime,
+        TransportRole::Viewer,
+        SocketAddr::new(VIEWER_IP, 0),
+        vec![],
+    );
+    let script = async {
+        let mut bridge = Bridge::default();
+        for _ in 0..2_000 {
+            bridge.pump(&host, Some(&viewer));
+            if bridge.connected() {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let connected_once = bridge.connected();
+        let offers_before = bridge.host_offers;
+        let log_before = bridge.host_log.clone();
+        // Replay the viewer's answer: the host's PC is stable, so this is the
+        // "answer after negotiation" path that rebuilds with a fresh offer.
+        let answer = bridge.viewer_answer.clone().expect("the viewer answered");
+        let _ = host.cmd.send(DriverCmd::Signal(SignalMsg::Answer(answer)));
+        for _ in 0..2_000 {
+            bridge.pump(&host, Some(&viewer));
+            // Stop once the pair is up again on the rebuilt connection.
+            if bridge.host_offers > offers_before && bridge.host_log.len() >= 3 {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let host_done = shut_down(&host);
+        let viewer_done = shut_down(&viewer);
+        confirmed(&runtime, &host_done, 1_000).await;
+        confirmed(&runtime, &viewer_done, 1_000).await;
+        (connected_once, offers_before, log_before, bridge)
+    };
+    let ((connected_once, offers_before, log_before, bridge), host_result, viewer_result) =
+        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    host_result.expect("host loop");
+    viewer_result.expect("viewer loop");
+    assert!(connected_once, "the pair connects first");
+    assert_eq!(log_before, vec![true], "one Connected before the replay");
+    assert!(
+        bridge.host_offers > offers_before,
+        "the host rebuilt with a fresh offer after the second answer"
+    );
+    let log = &bridge.host_log;
+    assert!(
+        log.len() >= 2 && !log[1],
+        "Disconnected follows the first Connected, before anything else: {log:?}"
+    );
+    // Whatever came after is a Connected of the rebuilt session, never a second
+    // Connected without a Disconnected in between.
+    for pair in log.windows(2) {
+        assert_ne!(
+            pair,
+            [true, true],
+            "no Connected without a Disconnected: {log:?}"
+        );
+    }
 }
 
 /// The negotiated DTLS version and key exchange group of `peer`'s transport, as

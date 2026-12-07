@@ -13,8 +13,7 @@ use rmd_codec as codec;
 use rmd_protocol as proto;
 use rmd_protocol::pb::envelope::Payload;
 use rmd_transport::{
-    IceServer, SignalMsg, Transport, TransportConfig, TransportEvent, TransportRole,
-    TransportSender,
+    IceServer, Transport, TransportConfig, TransportEvent, TransportRole, TransportSender,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -106,12 +105,14 @@ impl HostProofCheck {
 }
 
 /// The one place that decides whether a `HelloAck`'s host proof is acceptable.
-/// `binding` is this session's channel binding (see
-/// [`crate::identity::access_proof_message`]); `viewer_has_identity` says whether
-/// this viewer is an identified device (then a proof is mandatory).
+/// `binding` is this session's channel binding
+/// ([`crate::identity::session_binding`] over our own certificate fingerprint
+/// and the host's, both from the transport's `Connected` event);
+/// `viewer_has_identity` says whether this viewer is an identified device (then a
+/// proof is mandatory).
 pub fn check_host_proof(
     ack: &proto::HelloAck,
-    binding: &[u8],
+    binding: Option<&[u8; 32]>,
     viewer_has_identity: bool,
 ) -> HostProofCheck {
     if ack.host_public_key.is_empty() && ack.host_proof.is_empty() {
@@ -121,25 +122,33 @@ pub fn check_host_proof(
             HostProofCheck::NotRequired
         };
     }
-    match crate::identity::verify_access_proof(&ack.host_public_key, &ack.host_proof, binding) {
+    let Some(binding) = binding else {
+        return HostProofCheck::Invalid("no DTLS session binding".into());
+    };
+    match crate::identity::verify_access_proof(
+        &ack.host_public_key,
+        &ack.host_proof,
+        ack.host_proof_alg,
+        crate::identity::ProofRole::Host,
+        binding,
+    ) {
         Ok(device_id) => HostProofCheck::Verified(device_id),
         Err(e) => HostProofCheck::Invalid(e.to_string()),
     }
 }
 
-/// Build the viewer's `Hello`: authenticated (identity proof bound to our DTLS
-/// fingerprint) when we have an identity, else anonymous — optionally carrying a
-/// connection `password`. Called on connect (no password) and again when the host
-/// asks for a password.
+/// Build the viewer's `Hello`: authenticated (identity proof bound to this
+/// session's channel binding) when we have an identity and a session, else
+/// anonymous — optionally carrying a connection `password`. Called on connect (no
+/// password) and again when the host asks for a password.
 fn build_viewer_hello(
     device_name: &str,
     identity: Option<&Arc<crate::identity::DeviceIdentity>>,
-    local_fingerprint: Option<&str>,
+    binding: Option<&[u8; 32]>,
     password: Option<&str>,
 ) -> proto::Envelope {
-    let base = if let Some(id) = identity {
-        let binding = local_fingerprint.unwrap_or_default();
-        let proof = id.access_proof(binding.as_bytes());
+    let base = if let (Some(id), Some(binding)) = (identity, binding) {
+        let proof = id.access_proof(crate::identity::ProofRole::Viewer, binding);
         proto::hello_authenticated(
             device_name,
             proto::Role::Viewer,
@@ -288,22 +297,15 @@ impl ViewerSession {
                              rebuild with `--features audio` to hear host audio"
                         );
                     }
-                    // Our own DTLS fingerprint, learned from the answer we emit;
-                    // signed into the access proof to bind it to this session.
-                    let mut local_fingerprint: Option<String> = None;
-                    // The host's DTLS fingerprint, from the offer we receive; the
-                    // host's identity proof must be bound to it (authenticates the
-                    // real endpoint against a MITM relay).
-                    let mut host_fingerprint: Option<String> = None;
+                    // The channel binding of the current DTLS session: a hash over
+                    // our own certificate fingerprint and the host's (the one our
+                    // DTLS handshake verified), both from the transport's
+                    // `Connected` event — never from the host's SDP, which a relay
+                    // rewrites at will (H3). Our access proof is signed over it and
+                    // the host's identity proof must be. `None` between sessions.
+                    let mut binding: Option<[u8; 32]> = None;
                     loop {
                         while let Some(msg) = signal.try_recv() {
-                            if let SignalMsg::Offer(json) = &msg {
-                                if let Some(fp) =
-                                    crate::identity::fingerprint_from_session_json(json)
-                                {
-                                    host_fingerprint = Some(fp);
-                                }
-                            }
                             transport.feed_signal(msg);
                         }
                         while let Ok(path) = file_cmd_rx.try_recv() {
@@ -326,7 +328,7 @@ impl ViewerSession {
                             let hello = build_viewer_hello(
                                 &device_name,
                                 identity.as_ref(),
-                                local_fingerprint.as_deref(),
+                                binding.as_ref(),
                                 Some(&pw),
                             );
                             transport.send_data(Bytes::from(proto::encode(&hello)));
@@ -339,26 +341,25 @@ impl ViewerSession {
                         };
                         match ev {
                             TransportEvent::LocalSignal(msg) => {
-                                // Learn our own DTLS fingerprint from the answer we send.
-                                if let SignalMsg::Answer(json) = &msg {
-                                    if let Some(fp) =
-                                        crate::identity::fingerprint_from_session_json(json)
-                                    {
-                                        local_fingerprint = Some(fp);
-                                    }
-                                }
                                 let _ = signal.send(&msg);
                             }
-                            TransportEvent::Connected => {
+                            TransportEvent::Connected {
+                                local_fingerprint,
+                                remote_fingerprint,
+                            } => {
+                                binding = Some(crate::identity::session_binding(
+                                    &local_fingerprint,
+                                    &remote_fingerprint,
+                                ));
                                 // Introduce ourselves; host validates our version and
                                 // (if it enforces unattended access) our identity proof,
-                                // which is bound to this session's DTLS fingerprint. No
+                                // which is bound to this session's channel binding. No
                                 // password yet — if the host wants one it replies with
                                 // password_required and we re-send below.
                                 let hello = build_viewer_hello(
                                     &device_name,
                                     identity.as_ref(),
-                                    local_fingerprint.as_deref(),
+                                    binding.as_ref(),
                                     None,
                                 );
                                 transport.send_data(Bytes::from(proto::encode(&hello)));
@@ -366,6 +367,7 @@ impl ViewerSession {
                             }
                             TransportEvent::Disconnected => {
                                 host_proven.store(false, std::sync::atomic::Ordering::Relaxed);
+                                binding = None;
                                 let _ = updates_tx.send(ViewerUpdate::Disconnected);
                             }
                             TransportEvent::Video { annexb, ts_hint } => {
@@ -382,10 +384,9 @@ impl ViewerSession {
                                             // paired. A missing proof (with an identified
                                             // viewer) or an invalid one is an imposter/MITM
                                             // host: refuse the session (H1).
-                                            let binding = host_fingerprint.clone().unwrap_or_default();
                                             let check = check_host_proof(
                                                 &ack,
-                                                binding.as_bytes(),
+                                                binding.as_ref(),
                                                 identity.is_some(),
                                             );
                                             match &check {
@@ -548,8 +549,11 @@ impl ViewerSession {
 #[cfg(test)]
 mod tests {
     use super::{HostProofCheck, check_host_proof};
-    use crate::identity::DeviceIdentity;
+    use crate::identity::{DeviceIdentity, ProofRole, session_binding};
     use rmd_protocol as proto;
+
+    const FP_V: &str = "SHA-256 AA:BB:CC";
+    const FP_H: &str = "SHA-256 11:22:33";
 
     fn ack_of(env: proto::Envelope) -> proto::HelloAck {
         match env.payload.unwrap() {
@@ -564,7 +568,7 @@ mod tests {
     /// viewer (no identity of its own) may talk to a proof-less host.
     #[test]
     fn missing_host_proof_fails_closed_for_an_identified_viewer() {
-        let binding = b"SHA-256 AA:BB";
+        let binding = Some(&session_binding(FP_V, FP_H));
         let bare = ack_of(proto::hello_ack_ok("h", 0, proto::VideoCodec::H264));
         assert_eq!(
             check_host_proof(&bare, binding, true),
@@ -590,21 +594,54 @@ mod tests {
     #[test]
     fn host_proof_verifies_only_under_its_key_and_binding() {
         let host = DeviceIdentity::generate().unwrap();
-        let binding = b"SHA-256 AA:BB";
+        let b = session_binding(FP_V, FP_H);
+        let binding = Some(&b);
         let signed = ack_of(proto::hello_ack_ok_signed(
             "h",
             0,
             host.public_key_bytes().to_vec(),
-            host.access_proof(binding).to_vec(),
+            host.access_proof(ProofRole::Host, &b).to_vec(),
             proto::VideoCodec::H264,
         ));
         assert_eq!(
             check_host_proof(&signed, binding, true),
             HostProofCheck::Verified(host.device_id())
         );
-        // Same proof, different session binding (a relay re-terminating DTLS).
+        // Same proof, different session binding: the host's certificate differs
+        // (a relay re-terminating DTLS towards us) …
+        let relay_host = session_binding(FP_V, "SHA-256 99:88");
         assert!(matches!(
-            check_host_proof(&signed, b"SHA-256 99:88", true),
+            check_host_proof(&signed, Some(&relay_host), true),
+            HostProofCheck::Invalid(_)
+        ));
+        // … or ours does (the proof was made towards another viewer: H3).
+        let other_viewer = session_binding("SHA-256 99:88", FP_H);
+        assert!(matches!(
+            check_host_proof(&signed, Some(&other_viewer), true),
+            HostProofCheck::Invalid(_)
+        ));
+        // No session binding at all.
+        assert!(matches!(
+            check_host_proof(&signed, None, true),
+            HostProofCheck::Invalid(_)
+        ));
+        // A viewer-role proof presented as the host's.
+        let wrong_role = ack_of(proto::hello_ack_ok_signed(
+            "h",
+            0,
+            host.public_key_bytes().to_vec(),
+            host.access_proof(ProofRole::Viewer, &b).to_vec(),
+            proto::VideoCodec::H264,
+        ));
+        assert!(matches!(
+            check_host_proof(&wrong_role, binding, true),
+            HostProofCheck::Invalid(_)
+        ));
+        // An unversioned (v2) proof is refused.
+        let mut unversioned = signed.clone();
+        unversioned.host_proof_alg = proto::ProofAlg::Unspecified as i32;
+        assert!(matches!(
+            check_host_proof(&unversioned, binding, true),
             HostProofCheck::Invalid(_)
         ));
         // Someone else's key under a real proof.
@@ -613,7 +650,7 @@ mod tests {
             "h",
             0,
             other.public_key_bytes().to_vec(),
-            host.access_proof(binding).to_vec(),
+            host.access_proof(ProofRole::Host, &b).to_vec(),
             proto::VideoCodec::H264,
         ));
         assert!(matches!(
