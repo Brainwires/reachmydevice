@@ -4,6 +4,30 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+Security fix train from the 2026-12-07 reviews (security review of 0.9.4, readiness/docs/testing
+audit, dependency audit). **Breaking between 0.9.x and this version:** the identity-proof format
+changed (see Security); a 0.9.x viewer and a host of this version refuse each other, and the
+other way round. Update both ends.
+
+### Security
+- **Dependencies (dependency audit, RMD section).** `serde_json` 1.0.150 → 1.0.157 in both
+  lockfiles (RUSTSEC-2026-0650 / -0649: a JSON frame nesting serde_json's private `RawValue`
+  marker re-parsed with a fresh depth budget and overflowed the stack; the rendezvous parses
+  attacker-chosen `payload` JSON on the unauthenticated `/pair` socket and on `/ws`). Both
+  signaling sockets now also cap WebSocket messages and frames at 64 KiB
+  (`WS_MAX_MESSAGE_BYTES`), and a regression test parses a 960-level nested frame on a 256 KiB
+  stack and requires an error, not a crash. `pin-project-lite` 0.2.17 (yanked) → 0.2.19 in the
+  web viewer's lockfile. `openh264` 0.9.3 → 0.9.10 (OpenH264 2.6.0 → 2.7.0, which adds decoder
+  bounds checks); the native viewer's decoder additionally drops NAL unit types 14 / 15 / 20
+  (SVC/MVC extensions RMD's encoder never emits; the trigger shape of cisco/openh264 #4080)
+  and recreates the decoder when the SPS changes mid-stream (cisco/openh264 #3925), staying
+  single-threaded (#4079). `postcard` 1.1.3 → 1.2.0 without default features, which removes
+  `heapless` 0.7.17 (nine unsound advisories) and `atomic-polyfill` from the tree;
+  `event-listener` 5.4.2, `rustix` 1.1.6. `deny.toml` now checks unsound and unmaintained
+  advisories on transitive crates too (`unsound = "all"`, `unmaintained = "all"`) and covers
+  the five shipped targets; the one new ignore (glib 0.18 `VariantStrIter`, Linux tray only,
+  never called) is reasoned in the file.
+
 ## [0.9.4] - 2026-12-06
 
 rtci 0.6.8: a lost packet is asked for at once, and a bug that could silence the viewer's

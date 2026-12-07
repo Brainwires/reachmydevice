@@ -63,6 +63,14 @@ pub const RELAY_FRAMES_PER_SEC: f64 = 16.0;
 /// gather + offer go out at once without throttling.
 pub const RELAY_BURST: f64 = 64.0;
 
+/// Largest WebSocket message (and frame) either signaling socket accepts. The
+/// biggest legitimate frame is an SDP offer with its candidates (a few KiB) or a
+/// pairing Hello carrying an ML-KEM-1024 encapsulation key as hex (about 4 KiB).
+/// Without this cap tungstenite accepts 64 MiB per message, which is the budget a
+/// deeply nested JSON frame needs to exhaust the parser's stack
+/// (RUSTSEC-2026-0650 on serde_json < 1.0.157) or simply to fill the room queues.
+pub const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// Per-connection token bucket for inbound relay frames. Starts full; refills at
 /// [`RELAY_FRAMES_PER_SEC`] up to [`RELAY_BURST`]. Over-limit frames are dropped by
 /// the caller (not forwarded) rather than closing the socket, so a client that
@@ -273,7 +281,9 @@ pub async fn ws_handler(
     } else {
         return crate::error::AppError::Unauthorized.into_response();
     };
-    ws.on_upgrade(move |socket| handle_socket(socket, state, cred))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, cred))
 }
 
 async fn handle_socket(
@@ -422,7 +432,9 @@ pub async fn ws_pair_handler(
     if auth.code.is_empty() || auth.code.len() > 128 {
         return crate::error::AppError::BadRequest("invalid pairing code".into()).into_response();
     }
-    ws.on_upgrade(move |socket| handle_pair_socket(socket, state, auth.code))
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| handle_pair_socket(socket, state, auth.code))
 }
 
 async fn handle_pair_socket(socket: WebSocket, state: AppState, code: String) {
@@ -506,6 +518,69 @@ mod tests {
         // Leaving notifies the remaining peer.
         hub.leave_room("code1", a).await;
         assert_eq!(rxb.recv().await.unwrap(), r#"{"peer":"left"}"#);
+    }
+
+    /// RUSTSEC-2026-0650 / -0649 (serde_json < 1.0.157): a `Value` map whose key is
+    /// serde_json's private `RawValue` marker re-parsed its string with a fresh
+    /// depth budget, so nesting such layers overflowed the stack. Both signaling
+    /// frames parse an attacker-chosen `payload: Value` (the pairing one with no
+    /// account), so a frame nested far past the 128-level limit must be *refused*
+    /// (an error), never crash. Runs on a small stack so a regression aborts loudly
+    /// instead of passing by luck on an 8 MiB main-thread stack.
+    #[test]
+    fn deeply_nested_raw_value_frames_are_refused_not_crashing() {
+        // 120 plain levels inside each of 8 RawValue re-parse layers: 960 levels.
+        let mut inner = format!("{}1{}", "[".repeat(120), "]".repeat(120));
+        for _ in 0..8 {
+            let escaped = serde_json::to_string(&inner).unwrap();
+            inner = format!("{{\"$serde_json::private::RawValue\":{escaped}}}");
+        }
+        let pair = format!("{{\"payload\":{inner}}}");
+        let relay = format!("{{\"to\":\"h:1\",\"payload\":{inner}}}");
+        assert!(
+            pair.len() < WS_MAX_MESSAGE_BYTES,
+            "fits under the message cap"
+        );
+        let outcome = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let a = serde_json::from_str::<PairFrame>(&pair).is_err();
+                let b = serde_json::from_str::<RelayFrame>(&relay).is_err();
+                (a, b)
+            })
+            .unwrap()
+            .join()
+            .expect("the parser must not overflow the stack");
+        assert_eq!(outcome, (true, true), "over-deep frames are rejected");
+    }
+
+    /// The WebSocket message cap is small enough that a maximal frame is parsed
+    /// well within the depth limit's stack budget, and large enough for the biggest
+    /// legitimate frame (an SDP offer with candidates; a pairing Hello with an
+    /// ML-KEM-1024 encapsulation key as hex).
+    #[test]
+    fn ws_message_cap_fits_legitimate_frames() {
+        // A pairing Hello with an ML-KEM-1024 encapsulation key (1568 bytes) and
+        // a SPAKE2 message, both hex, plus a name and version list.
+        let pairing_hello = serde_json::json!({
+            "payload": {
+                "pk": "ab".repeat(32),
+                "name": "x".repeat(64),
+                "m": "cd".repeat(33),
+                "ek": "ef".repeat(1568),
+                "v": 3,
+                "vs": [2, 3],
+            }
+        })
+        .to_string();
+        assert!(pairing_hello.len() < WS_MAX_MESSAGE_BYTES / 4);
+        // An SDP offer of a few KiB with a dozen candidates, relayed as a frame.
+        let offer = serde_json::json!({
+            "to": "h:1:abcdef",
+            "payload": { "type": "offer", "data": "v=0\r\n".repeat(600) }
+        })
+        .to_string();
+        assert!(offer.len() < WS_MAX_MESSAGE_BYTES);
     }
 
     #[tokio::test]
