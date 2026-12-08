@@ -54,10 +54,13 @@ fn http(
     (status, body)
 }
 
-/// Register a device and return its bearer token.
-fn register_device(addr: SocketAddr, device_id: &str) -> String {
+/// Register a device under its identity key (a host record must carry it,
+/// 0.10.4) and return its bearer token.
+fn register_device(addr: SocketAddr, id: &rmd_session::DeviceIdentity, role: &str) -> String {
+    let device_id = id.device_id();
+    let public_key = id.public_key_hex();
     let body = format!(
-        r#"{{"username":"e2e","password":"password123","device_id":"{device_id}","name":"{device_id}","public_key":"PK"}}"#
+        r#"{{"username":"e2e","password":"password123","device_id":"{device_id}","name":"{role}","public_key":"{public_key}","role":"{role}"}}"#
     );
     let (status, resp) = http(addr, "POST", "/api/devices", Some(&body), None);
     assert_eq!(status, 200, "device register failed: {resp}");
@@ -115,8 +118,10 @@ fn connect_two_peers_through_real_rendezvous() {
         None,
     );
     assert_eq!(s, 200, "user register failed");
-    let host_token = register_device(addr, "host-device");
-    let viewer_token = register_device(addr, "viewer-device");
+    let host_id = rmd_session::DeviceIdentity::generate().unwrap();
+    let viewer_id = rmd_session::DeviceIdentity::generate().unwrap();
+    let host_token = register_device(addr, &host_id, "host");
+    let viewer_token = register_device(addr, &viewer_id, "viewer");
 
     let ws_url = format!("ws://{addr}/ws");
 
@@ -125,7 +130,7 @@ fn connect_two_peers_through_real_rendezvous() {
     let viewer_rzv = RendezvousClient::connect(
         &ws_url,
         &viewer_token,
-        Some("host-device".to_string()),
+        Some(host_id.device_id()),
         None,
         None,
     )

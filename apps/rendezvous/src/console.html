@@ -187,6 +187,19 @@ async function registerDevice(){
   const role=document.getElementById('devRole').value;
   const user=sessionStorage.getItem("or_user");
   const pass=atob(auth.slice(6)).split(":").slice(1).join(":");
+  if(role!=="viewer"){
+    // A host registers itself with its identity key (`rmdd register` on the
+    // host); a host entry minted here with a random id could never be verified.
+    document.getElementById('tokenBox').classList.remove('hidden');
+    document.getElementById('tokenVal').value="";
+    document.getElementById('onboardCmd').textContent =
+      `# Install the host once:  curl -fsSL https://reachmy.dev/install.sh | sh\n` +
+      `rmdd set rendezvous_url wss://${location.host}/ws\n` +
+      `rmdd register      # asks for this account's username and password\n` +
+      `rmdd`;
+    toast("Hosts register themselves: run rmdd register on the host");
+    return;
+  }
   const device_id = crypto.randomUUID().replace(/-/g,'');
   const r=await fetch(API+"/api/devices",{method:"POST",headers:{"content-type":"application/json"},
     body:JSON.stringify({username:user,password:pass,device_id,name,public_key:"browser-registered",role})});

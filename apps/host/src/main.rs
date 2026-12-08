@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+mod register;
 mod service;
 
 #[cfg(feature = "tray")]
@@ -616,8 +617,11 @@ fn run_settings_command(args: &[String]) -> anyhow::Result<()> {
     let path = SettingsStore::default_path();
     // Hold the settings lock across load-modify-save so this can't race the
     // running host's automatic restore-token refresh (M4).
-    let _lock = rmd_session::settings::lock(&path)?;
+    let lock = rmd_session::settings::lock(&path)?;
     let mut store = SettingsStore::load(&id, &path)?;
+    // A token just set, to check (after the lock is released) against the
+    // rendezvous: it must sign this host in under its own identity.
+    let mut check_token: Option<zeroize::Zeroizing<String>> = None;
     match args[0].as_str() {
         "set" => {
             let key = args
@@ -634,6 +638,9 @@ fn run_settings_command(args: &[String]) -> anyhow::Result<()> {
             };
             if let Err(why) = validate_setting(key, &value) {
                 anyhow::bail!("refusing to set '{key}': {why}");
+            }
+            if key == rmd_session::settings::KEY_TOKEN {
+                check_token = Some(zeroize::Zeroizing::new(value.clone()));
             }
             store.set(key.clone(), value);
             store.save(&id, &path)?;
@@ -662,6 +669,17 @@ fn run_settings_command(args: &[String]) -> anyhow::Result<()> {
             }
         }
         other => anyhow::bail!("unknown subcommand '{other}' (expected set | unset | list)"),
+    }
+    drop(lock);
+    if let Some(token) = check_token {
+        let url = store
+            .get(rmd_session::settings::KEY_RENDEZVOUS_URL)
+            .map(str::to_string)
+            .or_else(|| std::env::var("RMD_RENDEZVOUS_URL").ok())
+            .filter(|u| !u.is_empty());
+        if let Some(url) = url {
+            register::warn_if_token_mismatch(&url, &token, &id.device_id());
+        }
     }
     Ok(())
 }
@@ -1437,7 +1455,11 @@ fn main() -> anyhow::Result<()> {
                      rmdd list            list setting keys (values never printed)\n  \
                      rmdd pair <code>     pair a viewer: run the PAKE with the code the\n  \
                                           viewer shows, then authorize that device for\n  \
-                                          unattended access (authorized_keys)\n\n\
+                                          unattended access (authorized_keys)\n  \
+                     rmdd register        register this host's identity with the rendezvous\n  \
+                                          account (asks for its username + password on the\n  \
+                                          terminal; stores the device token). Also the fix\n  \
+                                          for an \"identity does not match\" refusal\n\n\
                      Daemon (background service — systemd --user / launchd):\n  \
                      rmdd enable          install + enable autostart, start it\n  \
                      rmdd disable         disable autostart\n  \
@@ -1485,6 +1507,11 @@ fn main() -> anyhow::Result<()> {
     // it for unattended access. Runs and exits.
     if args.first().map(String::as_str) == Some("pair") {
         return run_pair_command(&args);
+    }
+    // `rmdd register`: enrol this host's identity with the rendezvous account and
+    // store the issued token. Runs and exits.
+    if args.first().map(String::as_str) == Some("register") {
+        return register::run(&args, &identity_path());
     }
     // Daemon management (`rmdd enable|disable|status|start|stop|restart`) — routes
     // to the platform init system (systemd --user / launchd). Runs and exits.
@@ -1625,6 +1652,19 @@ fn main() -> anyhow::Result<()> {
         token = Some(zeroize::Zeroizing::new(new_token));
     }
     let token_str = token.as_deref().map(|z| z.as_str());
+    // Check that the token signs this host in under its own identity: a viewer
+    // refuses a host that cannot prove the device id it dialed, so a token bound
+    // to another record (a pre-0.10.4 console registration) is logged as an ERROR
+    // naming both ids and `rmdd register`.
+    if let (Some(url), Some(tok), Some(id)) =
+        (rendezvous_url.as_deref(), token.as_ref(), identity.as_ref())
+    {
+        register::spawn_token_binding_check(
+            rmd_session::account::rest_base_from_ws(url),
+            tok.clone(),
+            id.device_id(),
+        );
+    }
 
     // Optional connection password (RealVNC-style). From the settings store only.
     let connect_password = settings

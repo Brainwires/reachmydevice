@@ -859,12 +859,18 @@
     const hostCount=devices.length;
     const rows=devices.map(d=>{
       const s=fmtSeen(d.last_seen), canView=['host','both'].includes((d.role||'').toLowerCase());
+      // A host entry not bound to an identity key (made by "Register a host"
+      // before 0.10.4, with a random id) can never be verified: its host must
+      // run `rmdd register`, which creates a bound entry. `key_bound` is absent
+      // on an older rendezvous; only an explicit false marks the entry.
+      const unbound=canView&&d.key_bound===false;
       return `<div class="dev"><div class="dot ${s.on?'on':''}"></div>
-        <div class="meta"><div class="name">${esc(d.name)} <span class="pill">${esc(d.role)}</span></div>
-          <div class="sub2 mono"><span class="did">${esc(d.device_id.slice(0,22))}… · </span>${esc(s.txt)}</div></div>
+        <div class="meta"><div class="name">${esc(d.name)} <span class="pill">${esc(d.role)}</span>${unbound?' <span class="pill" title="This entry has no host identity key, so no host can prove it and viewers refuse to connect. Run rmdd register on the host, then remove this entry.">needs re-register</span>':''}</div>
+          <div class="sub2 mono"><span class="did">${esc(d.device_id.slice(0,22))}… · </span>${esc(s.txt)}</div>
+          ${unbound?`<div class="hint" style="margin:2px 0 0">On that host run <span class="mono">rmdd register</span>, then <span class="mono">rmdd restart</span>; it appears as a new entry.</div>`:''}</div>
         <div class="acts">
           ${canView?`<button class="iconbtn" data-act="connect" data-id="${esc(d.device_id)}" title="Connect — view this device">${ICON.connect}</button>`:''}
-          ${canView?`<button class="iconbtn ghost" data-act="cmd" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}" data-role="${esc(d.role)}" title="Show run command (issues a fresh token)">${ICON.cmd}</button>`:''}
+          ${canView&&!unbound?`<button class="iconbtn ghost" data-act="cmd" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}" data-role="${esc(d.role)}" title="Show run command (issues a fresh token)">${ICON.cmd}</button>`:''}
           <button class="iconbtn ghost" data-act="rename" data-id="${esc(d.device_id)}" data-name="${esc(d.name)}" title="Rename this device">${ICON.edit}</button>
           <button class="iconbtn danger" data-act="del" data-id="${esc(d.device_id)}" title="Remove this device">${ICON.del}</button>
         </div></div>`;}).join('');
@@ -979,11 +985,33 @@
       if(!r.ok) alert('Remove failed ('+r.status+')'); panelHtml=''; renderDevices();
     }
   }
-  async function registerHost(){
-    const name=prompt('Name this host (e.g. "Office Mac"):','my host'); if(name===null) return;
-    try{ const id=crypto.randomUUID().replace(/-/g,''); const t=await issueToken(id,name||'host','host');
-      commandPanel('New host “'+(name||'host')+'” registered',t); renderDevices();
-    }catch(e){ alert('Register failed: '+(e.message||e)); }
+  // A host registers itself: its entry's id is the fingerprint of the identity
+  // key that only the host holds, and a viewer refuses a host that cannot prove
+  // the id it dialed. So the console no longer mints host entries (before 0.10.4
+  // it made one with a random id, which no host could prove); it shows the steps.
+  function registerHost(){
+    const cmds=[
+      `rmdd set rendezvous_url ${wssBase()}`,
+      `rmdd register`,
+      `rmdd set password [password]`,
+      `rmdd`,
+    ];
+    const rows=cmds.map(c=>
+      `<div class="cmdrow"><code>${esc(c)}</code><button class="sm ghost cmdcopy">Copy</button></div>`
+    ).join('');
+    panelHtml=`<div class="panel"><h2>Register a host</h2>
+      <div class="hint" style="margin-top:2px"><b>1.</b> Install once:
+        <span class="mono">curl -fsSL https://reachmy.dev/install.sh | sh</span>
+        — or <a href="https://github.com/Brainwires/reachmydevice/releases/latest" target="_blank" rel="noopener">download ↗</a>
+        and put <span class="mono">rmdd</span> on your PATH.</div>
+      <div class="hint" style="margin:10px 0 4px"><b>2.</b> On the host, register it with this account
+        (<span class="mono">rmdd register</span> asks for your username <b>${esc(user)}</b> and password),
+        then run it (grant Screen Recording on first launch):</div>
+      <div class="cmdlist">${rows}</div>
+      <div class="row" style="margin-top:8px"><button class="sm ghost" id="copyAllCmd">Copy all</button>
+        <button class="sm ghost" id="closeCmd">Close</button>
+        <span class="hint" style="margin:0">Then <b>Refresh</b> — it appears with a green dot.</span></div></div>`;
+    renderDevices();
   }
 
   // ---- Router (hash → screen; back button works) ----

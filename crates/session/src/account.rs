@@ -12,6 +12,8 @@
 //!   → `{token, device_id}` — register/refresh a device, issuing a bearer token.
 //! - `GET /api/devices` (HTTP Basic) → `[DeviceInfo]`.
 //! - `DELETE /api/devices/{device_id}` (HTTP Basic).
+//! - `GET /api/device` (device bearer token) → [`BoundDevice`]: the record the
+//!   token is bound to (0.10.4+).
 //!
 //! The WebSocket signaling endpoint (`GET /ws?token=…`) lives on the same origin;
 //! [`AccountClient::ws_url`] derives it from the one base URL the caller supplies.
@@ -36,6 +38,24 @@ pub struct DeviceInfo {
     /// Last time the device authenticated to signaling (unix seconds), if ever.
     #[serde(default)]
     pub last_seen: Option<i64>,
+    /// Whether the record is bound to an identity key (its `device_id` is the
+    /// fingerprint of `public_key`), so a host can prove it is this device.
+    /// `None` from a rendezvous older than 0.10.4.
+    #[serde(default)]
+    pub key_bound: Option<bool>,
+}
+
+/// The device record a device bearer token is bound to (`GET /api/device`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct BoundDevice {
+    /// The record's device id: the id this token signs the device in as.
+    pub device_id: String,
+    /// The record's display name.
+    pub name: String,
+    /// `"host"`, `"viewer"`, or `"both"`.
+    pub role: String,
+    /// Whether the record is bound to an identity key (see [`DeviceInfo::key_bound`]).
+    pub key_bound: bool,
 }
 
 impl DeviceInfo {
@@ -191,6 +211,24 @@ impl AccountClient {
         Ok(resp.into_json::<TokenResp>()?.token)
     }
 
+    /// The device record `token` is bound to (`GET /api/device`), i.e. the
+    /// `device_id` the rendezvous signs this device in as. A host compares it
+    /// with its identity's `device_id`: viewers refuse a host that cannot prove
+    /// the id they dialed. `Ok(None)` when the rendezvous predates the endpoint
+    /// (0.10.3 and older); an error for a rejected token or a transport failure.
+    pub fn token_device(&self, token: &str) -> anyhow::Result<Option<BoundDevice>> {
+        let url = format!("{}/api/device", self.base);
+        match self
+            .agent
+            .get(&url)
+            .set("Authorization", &bearer_auth(token))
+            .call()
+        {
+            Err(ureq::Error::Status(404, _)) => Ok(None),
+            other => Ok(Some(run(other)?.into_json::<BoundDevice>()?)),
+        }
+    }
+
     /// List the user's registered devices (HTTP Basic auth).
     pub fn list_devices(&self, user: &str, pass: &str) -> anyhow::Result<Vec<DeviceInfo>> {
         let url = format!("{}/api/devices", self.base);
@@ -331,6 +369,7 @@ mod tests {
             role: role.into(),
             created_at: 0,
             last_seen: None,
+            key_bound: None,
         };
         assert!(mk("host").is_connectable());
         assert!(mk("both").is_connectable());

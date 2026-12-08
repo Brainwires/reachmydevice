@@ -158,6 +158,10 @@ struct Session {
     pc: RtcPeerConnection,
     relay: Relay,
     host_id: String,
+    /// The signaling base and session token (from [`Config`]), to look the
+    /// dialed device up in `/api/devices` when the host proves another id.
+    server: String,
+    token: String,
     /// The host-created `control` data channel, once it arrives + opens.
     control: RefCell<Option<RtcDataChannel>>,
     /// The `<video>` element showing the decoded stream (also the input surface).
@@ -442,6 +446,8 @@ async fn connect(app: Rc<App>) {
         pc: pc.clone(),
         relay: relay.clone(),
         host_id: app.cfg.host_id.clone(),
+        server: app.cfg.server.clone(),
+        token: app.cfg.token.clone(),
         control: RefCell::new(None),
         video: app.video.clone(),
         hello_sent: RefCell::new(false),
@@ -843,6 +849,14 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                         match verdict {
                             rmd_protocol::proof::HostAckVerdict::Refused(reason) => {
                                 s.refuse(&reason);
+                                if reason.contains("does not match the device") {
+                                    spawn_local(explain_unbound_host(
+                                        s.server.clone(),
+                                        s.token.clone(),
+                                        s.host_id.clone(),
+                                        reason,
+                                    ));
+                                }
                                 return;
                             }
                             rmd_protocol::proof::HostAckVerdict::Verified {
@@ -2417,6 +2431,41 @@ async fn handle_signal(session: &Rc<Session>, msg: SignalMsg) -> Result<(), Stri
         }
     }
     Ok(())
+}
+
+/// After a refusal because the host proved another device id than the one
+/// dialed: if the dialed device's record is not bound to any identity key (the
+/// console's "Register a host" before 0.10.4 made such records, with a random
+/// id), no host can ever prove it, so say how to fix it. The session stays
+/// refused either way; this only explains. Silent when the lookup fails or the
+/// rendezvous predates `key_bound`.
+async fn explain_unbound_host(server: String, token: String, host_id: String, reason: String) {
+    let http_base = server
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    let url = format!("{}/api/devices", http_base.trim_end_matches('/'));
+    let Ok(list) = authed_get_json(&url, &token).await else {
+        return;
+    };
+    let Ok(list) = list.dyn_into::<js_sys::Array>() else {
+        return;
+    };
+    let unbound = list.iter().any(|d| {
+        let field = |k: &str| js_sys::Reflect::get(&d, &k.into()).ok();
+        field("device_id").and_then(|v| v.as_string()).as_deref() == Some(host_id.as_str())
+            && field("key_bound").and_then(|v| v.as_bool()) == Some(false)
+    });
+    if unbound {
+        let msg = format!(
+            "UNVERIFIED HOST — refusing the session: {reason}. This host needs to re-register: \
+             its entry was created without the host's identity key (the console's \
+             \"Register a host\" before 0.10.4), so no host can prove it. On the host, run \
+             `rmdd register` (it asks for this account's username and password), then \
+             `rmdd restart`, and connect to the entry it creates."
+        );
+        web_sys::console::error_1(&format!("[rmd] {msg}").into());
+        set_status(&msg);
+    }
 }
 
 fn set_status(text: &str) {

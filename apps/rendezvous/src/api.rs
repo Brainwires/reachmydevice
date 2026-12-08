@@ -92,7 +92,26 @@ pub struct DeviceRow {
     role: String,
     created_at: i64,
     last_seen: Option<i64>,
+    /// Whether the record is bound to an identity key ([`record_key_bound`]): only
+    /// then can a host prove it is this device. A console-registered host record
+    /// from before 0.10.4 is not, and its host must run `rmdd register`.
+    #[sqlx(skip)]
+    key_bound: bool,
 }
+
+/// `GET /api/device`: the device record a device bearer token is bound to.
+#[derive(Serialize)]
+pub struct TokenDevice {
+    device_id: String,
+    name: String,
+    role: String,
+    /// See [`DeviceRow::key_bound`].
+    key_bound: bool,
+}
+
+/// What a host record needs at registration, and the way to get it.
+const HOST_NEEDS_KEY: &str = "a host registers with its own identity key: run `rmdd register` \
+     on the host (a host record without the key can never be verified by a viewer)";
 
 // --- handlers --------------------------------------------------------------
 
@@ -262,22 +281,37 @@ pub async fn register_device(
         ));
     }
 
+    let presents_key = is_identity_key(&body.public_key);
+
     // Find or create the device, enforcing single ownership.
-    let existing: Option<(i64, i64)> =
-        sqlx::query_as("SELECT id, user_id FROM devices WHERE device_id = ?")
+    let existing: Option<(i64, i64, String)> =
+        sqlx::query_as("SELECT id, user_id, public_key FROM devices WHERE device_id = ?")
             .bind(&body.device_id)
             .fetch_optional(&state.pool)
             .await?;
     let device_pk = match existing {
-        Some((_, owner)) if owner != user_id => {
+        Some((_, owner, _)) if owner != user_id => {
             return Err(AppError::Conflict(
                 "device already registered to another account".into(),
             ));
         }
-        Some((id, _)) => {
+        Some((id, _, stored_key)) => {
+            // A console re-issuing a token sends a placeholder key: keep the
+            // record's bound identity key rather than overwrite it (which would
+            // unbind a verified host). A host record that has no key bound cannot
+            // be fixed from here: only the host holds its key.
+            let stored_bound = record_key_bound(&body.device_id, &stored_key);
+            if role_is_host(&body.role) && !presents_key && !stored_bound {
+                return Err(AppError::BadRequest(HOST_NEEDS_KEY.into()));
+            }
+            let public_key = if presents_key || !stored_bound {
+                &body.public_key
+            } else {
+                &stored_key
+            };
             sqlx::query("UPDATE devices SET name = ?, public_key = ?, role = ? WHERE id = ?")
                 .bind(&body.name)
-                .bind(&body.public_key)
+                .bind(public_key)
                 .bind(&body.role)
                 .bind(id)
                 .execute(&state.pool)
@@ -285,6 +319,14 @@ pub async fn register_device(
             id
         }
         None => {
+            // A new host record must carry the host's identity key (whose
+            // fingerprint is its `device_id`, checked above): a viewer refuses any
+            // host that cannot prove the device id it dialed, so a host record with
+            // a made-up id and no key (the console's pre-0.10.4 "Register a host")
+            // can never be connected to.
+            if role_is_host(&body.role) && !presents_key {
+                return Err(AppError::BadRequest(HOST_NEEDS_KEY.into()));
+            }
             let res = sqlx::query(
                 "INSERT INTO devices (user_id, device_id, name, public_key, role, created_at) \
                  VALUES (?, ?, ?, ?, ?, ?)",
@@ -318,6 +360,28 @@ fn device_id_is_for_key(device_id: &str, public_key: &str) -> bool {
         Ok(pk) if pk.len() == 32 => device_id_from_public_key(&pk) == device_id,
         _ => true,
     }
+}
+
+/// Whether `public_key` is an identity key (32 bytes, hex) rather than a
+/// placeholder such as the console's `"browser"`.
+fn is_identity_key(public_key: &str) -> bool {
+    matches!(hex::decode(public_key), Ok(pk) if pk.len() == 32)
+}
+
+/// Whether a device record is bound to an identity key: its `public_key` is a
+/// 32-byte hex key whose fingerprint is the record's `device_id`. A host proves
+/// to a viewer the `device_id` of its key (`rmd_protocol::proof::judge_host_ack`),
+/// so only a bound host record can ever be connected to.
+pub(crate) fn record_key_bound(device_id: &str, public_key: &str) -> bool {
+    match hex::decode(public_key) {
+        Ok(pk) if pk.len() == 32 => device_id_from_public_key(&pk) == device_id,
+        _ => false,
+    }
+}
+
+/// Whether a record with `role` is connectable to, i.e. serves as a host.
+fn role_is_host(role: &str) -> bool {
+    matches!(role, "host" | "both")
 }
 
 /// Issue a fresh bearer token for `device_pk`: invalidate the device's prior
@@ -492,7 +556,43 @@ pub async fn list_devices(
     .bind(user_id)
     .fetch_all(&state.pool)
     .await?;
+    let rows = rows
+        .into_iter()
+        .map(|mut r| {
+            r.key_bound = record_key_bound(&r.device_id, &r.public_key);
+            r
+        })
+        .collect();
     Ok(Json(rows))
+}
+
+/// `GET /api/device` — the device record that the presented device bearer token
+/// (`Authorization: Bearer`, header only) is bound to. A host compares the
+/// `device_id` with its identity's: a token minted for another record (the
+/// console's pre-0.10.4 "Register a host" made one with a random id and no key)
+/// signs the host in under an id it cannot prove, and every viewer refuses it.
+/// Only device tokens resolve here (not console sessions or plugin credentials).
+pub async fn token_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> AppResult<Json<TokenDevice>> {
+    let token = bearer_token(&headers).ok_or(AppError::Unauthorized)?;
+    let (_, device_id) = resolve_device_token(&state.pool, &token)
+        .await?
+        .ok_or(AppError::Unauthorized)?;
+    let (name, public_key, role): (String, String, String) =
+        sqlx::query_as("SELECT name, public_key, role FROM devices WHERE device_id = ?")
+            .bind(&device_id)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or(AppError::Unauthorized)?;
+    let key_bound = record_key_bound(&device_id, &public_key);
+    Ok(Json(TokenDevice {
+        device_id,
+        name,
+        role,
+        key_bound,
+    }))
 }
 
 /// `DELETE /api/devices/:device_id` — remove a device (Basic auth).
@@ -1138,6 +1238,134 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(hash.starts_with("$argon2id$"));
+    }
+
+    /// A console-registered host record from before 0.10.4 (random id, no key):
+    /// `GET /api/device` reports it unbound; it cannot be re-issued a token or
+    /// created again from the console; a viewer record still can be; a bound
+    /// host record keeps its key when the console re-issues its token; and the
+    /// device list marks which records are bound.
+    #[tokio::test]
+    async fn host_records_must_be_key_bound() {
+        let (pool, uid) = pool_with_user("host_key_bound").await;
+        let real = auth::hash_password("correct horse").unwrap();
+        sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+            .bind(&real)
+            .bind(uid)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let state = AppState::new(pool.clone(), test_config(), rmd_entitlement::allow_all());
+
+        // The legacy record and its token, as the old console created them.
+        let legacy_id = "dd073fd900d14c6f8a3b2e1d0c9b8a71";
+        sqlx::query(
+            "INSERT INTO devices (user_id, device_id, name, public_key, role, created_at) \
+             VALUES (?, ?, 'Office Mac', 'browser', 'host', ?)",
+        )
+        .bind(uid)
+        .bind(legacy_id)
+        .bind(now_unix())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (legacy_pk,): (i64,) = sqlx::query_as("SELECT id FROM devices WHERE device_id = ?")
+            .bind(legacy_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let legacy_token = issue_device_token(&state, legacy_pk).await.unwrap();
+
+        let bearer = |t: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {t}").parse().unwrap(),
+            );
+            h
+        };
+        let Json(dev) = token_device(State(state.clone()), bearer(&legacy_token))
+            .await
+            .unwrap();
+        assert_eq!(dev.device_id, legacy_id);
+        assert_eq!(dev.name, "Office Mac");
+        assert!(!dev.key_bound, "a random id with no key is not bound");
+        // A console session or garbage is not a device token.
+        let session = mint_user_session(&pool, uid).await.unwrap();
+        assert!(matches!(
+            token_device(State(state.clone()), bearer(&session)).await,
+            Err(AppError::Unauthorized)
+        ));
+        assert!(matches!(
+            token_device(State(state.clone()), HeaderMap::new()).await,
+            Err(AppError::Unauthorized)
+        ));
+
+        let register = |device_id: &str, public_key: &str, role: &str| {
+            register_device(
+                State(state.clone()),
+                ClientIp("127.0.0.1".into()),
+                HeaderMap::new(),
+                Json(RegisterDevice {
+                    username: Some("alice".into()),
+                    password: Some("correct horse".into()),
+                    device_id: device_id.into(),
+                    name: "n".into(),
+                    public_key: public_key.into(),
+                    role: role.into(),
+                }),
+            )
+        };
+        // The console can neither re-issue the legacy host's token nor create
+        // another keyless host (role `host` or `both`).
+        for role in ["host", "both"] {
+            assert!(matches!(
+                register(legacy_id, "browser", role).await,
+                Err(AppError::BadRequest(m)) if m.contains("rmdd register")
+            ));
+            assert!(matches!(
+                register("0123456789abcdef0123456789abcdef", "browser", role).await,
+                Err(AppError::BadRequest(m)) if m.contains("rmdd register")
+            ));
+        }
+        // A keyless viewer record is still allowed.
+        let _ = register("fedcba9876543210fedcba9876543210", "browser", "viewer")
+            .await
+            .unwrap();
+
+        // The host registers itself with its key: bound.
+        let pk = [5u8; 32];
+        let pk_hex = hex::encode(pk);
+        let host_id = device_id_from_public_key(&pk);
+        let Json(t) = register(&host_id, &pk_hex, "host").await.unwrap();
+        let Json(dev) = token_device(State(state.clone()), bearer(&t.token))
+            .await
+            .unwrap();
+        assert_eq!(dev.device_id, host_id);
+        assert!(dev.key_bound);
+        // The console re-issues its token with a placeholder: the key stays bound.
+        let _ = register(&host_id, "browser", "host").await.unwrap();
+        let (stored,): (String,) =
+            sqlx::query_as("SELECT public_key FROM devices WHERE device_id = ?")
+                .bind(&host_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, pk_hex);
+
+        // The list marks bound records.
+        let mut h = HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {session}").parse().unwrap(),
+        );
+        let Json(rows) = list_devices(State(state.clone()), ClientIp("127.0.0.1".into()), h)
+            .await
+            .unwrap();
+        let bound = |id: &str| rows.iter().find(|r| r.device_id == id).unwrap().key_bound;
+        assert!(!bound(legacy_id));
+        assert!(bound(&host_id));
+        assert!(!bound("fedcba9876543210fedcba9876543210"));
     }
 
     /// L3: a registration that presents a real key must use that key's

@@ -4,6 +4,72 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-08
+
+Hosts whose rendezvous entry was created by the web console's "Register a host" are refused
+by the 0.10.x viewers ("UNVERIFIED HOST — the host's proven identity does not match the device
+you selected"), correctly: the entry has a random id that no host can prove. 0.10.4 lets the
+host enrol its own identity and makes the mismatch visible. **Rendezvous, host and web viewer
+all change; deploy the rendezvous first.** After upgrading, run `rmdd register` (then `rmdd
+restart`) on every host whose entry the console created.
+
+### Fixed
+- **Root cause: the console created host entries that no host could prove.** "Register a
+  host" (web console, since 2026-07; the legacy `/` console's role picker too) minted an
+  entry with a random 128-bit id (`crypto.randomUUID()`) and `public_key: "browser"`, and
+  printed `rmdd set token …` with its token. The host signed in under that id while its
+  identity proof names its own key's id (`sha256(public key)[..32]`). Viewers before 0.10.0
+  did not compare the proven id with the dialed one, which hid it. The host identity itself
+  did not change: `DeviceIdentity::load_or_create` never regenerates an existing key file,
+  the plaintext-to-keyring upgrade rewraps the same seed, and one affected host's log shows
+  the same `device_id` on every start since its key was created. No upgrade path regenerates
+  a key.
+- **The rendezvous refuses a host entry without the host's key.** `POST /api/devices` with
+  role `host` or `both` and a placeholder key is refused with "run `rmdd register` on the
+  host", for a new entry and for a token re-issue of an existing keyless entry. A token
+  re-issue that sends a placeholder key (the console's "issue a fresh token") keeps a bound
+  entry's key; before, it overwrote it with `"browser"`.
+- **The console no longer creates host entries.** "Register a host" shows the install and
+  `rmdd register` steps; a keyless host entry is marked **needs re-register** with the fix,
+  and its "issue a fresh token" button is gone.
+
+### Added
+- **`rmdd register [--name <name>] [--keep-old]`**: registers this host's identity
+  (`device_id` and public key, role `host`) with the rendezvous account and stores the
+  issued token in the encrypted settings store. The username and password are read from the
+  terminal (`/dev/tty`, password with echo off; a console on Windows), never from argv, env
+  or a pipe, and are not stored or logged. It then offers to remove the entry the previous
+  token was bound to: default yes for a keyless entry, default no for one bound to another
+  key (it may be another live device); the server deletes only within the signed-in account.
+  The name defaults to the old entry's.
+- **`GET /api/device`** (device bearer token in the header): the entry a token is bound to,
+  `{device_id, name, role, key_bound}`. `AccountClient::token_device` (`None` from an older
+  rendezvous). `GET /api/devices` rows carry `key_bound`.
+- **Startup check in `rmdd`**: it asks `/api/device` and, when the token's entry is not its
+  identity's, logs an ERROR naming both ids and `rmdd register`. `rmdd set token` prints the
+  same warning.
+- **Web viewer**: after refusing a host that proved another id than the one dialed (still
+  refused; `judge_host_ack` is unchanged), it looks the dialed entry up and, when it is
+  keyless, says the host needs `rmdd register`.
+
+### Security
+- **No token-authenticated re-key** (ADR-0009, `docs/decisions.md`). A host holding a valid
+  token cannot move its entry to a new key: that would turn a stolen token into a full host
+  impersonation, which the host proof exists to prevent, and would break viewers' pins by
+  `host_id`. Re-enrolment needs the account password and makes a new entry with a new id;
+  the key-proven `POST /api/token/refresh` still only re-mints a token for the signing key's
+  own entry.
+
+### Changed
+- Workspace version 0.10.4 (and the rmd path entries in `fuzz/Cargo.lock` and
+  `apps/web-viewer/Cargo.lock`); `deploy/release/check-lock-drift.sh` passes. `rmd-host`
+  depends on `libc` on Unix (termios), already in the lock.
+- Tests: `api::tests::host_records_must_be_key_bound` (rendezvous),
+  `crates/session/tests/host_reenrol_e2e.rs` (the repair end to end against the real
+  server), `register::tests` (host); `rendezvous_e2e.rs` registers key-bound devices.
+- Docs: README quick start step 3, `README-LINUX.md` troubleshooting,
+  `docs/vps-deployment.md`, ADR-0009, `docs/threat-model.md` A5, `docs/unsafe-audit.md`.
+
 ## [0.10.3] - 2026-12-07
 
 The WebRTC engine moves to rtci 0.6.10 (from 0.6.9). Compatible with 0.10.x on both ends; the

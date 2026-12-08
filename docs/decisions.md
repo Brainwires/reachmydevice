@@ -2,6 +2,67 @@
 
 Each entry: decision, context, rationale, and consequences. Newest concerns first.
 
+## ADR-0009 — Host records are bound to the host's key; no token-authenticated re-key
+
+**Decision.** (1) A rendezvous record that serves as a host (role `host` or `both`)
+must carry the host's identity key, and its `device_id` must be that key's
+fingerprint (the L3 check). `POST /api/devices` refuses a new keyless host record, and
+a token re-issue for an existing keyless one, with "run `rmdd register` on the host";
+a re-issue that sends a placeholder key (the console's "issue a fresh token") keeps
+the record's bound key instead of overwriting it. (2) Hosts enrol themselves:
+`rmdd register` asks for the account's username and password on the terminal (echo
+off, from `/dev/tty`; never argv, env or a pipe; never stored or logged), registers
+`device_id` + public key with role `host`, stores the issued token, and offers to
+remove the record the previous token was bound to (default yes for a keyless record,
+default no for a record bound to another key, which may be another live device; the
+server deletes only within the signed-in account). The web console no longer mints
+host records. (3) `GET /api/device` (device bearer token, header only) returns the
+record a token is bound to (`device_id`, `name`, `role`, `key_bound`); the host asks
+it at startup and after `rmdd set token`, and logs an ERROR naming both ids and
+`rmdd register` when the record is not its identity's. `GET /api/devices` carries
+`key_bound` per record; the console marks a keyless host "needs re-register", and the
+web viewer, after refusing a host that proved another id than the one dialed, says
+how to fix it when the dialed record is keyless. `judge_host_ack` is unchanged and
+still refuses. (4) **No token-authenticated re-key**: a host holding a valid token for
+record X cannot move X to a new key, even with a proof of possession of the new key.
+
+**Context.** Two production hosts (2026-12-08) signed in as records the 0.10.x web
+viewer refused. Their identity keys had not changed: the host log on one of them shows
+the same `device_id` on every start since the key was created (2026-10-31, through the
+plaintext-to-keyring upgrade, which rewraps the same seed). The records came from the
+console's "Register a host" (`apps/web-viewer/index.html`, since 2026-07): it minted a
+record with a random 128-bit id (`crypto.randomUUID()`) and `public_key: "browser"`,
+and printed `rmdd set token …` with its token. The host then signed in under that
+random id while proving its own key's id, and the viewers before 0.10.0, which did not
+check the proven id against the dialed one, hid it. `DeviceIdentity::load_or_create`
+never regenerates an existing key file (an encrypted file that cannot be unwrapped is
+an error), and no upgrade path moves or rewrites the key except that same-seed rewrap
+and `rmdd setup-linux system`, which copies it to the system state directory.
+
+**Rationale for (4).** The host proof exists so that a relay, or anyone holding a
+host's bearer token, cannot pose as the host: a token lets its holder sign in to
+signaling under the record's id, but not prove that id's key, so viewers refuse it. A
+re-key authenticated by the token would turn a stolen token into a full host
+impersonation: the thief proves possession of *their own* key, the record moves to it,
+and every viewer that dials the record (and has no pin, or the web viewer on a new
+browser) accepts the thief as the host. It would also break the invariant that a
+record's `device_id` is its key's fingerprint, so viewers' pins keyed by `host_id`
+would start failing with "HOST KEY CHANGED" for a legitimate change, training users to
+dismiss it. The existing key-proven refresh (`POST /api/token/refresh`) is the safe
+counterpart: it re-mints a token for the record of the key that signs, and never
+changes which key a record names. Re-enrolment therefore needs the account password
+(`rmdd register`), the same authority that creates records, and produces a new record
+with a new `device_id`; viewers pin the new key on first use, and pins for the old id
+simply stop being used.
+
+**Consequences.** A host entry created from the console before 0.10.4 must be replaced
+by running `rmdd register` on the host; the console's "issue a fresh token" works only
+for key-bound hosts. A rendezvous before 0.10.4 has no `/api/device`; the host then
+skips the check (debug log) and `rmdd register` still registers but cannot name the
+stale record. A Linux host in system mode (`rmdd setup-linux system`) keeps its
+identity in `/var/lib/rmd`; register it as the `rmd` user with the broker
+unit's environment (`RMD_STATE_DIR=/var/lib/rmd`, plus `/etc/rmd/key.env` if present).
+
 ## ADR-0008 — Post-quantum key agreement: hybrid pairing (v2, required) and TLS
 
 **Decision.** (1) Direct PAKE pairing becomes protocol v2: SPAKE2 then ML-KEM-768
