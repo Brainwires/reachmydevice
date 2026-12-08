@@ -42,9 +42,12 @@ curl -X POST https://rmd.example.com/api/register \
   -H 'content-type: application/json' \
   -d '{"username":"me","password":"a-strong-password"}'
 ```
-The host and viewer apps register their own device + obtain a token on first run
-(Phase 3 wires the onboarding UI); the token authenticates the signaling
-WebSocket at `wss://rmd.example.com/ws?token=<token>`.
+The viewer app registers its own device and obtains a token at sign-in. A host
+registers itself with `rmdd register` (after `rmdd set rendezvous_url
+wss://rmd.example.com/ws`): it asks for the account's username and password on the
+terminal and enrols the host's identity key, whose fingerprint is the device id
+viewers verify. The rendezvous refuses a host entry without that key (0.10.4). The
+token authenticates the signaling WebSocket (via a one-time `/api/ws-ticket`).
 
 **Registration.** The **first** account always succeeds even with registration
 closed (an empty server must be bootstrappable) — so you do **not** need to force

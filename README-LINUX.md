@@ -284,6 +284,22 @@ possession of its identity key to the server's `POST /api/token/refresh` endpoin
 (so **the rendezvous server must be on 0.7.0+ too**). Older builds need a manual
 `rmdd set token <fresh>`.
 
+### Viewer refuses: "the host's proven identity does not match the device you selected"
+The host signs in to the rendezvous with a device token bound to an entry other than
+its identity's, so it cannot prove the id the viewer dialed (the viewer is right to
+refuse). A host entry created with the web console's "Register a host" before 0.10.4
+has a random id and no key; `rmdd` 0.10.4+ logs it at startup:
+```bash
+rmdd log | grep "rendezvous signs this host in as"
+```
+**Fix:** on the host, `rmdd register` (it asks for the account's username and
+password on the terminal and offers to remove the old entry), then `rmdd restart`,
+and connect to the new entry. In system mode (`rmdd setup-linux system`) the identity
+lives in `/var/lib/rmd`: run `rmdd register` as the `rmd` user with the broker unit's
+environment (`RMD_STATE_DIR=/var/lib/rmd`, and the key passphrase from
+`/etc/rmd/key.env` if there is one), e.g. `sudo -u rmd env RMD_STATE_DIR=/var/lib/rmd
+rmdd register`, then `sudo systemctl restart rmd-broker`.
+
 ### Connects, then drops after a while
 Usually **bandwidth** — the default target bitrate (~8 Mbps) is too high for a
 slow link, and congestion control eventually gives up. Lower it:

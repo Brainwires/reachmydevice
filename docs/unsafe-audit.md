@@ -10,6 +10,7 @@ FFI calls at the edges. Counts are `unsafe` tokens per file, SAFETY comments inc
 | `crates/capture/src/mac.rs` | 44 | ScreenCaptureKit FFI (section 1 below) | reviewed, length-guarded |
 | `crates/input/src/x11_session.rs` | 2 | `export_to_env`: `std::env::set_var` of the discovered `DISPLAY` / `XAUTHORITY` (an `unsafe fn` plus its block) | sound: called only before any thread exists (see 2) |
 | `apps/host/src/main.rs` | 1 | the call to `export_to_env` at the top of `main` | single-threaded at that point (see 2) |
+| `apps/host/src/register.rs` | 4 | `rmdd register`'s echo-off password prompt: a zeroed `libc::termios`, `tcgetattr` / `tcsetattr` on the open `/dev/tty` descriptor, and the restoring `tcsetattr` in the guard's `Drop` | trivially bounded: plain-old-data out-parameter, descriptor outlives the guard |
 | `crates/session/src/power.rs` | 7 | IOKit `IOPMAssertion*` + `CFString` FFI (macOS), `SetThreadExecutionState` (Windows) | trivially bounded |
 | `crates/session/src/agent.rs` | 4 | `libc::getuid` (×3) and the agent's process-setup libc call | trivially bounded |
 | `crates/session/src/rendezvous.rs` | 7 | `getrlimit` + `fcntl(F_GETFD/F_SETFD)` loop before the self-exec, and its test's `pipe`/`fcntl`/`write`/`read`/`close` | bounded; replaced `close()` (see 3) |

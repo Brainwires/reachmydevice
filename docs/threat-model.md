@@ -121,7 +121,10 @@ trust boundaries, the guarantees the design provides, and residual risks.
   passphrase from the OS keyring by default, or `RMD_KEY_PASSPHRASE` / `key.env`; a
   headless host without any keyring falls back to a plaintext `0600` file with a loud
   warning, where OS disk encryption is the control. There is no key rotation path (the
-  `device_id` derives from the key, so rotation means re-registering and re-pairing).
+  `device_id` derives from the key, so rotation means re-registering and re-pairing:
+  `rmdd register`, which needs the account password). A device bearer token cannot move
+  a record to another key (ADR-0009): a stolen token signs its holder in under the
+  record's id but cannot prove that id's key, so viewers still refuse it.
   Hardware-backed keys (item 2 below) remain the strongest answer.
 
 ### A6. Malicious peer content (a compromised host or viewer)

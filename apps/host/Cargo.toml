@@ -52,3 +52,8 @@ tray = ["dep:tray-icon", "dep:winit"]
 # Host->viewer Opus audio (pulls the C libopus codec). Off by default so the
 # stock build is pure Rust; `RMD_AUDIO=1` then activates it at runtime.
 audio = ["rmd-session/audio"]
+
+# `rmdd register` reads the account password from the terminal with echo off
+# (termios on /dev/tty).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

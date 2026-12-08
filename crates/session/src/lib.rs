@@ -28,7 +28,7 @@ pub mod signal;
 pub mod tls;
 pub mod viewer;
 
-pub use account::{AccountClient, DeviceInfo};
+pub use account::{AccountClient, BoundDevice, DeviceInfo};
 pub use filexfer::{FileEvent, FileTransferConfig};
 pub use host::{HostConfig, HostStatus, run_host, run_host_reporting};
 pub use identity::DeviceIdentity;

@@ -116,6 +116,9 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
         // from the device identity key (no account password) so a long-running
         // host can recover on its own.
         .route("/api/token/refresh", post(api::refresh_token))
+        // The device record a device token is bound to (a host checks that it is
+        // its own identity's; see `rmdd register`).
+        .route("/api/device", get(api::token_device))
         .route(
             "/api/devices/{device_id}",
             delete(api::delete_device).patch(api::rename_device),

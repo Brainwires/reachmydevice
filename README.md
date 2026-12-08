@@ -133,15 +133,22 @@ Debian/Ubuntu, and plain `.tar.gz` archives — each with a minisign `.minisig`.
 1. **Deploy the rendezvous** on a VPS (`deploy/docker-compose.yml`, or the single container behind an
    existing Cloudflare tunnel). See [`docs/vps-deployment.md`](docs/vps-deployment.md). It serves a web
    console at `https://<your-domain>/`.
-2. **Create an account** in the console (or `POST /api/register`), then register your host + viewer devices
-   to get bearer tokens.
-3. **Run the host daemon** (`rmdd`) on the machine to control:
+2. **Create an account** in the console (or `POST /api/register`).
+3. **Register and run the host daemon** (`rmdd`) on the machine to control:
    ```sh
    rmdd set rendezvous_url wss://<domain>/ws
-   rmdd set token <host-token>
+   rmdd register                                 # asks for the account's username + password
    rmdd set password <a-connection-password>   # optional; viewers must enter it
    rmdd                                          # or: rmdd enable  — run as a background service
    ```
+   `rmdd register` enrols this host's **identity key** with the account (its device id is the
+   key's fingerprint, which the host proves to every viewer) and stores the issued device
+   token; the password is read from the terminal with echo off and is not stored. The console
+   no longer creates host entries: an entry it made before 0.10.4 has a random id no host can
+   prove, so viewers refuse it ("the host's proven identity does not match the device you
+   selected") and the console marks it **needs re-register**. Run `rmdd register` on that host,
+   then `rmdd restart`; it offers to remove the old entry. `rmdd` logs an ERROR at startup
+   naming both ids whenever its token is bound to an entry other than its identity's.
    Secrets go in `rmdd`'s **encrypted settings store** (above); every knob also has an
    env var — see [Configuration](#configuration). (From a source checkout instead:
    `cargo run --release -p rmd-host`.)
