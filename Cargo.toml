@@ -19,7 +19,7 @@ members = [
 exclude = ["apps/web-viewer"]
 
 [workspace.package]
-version = "0.10.5"
+version = "0.10.6"
 edition = "2024"
 rust-version = "1.89"
 # Relicensed from "MIT OR Apache-2.0" at 0.2.16: internal/commercial self-hosting
