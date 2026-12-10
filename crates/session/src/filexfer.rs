@@ -368,20 +368,20 @@ impl FileTransfers {
         let mut hasher = Sha256::new();
         let existing = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
         let resume = existing.min(o_size);
-        if resume > 0 {
-            if let Ok(mut f) = File::open(&part_path) {
-                let mut buf = vec![0u8; CHUNK];
-                let mut left = resume;
-                while left > 0 {
-                    let want = (left as usize).min(buf.len());
-                    match f.read(&mut buf[..want]) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            hasher.update(&buf[..n]);
-                            left -= n as u64;
-                        }
-                        Err(_) => break,
+        if resume > 0
+            && let Ok(mut f) = File::open(&part_path)
+        {
+            let mut buf = vec![0u8; CHUNK];
+            let mut left = resume;
+            while left > 0 {
+                let want = (left as usize).min(buf.len());
+                match f.read(&mut buf[..want]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        hasher.update(&buf[..n]);
+                        left -= n as u64;
                     }
+                    Err(_) => break,
                 }
             }
         }

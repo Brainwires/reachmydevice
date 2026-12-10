@@ -65,22 +65,21 @@ impl MonitorRect {
             .map(|s| s.trim().parse::<f64>())
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        if let [ox, oy, mw, mh, dw, dh] = parts[..] {
-            if [ox, oy, mw, mh, dw, dh].iter().all(|v| v.is_finite())
-                && mw > 0.0
-                && mh > 0.0
-                && dw > 0.0
-                && dh > 0.0
-            {
-                return Some(Self {
-                    ox,
-                    oy,
-                    mw,
-                    mh,
-                    dw,
-                    dh,
-                });
-            }
+        if let [ox, oy, mw, mh, dw, dh] = parts[..]
+            && [ox, oy, mw, mh, dw, dh].iter().all(|v| v.is_finite())
+            && mw > 0.0
+            && mh > 0.0
+            && dw > 0.0
+            && dh > 0.0
+        {
+            return Some(Self {
+                ox,
+                oy,
+                mw,
+                mh,
+                dw,
+                dh,
+            });
         }
         tracing::warn!(value = %raw, "ignoring malformed RMD_INPUT_MONITOR_RECT (expected ox,oy,mw,mh,dw,dh)");
         None

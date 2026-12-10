@@ -93,15 +93,15 @@ fn main() -> anyhow::Result<()> {
                 TransportEvent::LocalSignal(m) => host.feed_signal(m),
                 TransportEvent::Connected { .. } => view_conn = true,
                 TransportEvent::Data(bytes) => {
-                    if let Ok(env) = proto::decode(&bytes) {
-                        if let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload {
-                            if let Ok(pcm) = decoder.decode(Some(&a.opus), false) {
-                                recv_frames += 1;
-                                recv_energy += pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
-                            }
-                            if let Some(p) = playback.as_mut() {
-                                p.push_packet(&a.opus, a.seq);
-                            }
+                    if let Ok(env) = proto::decode(&bytes)
+                        && let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload
+                    {
+                        if let Ok(pcm) = decoder.decode(Some(&a.opus), false) {
+                            recv_frames += 1;
+                            recv_energy += pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+                        }
+                        if let Some(p) = playback.as_mut() {
+                            p.push_packet(&a.opus, a.seq);
                         }
                     }
                 }

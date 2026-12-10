@@ -287,15 +287,13 @@ enum CaptureCmd {
 /// the greeter itself.
 fn is_greeter_session() -> bool {
     // logind's session class is authoritative.
-    if let Ok(id) = std::env::var("XDG_SESSION_ID") {
-        if let Ok(out) = std::process::Command::new("loginctl")
+    if let Ok(id) = std::env::var("XDG_SESSION_ID")
+        && let Ok(out) = std::process::Command::new("loginctl")
             .args(["show-session", &id, "-p", "Class", "--value"])
             .output()
-        {
-            if String::from_utf8_lossy(&out.stdout).trim() == "greeter" {
-                return true;
-            }
-        }
+        && String::from_utf8_lossy(&out.stdout).trim() == "greeter"
+    {
+        return true;
     }
     if matches!(std::env::var("XDG_SESSION_CLASS").as_deref(), Ok("greeter")) {
         return true;

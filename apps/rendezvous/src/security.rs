@@ -39,16 +39,15 @@ pub fn client_ip(
     peer: Option<SocketAddr>,
     trusted_header: Option<&str>,
 ) -> String {
-    if let Some(name) = trusted_header {
-        if let Some(ip) = headers
+    if let Some(name) = trusted_header
+        && let Some(ip) = headers
             .get(name)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split(',').next())
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-        {
-            return ip.to_string();
-        }
+    {
+        return ip.to_string();
     }
     peer.map(|p| p.ip().to_string())
         .unwrap_or_else(|| "-".into())

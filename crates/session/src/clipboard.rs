@@ -65,25 +65,24 @@ where
     loop {
         // 1. Apply remote updates to the local clipboard.
         while let Ok(update) = incoming.try_recv() {
-            if update.kind == ClipboardKind::Text as i32 {
-                if let Ok(text) = String::from_utf8(update.data.clone()) {
-                    if clipboard.set_text(text).is_ok() {
-                        // Remember it so our own poll doesn't echo it back.
-                        last_hash = update.origin_hash;
-                    }
-                }
+            if update.kind == ClipboardKind::Text as i32
+                && let Ok(text) = String::from_utf8(update.data.clone())
+                && clipboard.set_text(text).is_ok()
+            {
+                // Remember it so our own poll doesn't echo it back.
+                last_hash = update.origin_hash;
             }
         }
 
         // 2. Detect a local change and forward it.
-        if let Ok(text) = clipboard.get_text() {
-            if !text.is_empty() {
-                let h = proto::fnv1a(text.as_bytes());
-                if h != last_hash {
-                    last_hash = h;
-                    seq += 1;
-                    send_to_peer(proto::clipboard_text(text, seq));
-                }
+        if let Ok(text) = clipboard.get_text()
+            && !text.is_empty()
+        {
+            let h = proto::fnv1a(text.as_bytes());
+            if h != last_hash {
+                last_hash = h;
+                seq += 1;
+                send_to_peer(proto::clipboard_text(text, seq));
             }
         }
 

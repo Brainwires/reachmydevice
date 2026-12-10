@@ -50,7 +50,7 @@ fn main() -> anyhow::Result<()> {
                 first_frame_at = Some(start.elapsed());
             }
             count += 1;
-            if count <= 3 || count % 30 == 0 {
+            if count <= 3 || count.is_multiple_of(30) {
                 println!(
                     "  frame {count}: {}x{} bpr={} bytes={} ts={}us",
                     frame.width,

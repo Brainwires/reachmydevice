@@ -270,11 +270,11 @@ async fn broker_loop(
                         // If a viewer is already watching, start the new agent
                         // capturing right away and force a keyframe so the stream
                         // recovers instantly across the handover.
-                        if capturing {
-                            if let Some(a) = &active {
-                                let _ = a.ctrl_tx.send(BrokerMsg::SetCapturing(true));
-                                let _ = a.ctrl_tx.send(BrokerMsg::ForceKeyframe);
-                            }
+                        if capturing
+                            && let Some(a) = &active
+                        {
+                            let _ = a.ctrl_tx.send(BrokerMsg::SetCapturing(true));
+                            let _ = a.ctrl_tx.send(BrokerMsg::ForceKeyframe);
                         }
                     }
                     AgentEvent::Displays { id, displays } => {
@@ -323,10 +323,10 @@ async fn broker_loop(
                 }
             }
             _ = bitrate_tick.tick() => {
-                if capturing {
-                    if let Some(a) = &active {
-                        let _ = a.ctrl_tx.send(BrokerMsg::SetBitrate(sender.target_bitrate_bps()));
-                    }
+                if capturing
+                    && let Some(a) = &active
+                {
+                    let _ = a.ctrl_tx.send(BrokerMsg::SetBitrate(sender.target_bitrate_bps()));
                 }
             }
         }

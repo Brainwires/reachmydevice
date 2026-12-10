@@ -85,13 +85,12 @@ fn audio_survives_encode_transport_decode() {
                 TransportEvent::Connected { .. } => viewer_connected = true,
                 TransportEvent::Data(bytes) => {
                     // The real delivered bytes → protocol envelope → Opus → PCM.
-                    if let Ok(env) = proto::decode(&bytes) {
-                        if let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload {
-                            if let Ok(pcm) = decoder.decode(Some(&a.opus), false) {
-                                recv_frames += 1;
-                                recv_energy += pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
-                            }
-                        }
+                    if let Ok(env) = proto::decode(&bytes)
+                        && let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload
+                        && let Ok(pcm) = decoder.decode(Some(&a.opus), false)
+                    {
+                        recv_frames += 1;
+                        recv_energy += pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
                     }
                 }
                 _ => {}

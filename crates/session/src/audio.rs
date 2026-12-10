@@ -295,12 +295,11 @@ impl AudioPlayback {
     pub fn push_packet(&mut self, opus: &[u8], seq: u64) {
         // Conceal exactly one dropped frame on a gap (data channel is reliable,
         // so this mainly guards reordering / restart transients).
-        if let Some(prev) = self.last_seq {
-            if seq == prev + 2 {
-                if let Ok(plc) = self.decoder.decode(None, false) {
-                    self.enqueue(&plc);
-                }
-            }
+        if let Some(prev) = self.last_seq
+            && seq == prev + 2
+            && let Ok(plc) = self.decoder.decode(None, false)
+        {
+            self.enqueue(&plc);
         }
         self.last_seq = Some(seq);
         match self.decoder.decode(Some(opus), false) {
