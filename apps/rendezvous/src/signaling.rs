@@ -262,10 +262,10 @@ impl Hub {
     /// a newer connection that replaced this one).
     async fn unregister(&self, device_id: &str, tx: &mpsc::UnboundedSender<String>) {
         let mut peers = self.peers.lock().await;
-        if let Some(existing) = peers.get(device_id) {
-            if existing.tx.same_channel(tx) {
-                peers.remove(device_id);
-            }
+        if let Some(existing) = peers.get(device_id)
+            && existing.tx.same_channel(tx)
+        {
+            peers.remove(device_id);
         }
     }
 

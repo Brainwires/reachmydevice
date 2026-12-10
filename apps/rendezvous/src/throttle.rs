@@ -103,10 +103,8 @@ impl LoginThrottle {
         }
         if let Some(u) = m.users.get(user) {
             let known = u.known_good.iter().any(|(k, _)| k == ip);
-            if !known {
-                if let Some(retry) = u.global.locked(now) {
-                    return Err(retry);
-                }
+            if !known && let Some(retry) = u.global.locked(now) {
+                return Err(retry);
             }
         }
         Ok(())

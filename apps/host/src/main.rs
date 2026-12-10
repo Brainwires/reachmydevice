@@ -91,13 +91,14 @@ fn ice_servers(
             // If the token was rejected (401), re-mint it via the identity key and
             // retry so the relay works even when the token expired before boot. Only
             // once — a second 401 means the fresh token is bad too, so don't spin.
-            if is_http_unauthorized(&fetched) && refreshed_token.is_none() {
-                if let Some(new_token) = refresher.and_then(|r| r()) {
-                    tracing::info!("ICE fetch got 401; refreshed token and retrying");
-                    fetched = client.ice_servers(&new_token);
-                    auth = new_token.clone();
-                    refreshed_token = Some(new_token);
-                }
+            if is_http_unauthorized(&fetched)
+                && refreshed_token.is_none()
+                && let Some(new_token) = refresher.and_then(|r| r())
+            {
+                tracing::info!("ICE fetch got 401; refreshed token and retrying");
+                fetched = client.ice_servers(&new_token);
+                auth = new_token.clone();
+                refreshed_token = Some(new_token);
             }
             match fetched {
                 Ok(mut list) if !list.is_empty() => {
@@ -754,12 +755,12 @@ fn run_setup_input() -> anyhow::Result<()> {
     // headless/no-seat boot where logind's `uaccess` ACL grants no active session
     // (audit B5). Best-effort; takes effect on next login. The udev `uaccess` tag
     // covers the normal graphical-session case.
-    if let Ok(user) = std::env::var("USER") {
-        if !user.is_empty() && user != "root" {
-            if let Err(e) = sudo(&["usermod", "-aG", "input", &user]) {
-                tracing::warn!(error = %e, %user, "could not add user to `input` group (headless input may need it)");
-            }
-        }
+    if let Ok(user) = std::env::var("USER")
+        && !user.is_empty()
+        && user != "root"
+        && let Err(e) = sudo(&["usermod", "-aG", "input", &user])
+    {
+        tracing::warn!(error = %e, %user, "could not add user to `input` group (headless input may need it)");
     }
     sudo(&["udevadm", "control", "--reload-rules"])?;
     sudo(&["udevadm", "trigger", "/dev/uinput"])?;
@@ -1230,13 +1231,14 @@ fn persist_kernel_params(params: &[String]) -> anyhow::Result<()> {
     let mut spliced = false;
     for line in original.lines() {
         let trimmed = line.trim_start();
-        if !spliced && trimmed.starts_with(key) {
-            if let Some(updated) = splice_cmdline(trimmed, key, &missing) {
-                edited.push_str(&updated);
-                edited.push('\n');
-                spliced = true;
-                continue;
-            }
+        if !spliced
+            && trimmed.starts_with(key)
+            && let Some(updated) = splice_cmdline(trimmed, key, &missing)
+        {
+            edited.push_str(&updated);
+            edited.push('\n');
+            spliced = true;
+            continue;
         }
         edited.push_str(line);
         edited.push('\n');
@@ -1384,14 +1386,14 @@ fn which(bin: &str) -> bool {
 /// Video codec from `RMD_CODEC` (`h264` default, or `av1`). AV1 is the pure-Rust
 /// rav1e encoder for browser viewers and requires the host built with
 /// `--features av1`; otherwise encoder init fails with a clear message.
-fn video_codec_from_env() -> rmd_codec::VideoCodec {
+fn video_codec_from_env() -> rmd_session::codec::VideoCodec {
     match std::env::var("RMD_CODEC")
         .unwrap_or_default()
         .to_ascii_lowercase()
         .as_str()
     {
-        "av1" => rmd_codec::VideoCodec::Av1,
-        _ => rmd_codec::VideoCodec::H264,
+        "av1" => rmd_session::codec::VideoCodec::Av1,
+        _ => rmd_session::codec::VideoCodec::H264,
     }
 }
 
@@ -1571,10 +1573,10 @@ fn main() -> anyhow::Result<()> {
     // the daemon — bail rather than silently serving (M15). A bare `rmdd` (no
     // args) still starts the host; `--version`/`--help` returned above; `broker`
     // falls through to the daemon setup.
-    if let Some(first) = args.first() {
-        if !broker_mode {
-            anyhow::bail!("unknown command '{first}' — run `rmdd --help` for usage");
-        }
+    if let Some(first) = args.first()
+        && !broker_mode
+    {
+        anyhow::bail!("unknown command '{first}' — run `rmdd --help` for usage");
     }
 
     tracing_subscriber::fmt()
@@ -1713,8 +1715,8 @@ fn main() -> anyhow::Result<()> {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("virtual") => rmd_capture::CaptureSource::Virtual,
-            _ => rmd_capture::CaptureSource::Monitor,
+            Some("virtual") => rtci_capture::CaptureSource::Virtual,
+            _ => rtci_capture::CaptureSource::Monitor,
         },
     };
 

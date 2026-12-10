@@ -16,6 +16,7 @@ pub mod audio;
 #[cfg(target_os = "linux")]
 pub mod broker;
 pub mod clipboard;
+pub mod codec;
 pub mod filexfer;
 pub mod host;
 pub mod identity;

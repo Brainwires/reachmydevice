@@ -704,10 +704,10 @@ fn turn_creds_for(
     let now = now_unix();
     {
         let cache = state.ice_cache.lock().unwrap();
-        if let Some((u, c, exp)) = cache.get(&user_id) {
-            if *exp > now + 60 {
-                return (u.clone(), c.clone());
-            }
+        if let Some((u, c, exp)) = cache.get(&user_id)
+            && *exp > now + 60
+        {
+            return (u.clone(), c.clone());
         }
     }
     let expiry = now + turn.ttl_secs as i64;

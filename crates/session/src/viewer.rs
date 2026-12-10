@@ -6,10 +6,10 @@
 //! for decoded frames and connection state, and calls [`ViewerSession::send_input`].
 
 use crate::clipboard::ClipboardSync;
+use crate::codec;
 use crate::filexfer::{FileEvent, FileTransferConfig, FileTransfers};
 use crate::signal::Signaling;
 use bytes::Bytes;
-use rmd_codec as codec;
 use rmd_protocol as proto;
 use rmd_protocol::pb::envelope::Payload;
 use rmd_transport::{

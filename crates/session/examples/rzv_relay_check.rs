@@ -32,10 +32,10 @@ fn main() -> anyhow::Result<()> {
             a.send(&SignalMsg::Offer("relay-check".into()))?;
             last_send = Instant::now();
         }
-        if let Some(SignalMsg::Offer(s)) = b.try_recv() {
-            if s == "relay-check" {
-                delivered = true;
-            }
+        if let Some(SignalMsg::Offer(s)) = b.try_recv()
+            && s == "relay-check"
+        {
+            delivered = true;
         }
         // Drain A's inbound too (B never sends here).
         let _ = a.try_recv();

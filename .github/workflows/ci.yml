@@ -122,8 +122,8 @@ jobs:
       - name: Clippy (portable + Linux-only crates)
         run: >
           cargo clippy
-          -p rmd-protocol -p rmd-transport -p rmd-codec
-          -p rmd-input -p rmd-capture -p rmd-session
+          -p rmd-protocol -p rmd-transport
+          -p rmd-input -p rmd-session
           -p rmd-rendezvous -p rmd-signal-dev
           -p rmd-ipc -p rmd-entitlement -p rmd-host
           --all-targets -- -D warnings
@@ -133,7 +133,7 @@ jobs:
         timeout-minutes: 30
         run: >
           cargo test
-          -p rmd-protocol -p rmd-transport -p rmd-codec
+          -p rmd-protocol -p rmd-transport
           -p rmd-session -p rmd-rendezvous
           -p rmd-ipc -p rmd-input -p rmd-entitlement -p rmd-host
       - name: Test rendezvous with passkeys
@@ -154,7 +154,7 @@ jobs:
       # Validate the X11 capture + input backends against a headless Xvfb server.
       - name: X11 backends smoke (Xvfb)
         run: |
-          cargo build -p rmd-capture --example capture_smoke -p rmd-input --example input_smoke
+          cargo build -p rmd-session --example capture_smoke -p rmd-input --example input_smoke
           # -noreset: an X server resets when its last client disconnects. capture's
           # list_displays probes with one connection, drops it, then reconnects; the
           # reconnect could land mid-reset and get "Connection reset by peer"
@@ -163,7 +163,7 @@ jobs:
           # Wait until Xvfb listens (its socket exists) rather than a fixed sleep.
           for _ in $(seq 1 60); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.5; done
           [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb did not start"; cat /tmp/xvfb.log; exit 1; }
-          DISPLAY=:99 cargo run -q -p rmd-capture --example capture_smoke
+          DISPLAY=:99 cargo run -q -p rmd-session --example capture_smoke
           DISPLAY=:99 cargo run -q -p rmd-input --example input_smoke
 
   # The cheap gate that also runs on a push to development: format and clippy of
@@ -192,8 +192,8 @@ jobs:
       - name: Clippy
         run: >
           cargo clippy
-          -p rmd-protocol -p rmd-transport -p rmd-codec
-          -p rmd-input -p rmd-capture -p rmd-session
+          -p rmd-protocol -p rmd-transport
+          -p rmd-input -p rmd-session
           -p rmd-rendezvous -p rmd-signal-dev
           -p rmd-ipc -p rmd-entitlement -p rmd-host
           --all-targets -- -D warnings
@@ -294,5 +294,5 @@ jobs:
       - name: Build portable crates
         run: >
           cargo build
-          -p rmd-protocol -p rmd-codec -p rmd-rendezvous
+          -p rmd-protocol -p rmd-rendezvous
           -p rmd-signal-dev
