@@ -12,8 +12,8 @@
 //! link not exercised is the physical speaker (a human-ear step).
 
 use bytes::Bytes;
-use rmd_codec::{AUDIO_FRAME_SAMPLES, AudioDecoder, AudioEncoder};
 use rmd_protocol as proto;
+use rmd_session::codec::{AUDIO_FRAME_SAMPLES, AudioDecoder, AudioEncoder};
 use rmd_transport::{Transport, TransportConfig, TransportEvent, TransportRole};
 use std::collections::VecDeque;
 use std::sync::mpsc;
@@ -30,7 +30,7 @@ fn drain(t: &Transport) -> Vec<TransportEvent> {
 fn main() -> anyhow::Result<()> {
     // Real OS audio capture (mono 48 kHz i16).
     let (cap_tx, cap_rx) = mpsc::channel::<Vec<i16>>();
-    let _capture = rmd_capture::start_audio_capture(0, cap_tx)?;
+    let _capture = rtci_capture::start_audio_capture(0, cap_tx)?;
     eprintln!("real desktop-audio capture started; play something…");
 
     let host = Transport::spawn(TransportConfig {
@@ -93,15 +93,15 @@ fn main() -> anyhow::Result<()> {
                 TransportEvent::LocalSignal(m) => host.feed_signal(m),
                 TransportEvent::Connected { .. } => view_conn = true,
                 TransportEvent::Data(bytes) => {
-                    if let Ok(env) = proto::decode(&bytes) {
-                        if let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload {
-                            if let Ok(pcm) = decoder.decode(Some(&a.opus), false) {
-                                recv_frames += 1;
-                                recv_energy += pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
-                            }
-                            if let Some(p) = playback.as_mut() {
-                                p.push_packet(&a.opus, a.seq);
-                            }
+                    if let Ok(env) = proto::decode(&bytes)
+                        && let Some(proto::pb::envelope::Payload::Audio(a)) = env.payload
+                    {
+                        if let Ok(pcm) = decoder.decode(Some(&a.opus), false) {
+                            recv_frames += 1;
+                            recv_energy += pcm.iter().map(|&s| (s as f64).powi(2)).sum::<f64>();
+                        }
+                        if let Some(p) = playback.as_mut() {
+                            p.push_packet(&a.opus, a.seq);
                         }
                     }
                 }

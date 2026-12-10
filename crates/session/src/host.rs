@@ -8,17 +8,17 @@
 #[cfg(feature = "audio")]
 use crate::audio::AudioCapture;
 use crate::clipboard::ClipboardSync;
+use crate::codec;
 use crate::filexfer::{FileEvent, FileTransferConfig, FileTransfers};
 use crate::signal::Signaling;
 use bytes::Bytes;
-use rmd_capture as capture;
-use rmd_codec as codec;
 use rmd_input as input;
 use rmd_protocol as proto;
 use rmd_protocol::pb::envelope::Payload;
 use rmd_transport::{
     IceServer, Transport, TransportConfig, TransportEvent, TransportRole, TransportSender,
 };
+use rtci_capture as capture;
 use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(feature = "audio")]
@@ -621,6 +621,7 @@ impl LocalVideoPlane {
             show_cursor: true,
             restore_token: cfg.screencast_restore_token.clone(),
             capture_source: cfg.capture_source,
+            ..Default::default()
         };
         let ctl = CaptureController::start(
             capture_cfg,
@@ -1826,7 +1827,7 @@ mod tests {
         binding: [u8; 32],
         host_id: DeviceIdentity,
         throttle: super::PasswordThrottle,
-        zoom: std::sync::Mutex<rmd_codec::CropRect>,
+        zoom: std::sync::Mutex<crate::codec::CropRect>,
         view_only: bool,
         injector: Option<Box<dyn rmd_input::Injector>>,
         password: Option<&'static str>,
@@ -1857,7 +1858,7 @@ mod tests {
                 binding: session_binding(FP_V, FP_H),
                 host_id: DeviceIdentity::generate().unwrap(),
                 throttle: super::PasswordThrottle::new(),
-                zoom: std::sync::Mutex::new(rmd_codec::CropRect::FULL),
+                zoom: std::sync::Mutex::new(crate::codec::CropRect::FULL),
                 view_only: false,
                 injector: None,
                 password: None,
@@ -2028,9 +2029,9 @@ mod tests {
     #[test]
     fn encode_thread_streams_no_video_until_authorized() {
         use super::{HostConfig, spawn_encode_thread};
-        use rmd_capture::{Frame, PixelFormat};
-        use rmd_codec as codec;
+        use crate::codec;
         use rmd_transport::{Transport, TransportConfig, TransportEvent, TransportRole};
+        use rtci_capture::{Frame, PixelFormat};
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc;

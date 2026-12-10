@@ -47,7 +47,7 @@ where
     // The broker never applies digital zoom (it has no raw frames) — keep it FULL
     // so input coordinates map through unchanged. A future SetZoom relay to the
     // agent could enable zoom; for now it's a no-op.
-    let zoom = Arc::new(Mutex::new(rmd_codec::CropRect::FULL));
+    let zoom = Arc::new(Mutex::new(crate::codec::CropRect::FULL));
     let video: Box<dyn VideoPlane> = Box::new(BrokerVideoPlane::start(transport.sender())?);
     run_host_core(cfg, signal, on_status, transport, authorized, zoom, video)
 }
@@ -270,11 +270,11 @@ async fn broker_loop(
                         // If a viewer is already watching, start the new agent
                         // capturing right away and force a keyframe so the stream
                         // recovers instantly across the handover.
-                        if capturing {
-                            if let Some(a) = &active {
-                                let _ = a.ctrl_tx.send(BrokerMsg::SetCapturing(true));
-                                let _ = a.ctrl_tx.send(BrokerMsg::ForceKeyframe);
-                            }
+                        if capturing
+                            && let Some(a) = &active
+                        {
+                            let _ = a.ctrl_tx.send(BrokerMsg::SetCapturing(true));
+                            let _ = a.ctrl_tx.send(BrokerMsg::ForceKeyframe);
                         }
                     }
                     AgentEvent::Displays { id, displays } => {
@@ -323,10 +323,10 @@ async fn broker_loop(
                 }
             }
             _ = bitrate_tick.tick() => {
-                if capturing {
-                    if let Some(a) = &active {
-                        let _ = a.ctrl_tx.send(BrokerMsg::SetBitrate(sender.target_bitrate_bps()));
-                    }
+                if capturing
+                    && let Some(a) = &active
+                {
+                    let _ = a.ctrl_tx.send(BrokerMsg::SetBitrate(sender.target_bitrate_bps()));
                 }
             }
         }

@@ -5,8 +5,6 @@ resolver = "2"
 members = [
     "crates/protocol",
     "crates/transport",
-    "crates/capture",
-    "crates/codec",
     "crates/input",
     "crates/ipc",
     "crates/session",
@@ -21,9 +19,9 @@ members = [
 exclude = ["apps/web-viewer"]
 
 [workspace.package]
-version = "0.10.5"
+version = "0.10.6"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 # Relicensed from "MIT OR Apache-2.0" at 0.2.16: internal/commercial self-hosting
 # stays free, but offering the software as a hosted/managed service is not
 # permitted (see LICENSE + NOTICE). Prior releases remain MIT/Apache.
@@ -55,11 +53,13 @@ protox = "0.7"
 # internal crates
 rmd-protocol = { path = "crates/protocol" }
 rmd-transport = { path = "crates/transport" }
-rmd-capture = { path = "crates/capture" }
-rmd-codec = { path = "crates/codec" }
 rmd-input = { path = "crates/input" }
 rmd-ipc = { path = "crates/ipc" }
 rmd-session = { path = "crates/session" }
+# upstream rtci media/capture crates (0.8.0)
+rtci-capture = { version = "0.8.0", default-features = false, features = ["synthetic", "screen", "scale", "convert"] }
+rtci-audio = { version = "0.8.0", default-features = false }
+rtci-video = { version = "0.8.0", default-features = false }
 # Relay-entitlement seam: the open-source default is `AllowAll`; a private plugin
 # can inject a paid policy when composing the server (see apps/rendezvous).
 rmd-entitlement = { path = "crates/entitlement" }

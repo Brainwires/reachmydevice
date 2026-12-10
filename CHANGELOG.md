@@ -4,6 +4,18 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.6] - 2026-12-10
+
+### Changed
+- Upgraded `rtci`, `rtci-stream-driver`, and `rtci-dtls` from `0.7.0` to `0.8.0` and raised workspace
+  `rust-version` to `1.89`.
+- Removed donated internal crates `rmd-capture` (`crates/capture/`) and `rmd-codec` (`crates/codec/`,
+  -3,103 net lines) in favor of upstream `rtci-capture 0.8.0`, `rtci-video 0.8.0` (OpenH264 + rav1e
+  AV1), and `rtci-audio 0.8.0` (pure-Rust Opus, dropping the C `audiopus_sys` dependency), wired
+  through a thin adapter in `crates/session/src/codec.rs`.
+- Workspace version `0.10.6` synchronized across `Cargo.lock`, `fuzz/Cargo.lock`, and
+  `apps/web-viewer/Cargo.lock` (`deploy/release/check-lock-drift.sh` passes).
+
 ## [0.10.5] - 2026-12-10
 
 ### Changed

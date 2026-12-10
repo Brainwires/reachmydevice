@@ -29,8 +29,7 @@ path = "src/main.rs"
 [dependencies]
 rmd-protocol.workspace = true
 rmd-session.workspace = true
-rmd-capture.workspace = true
-rmd-codec.workspace = true
+rtci-capture.workspace = true
 rmd-input.workspace = true
 rmd-transport.workspace = true
 # `signal`: SIGTERM/SIGINT handler that releases the TURN allocation before exit.
@@ -49,9 +48,11 @@ winit = { version = "0.30", optional = true }
 [features]
 # Build the desktop tray companion (`RMD_TRAY=1` then activates it).
 tray = ["dep:tray-icon", "dep:winit"]
-# Host->viewer Opus audio (pulls the C libopus codec). Off by default so the
-# stock build is pure Rust; `RMD_AUDIO=1` then activates it at runtime.
+# Host->viewer Opus audio (pure-Rust via rtci-audio). Off by default;
+# `RMD_AUDIO=1` activates it at runtime.
 audio = ["rmd-session/audio"]
+# Pure-Rust AV1 encode (rav1e via rtci-video).
+av1 = ["rmd-session/av1"]
 
 # `rmdd register` reads the account password from the terminal with echo off
 # (termios on /dev/tty).

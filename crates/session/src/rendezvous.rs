@@ -345,15 +345,16 @@ async fn run(
                     );
                 }
                 let since = first_fail.get_or_insert_with(Instant::now);
-                if let Some(active) = &session_active {
-                    if since.elapsed() >= WATCHDOG && !active.load(Ordering::Relaxed) {
-                        tracing::error!(
-                            secs = since.elapsed().as_secs(),
-                            "rendezvous unreachable for too long with no active session — \
+                if let Some(active) = &session_active
+                    && since.elapsed() >= WATCHDOG
+                    && !active.load(Ordering::Relaxed)
+                {
+                    tracing::error!(
+                        secs = since.elapsed().as_secs(),
+                        "rendezvous unreachable for too long with no active session — \
                              restarting in place for a fresh DNS resolver"
-                        );
-                        restart_in_place();
-                    }
+                    );
+                    restart_in_place();
                 }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(30));

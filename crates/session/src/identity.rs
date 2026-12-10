@@ -93,10 +93,10 @@ impl std::fmt::Display for PassphraseSource {
 /// encrypted" while the service worked. `config_dir` is the directory holding
 /// `identity.key` (i.e. `~/.config/rmd`).
 fn explicit_passphrase(config_dir: Option<&Path>) -> Option<(Zeroizing<String>, PassphraseSource)> {
-    if let Ok(v) = std::env::var(KEY_PASSPHRASE_ENV) {
-        if !v.is_empty() {
-            return Some((Zeroizing::new(v), PassphraseSource::Env));
-        }
+    if let Ok(v) = std::env::var(KEY_PASSPHRASE_ENV)
+        && !v.is_empty()
+    {
+        return Some((Zeroizing::new(v), PassphraseSource::Env));
     }
     let content = Zeroizing::new(std::fs::read_to_string(config_dir?.join("key.env")).ok()?);
     content
@@ -371,10 +371,10 @@ pub(crate) fn atomic_write_secret(path: &Path, bytes: &[u8]) -> anyhow::Result<(
     // Best-effort: fsync the directory so the rename itself survives a crash.
     #[cfg(unix)]
     {
-        if let Some(parent) = path.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
     }
     Ok(())

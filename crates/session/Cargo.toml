@@ -8,15 +8,19 @@ license.workspace = true
 
 [features]
 default = []
-# Optional host->viewer Opus audio: pulls the C libopus codec (rmd-codec/audio)
-# plus cpal for device capture/playback. Default build is pure Rust.
-audio = ["dep:cpal", "rmd-codec/audio"]
+# Optional host->viewer pure-Rust Opus audio (rtci-audio/opus) plus cpal.
+audio = ["dep:cpal", "rtci-audio/opus"]
+# Pure-Rust AV1 encode (rav1e via rtci-video/av1-encode). Host-side; browsers decode it.
+av1 = ["rtci-video/av1-encode"]
 
 [dependencies]
 rmd-protocol.workspace = true
 rmd-transport.workspace = true
-rmd-capture.workspace = true
-rmd-codec.workspace = true
+rtci-capture.workspace = true
+rtci-audio.workspace = true
+rtci-video = { version = "0.8.0", default-features = false, features = ["openh264"] }
+openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
+yuv = "0.8"
 rmd-input.workspace = true
 # Local broker<->agent IPC framing (system-mode broker/agent split).
 rmd-ipc.workspace = true
@@ -72,7 +76,7 @@ ureq = { version = "2", features = ["json", "tls"] }
 # engine's rustls provider on ring (rtci-dtls, same version as rmd-transport's
 # rtci), which offers the pure-Rust X25519MLKEM768 hybrid first. rustls: the same
 # features tokio-tungstenite and ureq already enable.
-rtci-dtls = "0.7.0"
+rtci-dtls = "0.8.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "0.26"
 base64 = "0.22"
@@ -95,6 +99,10 @@ keyring = { version = "3", features = ["apple-native"] }
 keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
+
+[[example]]
+name = "capture_smoke"
+path = "examples/capture_smoke.rs"
 
 [[example]]
 name = "audio_e2e"

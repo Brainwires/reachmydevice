@@ -234,15 +234,15 @@ fn decrypt(
 /// All four secret locations (settings.enc, identity.key, token, authorized_keys)
 /// derive from this, so the broker and CLI agree on where state lives.
 pub fn config_dir() -> PathBuf {
-    if let Ok(state) = std::env::var("RMD_STATE_DIR") {
-        if !state.is_empty() {
-            return PathBuf::from(state);
-        }
+    if let Ok(state) = std::env::var("RMD_STATE_DIR")
+        && !state.is_empty()
+    {
+        return PathBuf::from(state);
     }
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("rmd");
-        }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("rmd");
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".config").join("rmd")
