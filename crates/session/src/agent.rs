@@ -31,8 +31,8 @@ pub struct AgentConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
-    pub video_codec: rmd_codec::VideoCodec,
-    pub capture_source: rmd_capture::CaptureSource,
+    pub video_codec: crate::codec::VideoCodec,
+    pub capture_source: rtci_capture::CaptureSource,
     pub display_index: usize,
 }
 
@@ -51,10 +51,10 @@ impl AgentConfig {
             bitrate_bps: u32_env("RMD_BITRATE", 8_000_000),
             // H.264 by default (matches the broker's transport default). AV1 would
             // need both sides configured; a follow-up passes the codec via the unit.
-            video_codec: rmd_codec::VideoCodec::H264,
+            video_codec: crate::codec::VideoCodec::H264,
             capture_source: match std::env::var("RMD_CAPTURE_SOURCE").as_deref() {
-                Ok("virtual") => rmd_capture::CaptureSource::Virtual,
-                _ => rmd_capture::CaptureSource::Monitor,
+                Ok("virtual") => rtci_capture::CaptureSource::Virtual,
+                _ => rtci_capture::CaptureSource::Monitor,
             },
             display_index: u32_env("RMD_DISPLAY_INDEX", 0) as usize,
         }
@@ -331,7 +331,7 @@ async fn run_agent_async(cfg: AgentConfig) -> anyhow::Result<()> {
     let (mut rd, mut wr) = stream.into_split();
 
     // Enumerate displays + geometry for the Hello (best-effort).
-    let displays: Vec<DisplayDesc> = rmd_capture::list_displays()
+    let displays: Vec<DisplayDesc> = rtci_capture::list_displays()
         .unwrap_or_default()
         .iter()
         .map(|d| DisplayDesc {
@@ -342,7 +342,7 @@ async fn run_agent_async(cfg: AgentConfig) -> anyhow::Result<()> {
             primary: d.index == 0,
         })
         .collect();
-    let monitor_rect = rmd_capture::primary_monitor_rect().map(|r| rmd_ipc::MonitorRect {
+    let monitor_rect = rtci_capture::primary_monitor_rect().map(|r| rmd_ipc::MonitorRect {
         ox: r.ox,
         oy: r.oy,
         mw: r.mw,
@@ -365,21 +365,22 @@ async fn run_agent_async(cfg: AgentConfig) -> anyhow::Result<()> {
     let force_keyframe = Arc::new(AtomicBool::new(true));
 
     // Encoded frames flow encode-thread -> async writer -> socket.
-    let (enc_tx, mut enc_rx) = tmpsc::unbounded_channel::<rmd_codec::EncodedFrame>();
+    let (enc_tx, mut enc_rx) = tmpsc::unbounded_channel::<crate::codec::EncodedFrame>();
     // Capture control flows socket-reader -> capture-control thread.
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<CaptureCmd>();
 
     // Capture-control thread: owns the (non-Send) CaptureController and applies
     // resume/pause/select/cursor commands. Also owns the frame channel feeding the
     // encode thread.
-    let (frame_tx, frame_rx) = mpsc::channel::<rmd_capture::Frame>();
-    let capture_cfg = rmd_capture::CaptureConfig {
+    let (frame_tx, frame_rx) = mpsc::channel::<rtci_capture::Frame>();
+    let capture_cfg = rtci_capture::CaptureConfig {
         width: cfg.width,
         height: cfg.height,
         fps: cfg.fps,
         show_cursor: true,
         restore_token: None,
         capture_source: cfg.capture_source,
+        ..Default::default()
     };
     let fk_capture = force_keyframe.clone();
     let display_index = cfg.display_index;
@@ -517,10 +518,10 @@ fn spawn_agent_encode_thread(
     cfg: &AgentConfig,
     force_keyframe: Arc<AtomicBool>,
     bitrate: Arc<AtomicU32>,
-    frame_rx: mpsc::Receiver<rmd_capture::Frame>,
-    enc_tx: tmpsc::UnboundedSender<rmd_codec::EncodedFrame>,
+    frame_rx: mpsc::Receiver<rtci_capture::Frame>,
+    enc_tx: tmpsc::UnboundedSender<crate::codec::EncodedFrame>,
 ) -> anyhow::Result<()> {
-    let enc_cfg = rmd_codec::EncoderConfig {
+    let enc_cfg = crate::codec::EncoderConfig {
         width: cfg.width,
         height: cfg.height,
         fps: cfg.fps,
@@ -530,7 +531,7 @@ fn spawn_agent_encode_thread(
     std::thread::Builder::new()
         .name("rmd-agent-encode".into())
         .spawn(move || {
-            let mut encoder = match rmd_codec::new_encoder(video_codec, enc_cfg) {
+            let mut encoder = match crate::codec::new_encoder(video_codec, enc_cfg) {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::error!(error=%e, "agent: encoder init failed");

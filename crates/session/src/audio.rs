@@ -6,7 +6,7 @@
 //!
 //! **Source.** [`AudioCapture`] prefers real **desktop/system audio** — what's
 //! actually playing on the host — via the platform backend
-//! ([`rmd_capture::start_audio_capture`], ScreenCaptureKit on macOS). It
+//! ([`rtci_capture::start_audio_capture`], ScreenCaptureKit on macOS). It
 //! falls back to the default **input device** (cpal) only where desktop capture
 //! isn't available (e.g. Linux) or is denied. macOS desktop capture requires the
 //! Screen Recording permission — the same one the host already needs for video.
@@ -19,9 +19,8 @@
 //! choice (a host shouldn't broadcast its audio unless asked), which also keeps
 //! the proven video path unaffected.
 
-use codec::{AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AudioDecoder, AudioEncoder};
+use crate::codec::{AUDIO_FRAME_SAMPLES, AUDIO_SAMPLE_RATE, AudioDecoder, AudioEncoder};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use rmd_codec as codec;
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -39,7 +38,7 @@ pub struct AudioCapture {
 /// tests, where no capture device exists). All are RAII guards.
 #[allow(dead_code)]
 enum AudioSource {
-    Desktop(Box<dyn rmd_capture::CaptureSession>),
+    Desktop(Box<dyn rtci_capture::CaptureSession>),
     Device(cpal::Stream),
     Synthetic,
 }
@@ -87,7 +86,7 @@ impl AudioCapture {
 
         // Preferred path: desktop/system audio (mono 48 kHz i16 from the backend).
         let (desk_tx, desk_rx) = mpsc::channel::<Vec<i16>>();
-        match rmd_capture::start_audio_capture(0, desk_tx) {
+        match rtci_capture::start_audio_capture(0, desk_tx) {
             Ok(handle) => {
                 tracing::info!("audio source: desktop (system audio)");
                 spawn_encode(48_000, bitrate_bps, desk_rx, on_packet);

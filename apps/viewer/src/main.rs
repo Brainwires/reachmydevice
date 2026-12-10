@@ -2069,7 +2069,7 @@ impl Gpu {
 
     /// Upload a decoded RGBA frame, (re)creating the texture and bind group when
     /// the incoming dimensions change.
-    fn upload_frame(&mut self, frame: &rmd_codec::DecodedFrame) {
+    fn upload_frame(&mut self, frame: &rmd_session::codec::DecodedFrame) {
         let (w, h) = (frame.width.max(1), frame.height.max(1));
         let needs_new = self
             .frame

@@ -5,13 +5,13 @@
 //! (System Settings → Privacy & Security → Screen & System Audio Recording):
 //!
 //! ```sh
-//! cargo run -p rmd-capture --example capture_smoke
+//! cargo run -p rmd-session --example capture_smoke
 //! ```
 //!
 //! Zero frames almost always means the permission has not been granted (or the
 //! binary needs to be restarted after granting).
 
-use rmd_capture::{CaptureConfig, list_displays, start_capture};
+use rtci_capture::{CaptureConfig, list_displays, start_capture};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ fn main() -> anyhow::Result<()> {
         show_cursor: true,
         capture_source: Default::default(),
         restore_token: None,
+        ..Default::default()
     };
     println!(
         "\nstarting capture of display 0 at {}x{}@{}...",

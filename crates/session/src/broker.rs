@@ -47,7 +47,7 @@ where
     // The broker never applies digital zoom (it has no raw frames) — keep it FULL
     // so input coordinates map through unchanged. A future SetZoom relay to the
     // agent could enable zoom; for now it's a no-op.
-    let zoom = Arc::new(Mutex::new(rmd_codec::CropRect::FULL));
+    let zoom = Arc::new(Mutex::new(crate::codec::CropRect::FULL));
     let video: Box<dyn VideoPlane> = Box::new(BrokerVideoPlane::start(transport.sender())?);
     run_host_core(cfg, signal, on_status, transport, authorized, zoom, video)
 }

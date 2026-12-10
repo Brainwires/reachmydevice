@@ -12,8 +12,8 @@
 //! link not exercised is the physical speaker (a human-ear step).
 
 use bytes::Bytes;
-use rmd_codec::{AUDIO_FRAME_SAMPLES, AudioDecoder, AudioEncoder};
 use rmd_protocol as proto;
+use rmd_session::codec::{AUDIO_FRAME_SAMPLES, AudioDecoder, AudioEncoder};
 use rmd_transport::{Transport, TransportConfig, TransportEvent, TransportRole};
 use std::collections::VecDeque;
 use std::sync::mpsc;
@@ -30,7 +30,7 @@ fn drain(t: &Transport) -> Vec<TransportEvent> {
 fn main() -> anyhow::Result<()> {
     // Real OS audio capture (mono 48 kHz i16).
     let (cap_tx, cap_rx) = mpsc::channel::<Vec<i16>>();
-    let _capture = rmd_capture::start_audio_capture(0, cap_tx)?;
+    let _capture = rtci_capture::start_audio_capture(0, cap_tx)?;
     eprintln!("real desktop-audio capture started; play something…");
 
     let host = Transport::spawn(TransportConfig {

@@ -1384,14 +1384,14 @@ fn which(bin: &str) -> bool {
 /// Video codec from `RMD_CODEC` (`h264` default, or `av1`). AV1 is the pure-Rust
 /// rav1e encoder for browser viewers and requires the host built with
 /// `--features av1`; otherwise encoder init fails with a clear message.
-fn video_codec_from_env() -> rmd_codec::VideoCodec {
+fn video_codec_from_env() -> rmd_session::codec::VideoCodec {
     match std::env::var("RMD_CODEC")
         .unwrap_or_default()
         .to_ascii_lowercase()
         .as_str()
     {
-        "av1" => rmd_codec::VideoCodec::Av1,
-        _ => rmd_codec::VideoCodec::H264,
+        "av1" => rmd_session::codec::VideoCodec::Av1,
+        _ => rmd_session::codec::VideoCodec::H264,
     }
 }
 
@@ -1713,8 +1713,8 @@ fn main() -> anyhow::Result<()> {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("virtual") => rmd_capture::CaptureSource::Virtual,
-            _ => rmd_capture::CaptureSource::Monitor,
+            Some("virtual") => rtci_capture::CaptureSource::Virtual,
+            _ => rtci_capture::CaptureSource::Monitor,
         },
     };
 

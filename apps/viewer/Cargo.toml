@@ -16,7 +16,6 @@ path = "src/main.rs"
 [dependencies]
 rmd-protocol.workspace = true
 rmd-session.workspace = true
-rmd-codec.workspace = true
 rmd-transport.workspace = true
 bytes.workspace = true
 anyhow.workspace = true
