@@ -4,13 +4,16 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-10
+
 ### Changed
 - `rtci`, `rtci-stream-driver`, and `rtci-dtls` requirements `0.6.10` → `0.7.0` (`Cargo.lock` and
   `fuzz/Cargo.lock` pin `0.7.0` for every `rtci*` crate): picks up `0.6.11`–`0.7.0` engine and
   driver improvements (in-place DTLS 1.3 / SRTP / SRTCP / Cryptex hot paths, concrete 18-stage
   default media chain, direct single-transport routing, `PeerDriver::read_loop` `RecvSlab`, 5 MiB
   default SCTP receive window, ~76% lower idle memory per peer, faster setup and media/data-channel
-  throughput; `deploy/release/check-lock-drift.sh` passes).
+  throughput; workspace version `0.10.5` in all three locks; `deploy/release/check-lock-drift.sh`
+  passes).
 
 ## [0.10.4] - 2026-12-08
 

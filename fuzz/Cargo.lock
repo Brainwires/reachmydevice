@@ -3541,7 +3541,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-capture"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -3568,7 +3568,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-codec"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3581,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-entitlement"
-version = "0.10.4"
+version = "0.10.5"
 
 [[package]]
 name = "rmd-fuzz"
@@ -3596,7 +3596,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-input"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -3610,7 +3610,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-ipc"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "postcard",
@@ -3620,7 +3620,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-protocol"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-rendezvous"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3662,7 +3662,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-session"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-transport"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "bytes",
