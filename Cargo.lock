@@ -3353,6 +3353,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4588,9 +4598,9 @@ dependencies = [
 
 [[package]]
 name = "owned_ttf_parser"
-version = "0.25.1"
+version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
+checksum = "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f"
 dependencies = [
  "ttf-parser",
 ]
@@ -5563,14 +5573,14 @@ dependencies = [
 
 [[package]]
 name = "rmd-entitlement"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "rmd-host"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "libc",
@@ -5589,7 +5599,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-input"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5603,7 +5613,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-ipc"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "postcard",
@@ -5613,7 +5623,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-protocol"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -5627,7 +5637,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-rendezvous"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5657,7 +5667,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-session"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5704,7 +5714,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-signal-dev"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "serde",
@@ -5716,7 +5726,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-transport"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5734,7 +5744,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-viewer"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -6149,11 +6159,12 @@ dependencies = [
 
 [[package]]
 name = "rtci-video"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd23591fa72f68b55f08afb8b39f90d1e1ddc6f840049df7dc3e376779b00aaa"
+checksum = "6ad2692f1fd58951d318182d5ee017b9957b1c8341f0f4f2ad5226b38b69da95"
 dependencies = [
  "bytes",
+ "libloading 0.9.1",
  "log",
  "openh264",
  "rav1e",

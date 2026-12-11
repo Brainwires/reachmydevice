@@ -4,6 +4,27 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.7] - 2026-12-11
+
+### Added
+- Hardware-accelerated H.264 encode and decode via `rtci-video 0.8.1` (`videotoolbox`,
+  `mediafoundation`, `vaapi`, `nvcodec`), loaded dynamically at runtime via `libloading` with zero
+  extra build-time C/SDK dependencies:
+  - **macOS:** direct BGRA Apple VideoToolbox hardware encode (zero CPU BGRA→I420 conversion) and
+    VideoToolbox hardware decode with live `set_bitrate` (11–20× faster encode, 11–13× lower CPU).
+  - **Windows:** Media Foundation hardware MFT (Intel Quick Sync / AMD AMF / NVIDIA / Qualcomm) and
+    NVENC encode + Media Foundation decode with live `set_bitrate` (up to 105× faster encode, 27×
+    lower CPU on Intel HD Graphics 5500 Quick Sync).
+  - **Linux:** NVIDIA NVENC → Intel/AMD VA-API (`VAEntrypointEncSliceLP`) with clean fallback on
+    headless VMs.
+- Software fallback switched from OpenH264 `ScreenContentRealTime` to `CameraVideoRealTime`
+  (3.6–6.5× faster, +4–5 dB higher PSNR, ~20 MiB lower RSS on headless hosts), with automatic
+  runtime fallback if a hardware backend errors and preserved SVC/MVC NAL + SPS-change hardening.
+
+### Changed
+- Updated yanked transitive crate `owned_ttf_parser` (`0.25.1` → `0.25.3`) and synchronized
+  workspace version `0.10.7` across `Cargo.lock`, `fuzz/Cargo.lock`, and `apps/web-viewer/Cargo.lock`.
+
 ## [0.10.6] - 2026-12-10
 
 ### Changed
