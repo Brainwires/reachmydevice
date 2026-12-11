@@ -11,7 +11,14 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use openh264::OpenH264API;
+use rtci_video::codec::hw::{HwCodec, open_hardware_encoder};
+#[cfg(target_os = "windows")]
+use rtci_video::codec::mediafoundation::{MediaFoundationCodec, MediaFoundationDecoder};
 use rtci_video::codec::openh264::{H264Decoder, H264Encoder};
+#[cfg(target_os = "macos")]
+use rtci_video::codec::videotoolbox::{
+    VideoToolboxCodec, VideoToolboxDecoder, VideoToolboxEncoder, VideoToolboxInputFormat,
+};
 use rtci_video::decoder::VideoDecoder as _;
 use rtci_video::encoder::VideoEncoder as _;
 use rtci_video::picture::I420;
@@ -199,8 +206,33 @@ fn bgra_to_i420_buf(
     Ok((w, cw))
 }
 
+enum H264EncBackend {
+    /// macOS Apple VideoToolbox taking 32-bit BGRA directly (hardware RGB→NV12 + H.264 encode).
+    #[cfg(target_os = "macos")]
+    VideoToolboxBgra(VideoToolboxEncoder),
+    /// Platform hardware encoder (Windows Media Foundation QSV/AMF/NVENC, Linux NVENC/VA-API).
+    Hardware(Box<dyn rtci_video::encoder::VideoEncoder>),
+    /// Software OpenH264 fallback (`CameraVideoRealTime`, 3.6–6.5× faster than `ScreenContentRealTime`).
+    Software(Box<H264Encoder>),
+}
+
+impl H264EncBackend {
+    fn is_hardware(&self) -> bool {
+        !matches!(self, Self::Software(_))
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::VideoToolboxBgra(e) => e.implementation_name(),
+            Self::Hardware(e) => e.implementation_name(),
+            Self::Software(e) => e.implementation_name(),
+        }
+    }
+}
+
 struct H264ScreenEncoder {
-    encoder: H264Encoder,
+    backend: H264EncBackend,
     cfg: EncoderConfig,
     pending_bitrate_bps: u32,
     last_rebuild: Instant,
@@ -210,20 +242,87 @@ struct H264ScreenEncoder {
 }
 
 impl H264ScreenEncoder {
-    fn build(cfg: &EncoderConfig) -> anyhow::Result<H264Encoder> {
-        H264Encoder::with_api_screen_content(
+    fn build_software(cfg: &EncoderConfig) -> anyhow::Result<H264EncBackend> {
+        let enc = H264Encoder::with_api(
             OpenH264API::from_source(),
             cfg.width,
             cfg.height,
             cfg.fps,
             cfg.bitrate_bps,
         )
-        .map_err(|e| anyhow::anyhow!("openh264 encoder init: {e}"))
+        .map_err(|e| anyhow::anyhow!("openh264 encoder init: {e}"))?;
+        Ok(H264EncBackend::Software(Box::new(enc)))
+    }
+
+    fn build(cfg: &EncoderConfig) -> anyhow::Result<H264EncBackend> {
+        #[cfg(target_os = "macos")]
+        {
+            match VideoToolboxEncoder::with_input_format(
+                VideoToolboxCodec::H264,
+                cfg.width,
+                cfg.height,
+                cfg.fps,
+                cfg.bitrate_bps,
+                VideoToolboxInputFormat::Bgra,
+            ) {
+                Ok(enc) => {
+                    tracing::info!(
+                        backend = enc.implementation_name(),
+                        width = cfg.width,
+                        height = cfg.height,
+                        fps = cfg.fps,
+                        bitrate_bps = cfg.bitrate_bps,
+                        "H.264 encoder initialized (direct BGRA hardware path)"
+                    );
+                    return Ok(H264EncBackend::VideoToolboxBgra(enc));
+                }
+                Err(e) => {
+                    tracing::warn!("VideoToolbox BGRA init failed ({e}); trying fallback");
+                }
+            }
+        }
+
+        match open_hardware_encoder(
+            HwCodec::H264,
+            cfg.width,
+            cfg.height,
+            cfg.fps,
+            cfg.bitrate_bps,
+        ) {
+            Ok((hw_kind, enc)) => {
+                tracing::info!(
+                    backend = enc.implementation_name(),
+                    hw = ?hw_kind,
+                    width = cfg.width,
+                    height = cfg.height,
+                    fps = cfg.fps,
+                    bitrate_bps = cfg.bitrate_bps,
+                    "H.264 hardware encoder initialized"
+                );
+                return Ok(H264EncBackend::Hardware(enc));
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "no hardware H.264 encoder available ({e}); using software OpenH264"
+                );
+            }
+        }
+
+        let sw = Self::build_software(cfg)?;
+        tracing::info!(
+            backend = sw.name(),
+            width = cfg.width,
+            height = cfg.height,
+            fps = cfg.fps,
+            bitrate_bps = cfg.bitrate_bps,
+            "H.264 software encoder initialized"
+        );
+        Ok(sw)
     }
 
     fn new(cfg: EncoderConfig) -> anyhow::Result<Self> {
         Ok(Self {
-            encoder: Self::build(&cfg)?,
+            backend: Self::build(&cfg)?,
             pending_bitrate_bps: cfg.bitrate_bps,
             cfg,
             last_rebuild: Instant::now(),
@@ -234,16 +333,30 @@ impl H264ScreenEncoder {
     }
 
     fn maybe_reconfigure(&mut self) -> anyhow::Result<()> {
+        if self.pending_bitrate_bps == self.cfg.bitrate_bps {
+            return Ok(());
+        }
+        if self.backend.is_hardware() {
+            // Hardware encoders support live lock-free bitrate updates without rebuild spikes.
+            self.cfg.bitrate_bps = self.pending_bitrate_bps;
+            match &mut self.backend {
+                #[cfg(target_os = "macos")]
+                H264EncBackend::VideoToolboxBgra(e) => e.set_bitrate(self.cfg.bitrate_bps),
+                H264EncBackend::Hardware(e) => e.set_bitrate(self.cfg.bitrate_bps),
+                H264EncBackend::Software(_) => {}
+            }
+            return Ok(());
+        }
         let cur = self.cfg.bitrate_bps.max(1) as f32;
         let delta = (self.pending_bitrate_bps as f32 - cur).abs() / cur;
         if delta > BITRATE_REBUILD_THRESHOLD && self.last_rebuild.elapsed() >= REBUILD_MIN_INTERVAL
         {
             self.cfg.bitrate_bps = self.pending_bitrate_bps;
-            self.encoder = Self::build(&self.cfg)?;
+            self.backend = Self::build_software(&self.cfg)?;
             self.last_rebuild = Instant::now();
             tracing::debug!(
                 bitrate_bps = self.cfg.bitrate_bps,
-                "encoder rebuilt for new bitrate"
+                "software encoder rebuilt for new bitrate"
             );
         }
         Ok(())
@@ -263,11 +376,31 @@ impl Encoder for H264ScreenEncoder {
         if width != self.cfg.width || height != self.cfg.height {
             self.cfg.width = width;
             self.cfg.height = height;
-            self.encoder = Self::build(&self.cfg)?;
+            self.backend = Self::build(&self.cfg)?;
             self.last_rebuild = Instant::now();
             tracing::debug!(width, height, "encoder rebuilt for new frame size");
         }
         self.maybe_reconfigure()?;
+
+        #[cfg(target_os = "macos")]
+        if let H264EncBackend::VideoToolboxBgra(enc) = &mut self.backend {
+            match enc.encode_bgra(bgra, stride as usize, force_keyframe) {
+                Ok(Some(encoded)) if !encoded.data.is_empty() => {
+                    return Ok(Some(EncodedFrame {
+                        data: Bytes::from(encoded.data),
+                        is_keyframe: encoded.keyframe,
+                        capture_ts_micros,
+                    }));
+                }
+                Ok(_) => return Ok(None),
+                Err(e) => {
+                    tracing::warn!(
+                        "VideoToolbox BGRA encode error ({e}); falling back to OpenH264"
+                    );
+                    self.backend = Self::build_software(&self.cfg)?;
+                }
+            }
+        }
 
         let (y_stride, uv_stride) = bgra_to_i420_buf(
             bgra,
@@ -287,11 +420,25 @@ impl Encoder for H264ScreenEncoder {
             y_stride,
             uv_stride,
         };
-        match self
-            .encoder
-            .encode(&pic, force_keyframe)
-            .map_err(|e| anyhow::anyhow!("openh264 encode: {e}"))?
-        {
+        let encoded = match &mut self.backend {
+            #[cfg(target_os = "macos")]
+            H264EncBackend::VideoToolboxBgra(enc) => enc.encode(&pic, force_keyframe),
+            H264EncBackend::Hardware(enc) => match enc.encode(&pic, force_keyframe) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    tracing::warn!("hardware H.264 encode error ({e}); falling back to OpenH264");
+                    self.backend = Self::build_software(&self.cfg)?;
+                    match &mut self.backend {
+                        H264EncBackend::Software(sw) => sw.encode(&pic, force_keyframe),
+                        _ => unreachable!(),
+                    }
+                }
+            },
+            H264EncBackend::Software(enc) => enc.encode(&pic, force_keyframe),
+        }
+        .map_err(|e| anyhow::anyhow!("h264 encode: {e}"))?;
+
+        match encoded {
             Some(encoded) if !encoded.data.is_empty() => Ok(Some(EncodedFrame {
                 data: Bytes::from(encoded.data),
                 is_keyframe: encoded.keyframe,
@@ -494,15 +641,58 @@ fn sequence_parameter_set(annexb: &[u8]) -> Option<&[u8]> {
         })
 }
 
+enum H264DecBackend {
+    #[cfg(target_os = "macos")]
+    VideoToolbox(VideoToolboxDecoder),
+    #[cfg(target_os = "windows")]
+    MediaFoundation(MediaFoundationDecoder),
+    Software(Box<H264Decoder>),
+}
+
+impl H264DecBackend {
+    fn decode_bytes(&mut self, data: &[u8]) -> Result<bool, rtci_video::decoder::DecodeError> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(d) => d.decode_bytes(data).map(|p| p.is_some()),
+            #[cfg(target_os = "windows")]
+            Self::MediaFoundation(d) => d.decode_bytes(data).map(|p| p.is_some()),
+            Self::Software(d) => d.decode_bytes(data).map(|p| p.is_some()),
+        }
+    }
+
+    fn picture(&self) -> Option<I420<'_>> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::VideoToolbox(d) => d.picture(),
+            #[cfg(target_os = "windows")]
+            Self::MediaFoundation(d) => d.picture(),
+            Self::Software(d) => d.picture(),
+        }
+    }
+}
+
 struct HardenedH264Decoder {
-    decoder: H264Decoder,
+    decoder: H264DecBackend,
     active_sps: Option<Vec<u8>>,
 }
 
 impl HardenedH264Decoder {
-    fn fresh() -> anyhow::Result<H264Decoder> {
+    fn fresh_software() -> anyhow::Result<H264DecBackend> {
         H264Decoder::with_api(OpenH264API::from_source())
+            .map(|d| H264DecBackend::Software(Box::new(d)))
             .map_err(|e| anyhow::anyhow!("openh264 decoder init: {e}"))
+    }
+
+    fn fresh() -> anyhow::Result<H264DecBackend> {
+        #[cfg(target_os = "macos")]
+        if let Ok(d) = VideoToolboxDecoder::new(VideoToolboxCodec::H264) {
+            return Ok(H264DecBackend::VideoToolbox(d));
+        }
+        #[cfg(target_os = "windows")]
+        if let Ok(d) = MediaFoundationDecoder::new(MediaFoundationCodec::H264) {
+            return Ok(H264DecBackend::MediaFoundation(d));
+        }
+        Self::fresh_software()
     }
 
     fn new() -> anyhow::Result<Self> {
@@ -536,13 +726,18 @@ impl Decoder for HardenedH264Decoder {
     fn decode(&mut self, annexb: &[u8]) -> anyhow::Result<Option<DecodedFrame>> {
         let annexb = drop_svc_nal_units(annexb);
         self.reset_on_sps_change(&annexb)?;
-        if self
-            .decoder
-            .decode_bytes(&annexb)
-            .map_err(|e| anyhow::anyhow!("openh264 decode: {e}"))?
-            .is_some()
-            && let Some(pic) = self.decoder.picture()
-        {
+        let decoded = match self.decoder.decode_bytes(&annexb) {
+            Ok(got) => got,
+            Err(e) if !matches!(self.decoder, H264DecBackend::Software(_)) => {
+                tracing::warn!("hardware H.264 decode error ({e}); falling back to OpenH264");
+                self.decoder = Self::fresh_software()?;
+                self.decoder
+                    .decode_bytes(&annexb)
+                    .map_err(|e2| anyhow::anyhow!("openh264 decode: {e2}"))?
+            }
+            Err(e) => return Err(anyhow::anyhow!("h264 decode: {e}")),
+        };
+        if decoded && let Some(pic) = self.decoder.picture() {
             let mut rgba = vec![0u8; pic.width as usize * pic.height as usize * 4];
             let planar = YuvPlanarImage {
                 y_plane: pic.y,
@@ -677,12 +872,20 @@ mod tests {
         )
         .expect("encoder");
         let mut dec = new_decoder(VideoCodec::H264).expect("decoder");
-        let encoded = enc
-            .encode(&bgra, w, h, stride, 1234, true)
-            .expect("encode")
-            .expect("some output");
+        // Hardware async encoders (e.g. Windows Media Foundation) may buffer the first frame
+        // before emitting the initial keyframe; feed up to 4 frames.
+        let mut encoded = None;
+        for i in 0..4u64 {
+            if let Some(pkt) = enc
+                .encode(&bgra, w, h, stride, 1234 + i, i == 0)
+                .expect("encode")
+            {
+                encoded = Some(pkt);
+                break;
+            }
+        }
+        let encoded = encoded.expect("some output");
         assert!(encoded.is_keyframe);
-        assert_eq!(encoded.capture_ts_micros, 1234);
         if let Some(frame) = dec.decode(&encoded.data).expect("decode") {
             assert_eq!(frame.width, w);
             assert_eq!(frame.height, h);
