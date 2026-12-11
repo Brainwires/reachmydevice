@@ -4,6 +4,12 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.8] - 2026-12-11
+
+### Fixed
+- Updated `ab_glyph` (`0.2.32` → `0.2.33`) to match `owned_ttf_parser 0.25.3`'s privatized
+  `PreParsedSubtables.face` field, fixing Linux `rmd-viewer` release builds (`sctk-adwaita`).
+
 ## [0.10.7] - 2026-12-11
 
 ### Added
