@@ -18,7 +18,7 @@ rmd-protocol.workspace = true
 rmd-transport.workspace = true
 rtci-capture.workspace = true
 rtci-audio.workspace = true
-rtci-video = { version = "0.8.0", default-features = false, features = ["openh264"] }
+rtci-video = { workspace = true, features = ["openh264", "videotoolbox", "mediafoundation", "vaapi", "nvcodec"] }
 openh264 = { version = "0.9.10", default-features = false, features = ["source"] }
 yuv = "0.8"
 rmd-input.workspace = true
