@@ -5573,14 +5573,14 @@ dependencies = [
 
 [[package]]
 name = "rmd-entitlement"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "rmd-host"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "libc",
@@ -5599,7 +5599,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-input"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "core-foundation 0.10.1",
@@ -5613,7 +5613,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-ipc"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "postcard",
@@ -5623,7 +5623,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-protocol"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -5637,7 +5637,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-rendezvous"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5667,7 +5667,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-session"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5714,7 +5714,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-signal-dev"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "serde",
@@ -5726,7 +5726,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-transport"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytes",
@@ -5744,7 +5744,7 @@ dependencies = [
 
 [[package]]
 name = "rmd-viewer"
-version = "0.10.6"
+version = "0.10.7"
 dependencies = [
  "anyhow",
  "bytemuck",
