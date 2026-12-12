@@ -40,11 +40,13 @@ pub fn client_config() -> Arc<rustls::ClientConfig> {
         .get_or_init(|| {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("the ring provider supports the default TLS versions")
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let mut config =
+                rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+                    .with_safe_default_protocol_versions()
+                    .expect("the ring provider supports the default TLS versions")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+            config.kx_selector = &rtci_dtls::rustls_provider::HybridKeyShareSelector;
             Arc::new(config)
         })
         .clone()
@@ -124,7 +126,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let der = cert.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = crypto_provider();
         provider.kx_groups = groups;
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
@@ -139,12 +141,13 @@ mod tests {
     fn handshake(server: Arc<rustls::ServerConfig>, cert: CertificateDer<'static>) -> NamedGroup {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let client_config =
+        let mut client_config =
             rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
+        client_config.kx_selector = &rtci_dtls::rustls_provider::HybridKeyShareSelector;
         let mut client = rustls::ClientConnection::new(
             Arc::new(client_config),
             ServerName::try_from("localhost").unwrap(),
@@ -189,9 +192,19 @@ mod tests {
 
     #[test]
     fn classical_server_still_gets_x25519() {
-        // A server without the hybrids (rustls's ring default) gets X25519, from
-        // the X25519 share the ClientHello carries beside the hybrid's.
-        let (server, cert) = server_config(rustls::crypto::ring::default_provider().kx_groups);
+        // A classical-only server offering X25519 and P-256 gets X25519 in 1 RTT from
+        // the X25519 share the ClientHello carries beside the hybrid's. (P-384 is
+        // omitted because rustls 0.23.49 servers rank secp384r1 ahead of X25519
+        // regardless of client key-share preference.)
+        let classical_groups: Vec<&'static dyn SupportedKxGroup> = crypto_provider()
+            .kx_groups
+            .into_iter()
+            .filter(|g| {
+                !rtci_dtls::rustls_provider::is_post_quantum_hybrid(g.name())
+                    && g.name() != NamedGroup::secp384r1
+            })
+            .collect();
+        let (server, cert) = server_config(classical_groups);
         assert_eq!(handshake(server, cert), NamedGroup::X25519);
     }
 }
