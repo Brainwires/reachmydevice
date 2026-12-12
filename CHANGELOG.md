@@ -4,6 +4,20 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-12
+
+### Changed
+- **Unified `rtci 0.8.3` WebRTC & media stack upgrade**: bumped `rtci`, `rtci-dtls`,
+  `rtci-stream-driver`, `rtci-capture`, `rtci-audio`, and `rtci-video` across the workspace and
+  secondary lockfiles to `0.8.3`, bringing `rustls` to `0.23.49`, NetEQ audio jitter buffering in
+  `rtci-audio`, Phase 3 TURN hardening, and the `VpxSvcEncoder` / Apple Silicon VideoToolbox fixes.
+
+### Fixed
+- **Post-quantum TLS 1.3 key-share selection under `rustls 0.23.49` (`crates/session/src/tls.rs`)**:
+  wired `rtci_dtls::rustls_provider::HybridKeyShareSelector` into `rmd_session::tls::client_config`
+  so outbound rendezvous/pairing/account TLS ClientHellos send `[X25519MLKEM768, X25519]` key
+  shares cleanly without a wasted `SecP384r1MLKEM1024` share.
+
 ## [0.10.9] - 2026-12-11
 
 ### Fixed
