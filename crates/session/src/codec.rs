@@ -39,10 +39,14 @@ pub const AUDIO_CHANNELS: u16 = 1;
 #[cfg(feature = "audio")]
 pub const AUDIO_FRAME_SAMPLES: usize = rtci_audio::FRAME_20MS;
 
-/// Rebuild the encoder only when the bitrate target moves more than this fraction.
+/// Rebuild the software encoder only when the bitrate target moves more than this fraction.
 const BITRATE_REBUILD_THRESHOLD: f32 = 0.35;
-/// Minimum wall-clock gap between H.264 encoder rebuilds.
+/// Minimum wall-clock gap between software H.264 encoder rebuilds.
 const REBUILD_MIN_INTERVAL: Duration = Duration::from_secs(4);
+/// Minimum relative bitrate change before pushing a live hardware rate-control update.
+const HW_BITRATE_UPDATE_THRESHOLD: f32 = 0.05;
+/// Minimum wall-clock gap between live hardware bitrate updates (avoids per-frame thrashing).
+const HW_BITRATE_MIN_INTERVAL: Duration = Duration::from_millis(500);
 /// NAL unit types the decoder never sees (SVC/MVC extensions RMD never sends;
 /// cisco/openh264 #4080).
 const DROPPED_NAL_TYPES: [u8; 3] = [14, 15, 20];
@@ -336,19 +340,25 @@ impl H264ScreenEncoder {
         if self.pending_bitrate_bps == self.cfg.bitrate_bps {
             return Ok(());
         }
+        let cur = self.cfg.bitrate_bps.max(1) as f32;
+        let delta = (self.pending_bitrate_bps as f32 - cur).abs() / cur;
         if self.backend.is_hardware() {
-            // Hardware encoders support live lock-free bitrate updates without rebuild spikes.
-            self.cfg.bitrate_bps = self.pending_bitrate_bps;
-            match &mut self.backend {
-                #[cfg(target_os = "macos")]
-                H264EncBackend::VideoToolboxBgra(e) => e.set_bitrate(self.cfg.bitrate_bps),
-                H264EncBackend::Hardware(e) => e.set_bitrate(self.cfg.bitrate_bps),
-                H264EncBackend::Software(_) => {}
+            // Hardware encoders support live bitrate updates without rebuild spikes; apply
+            // modest hysteresis so tiny per-tick GCC fluctuations don't thrash rate control.
+            if delta > HW_BITRATE_UPDATE_THRESHOLD
+                && self.last_rebuild.elapsed() >= HW_BITRATE_MIN_INTERVAL
+            {
+                self.cfg.bitrate_bps = self.pending_bitrate_bps;
+                match &mut self.backend {
+                    #[cfg(target_os = "macos")]
+                    H264EncBackend::VideoToolboxBgra(e) => e.set_bitrate(self.cfg.bitrate_bps),
+                    H264EncBackend::Hardware(e) => e.set_bitrate(self.cfg.bitrate_bps),
+                    H264EncBackend::Software(_) => {}
+                }
+                self.last_rebuild = Instant::now();
             }
             return Ok(());
         }
-        let cur = self.cfg.bitrate_bps.max(1) as f32;
-        let delta = (self.pending_bitrate_bps as f32 - cur).abs() / cur;
         if delta > BITRATE_REBUILD_THRESHOLD && self.last_rebuild.elapsed() >= REBUILD_MIN_INTERVAL
         {
             self.cfg.bitrate_bps = self.pending_bitrate_bps;
@@ -384,7 +394,8 @@ impl Encoder for H264ScreenEncoder {
 
         #[cfg(target_os = "macos")]
         if let H264EncBackend::VideoToolboxBgra(enc) = &mut self.backend {
-            match enc.encode_bgra(bgra, stride as usize, force_keyframe) {
+            match enc.encode_bgra_with_pts(bgra, stride as usize, capture_ts_micros, force_keyframe)
+            {
                 Ok(Some(encoded)) if !encoded.data.is_empty() => {
                     return Ok(Some(EncodedFrame {
                         data: Bytes::from(encoded.data),

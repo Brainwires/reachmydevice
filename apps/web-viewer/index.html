@@ -423,7 +423,7 @@
     // stays on the overlay + as the chip's tooltip.
     const statusOf=t=>{t=(t||'').toLowerCase();
       if(/unverified host|refusing|key changed/.test(t)) return['err','Unverified host'];
-      if(/reconnect|connecting|checking|wait|verifying/.test(t)) return['warn','Linking…'];
+      if(/reconnect|connecting|checking|wait|verifying|unstable|recovering/.test(t)) return['warn','Linking…'];
       if(/required/.test(t))                            return['auth','Password'];
       if(/first use/.test(t))                           return['warn','Live (key pinned)'];
       if(/\b(connected|ready|live)\b/.test(t))          return['ok','Live'];

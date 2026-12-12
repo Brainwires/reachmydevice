@@ -4,6 +4,28 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.9] - 2026-12-11
+
+### Fixed
+- **macOS VideoToolbox hardware acceleration & dropped keyframes (`rtci-video 0.8.2`)**:
+  `kVTVideoEncoderSpecification_EnableLowLatencyRateControl` previously rejected hardware
+  acceleration on Apple Silicon (`UsingHardwareAcceleratedVideoEncoder` failed with `-12900`),
+  falling back to a software low-latency encoder that dropped forced keyframes during GCC bitrate
+  changes. `rtci-video 0.8.2` removes that flag and tight `DataRateLimits`, adds a non-contiguous
+  `CMBlockBufferCopyDataBytes` fallback, and exposes `encode_bgra_with_pts` so the host feeds real
+  capture timestamps into VideoToolbox — restoring true hardware acceleration
+  (`VideoToolbox H.264 (hardware)`) with zero dropped keyframes across bitrate ramps.
+- **Host keyframe re-arming & bitrate hysteresis**: `crates/session/src/host.rs` now re-arms
+  `force_keyframe` if an encoder drops a frame or errors so PLI/join IDR requests are never lost,
+  and `crates/session/src/codec.rs` applies 5% / 500 ms hysteresis to live hardware `set_bitrate`
+  updates instead of re-configuring on every GCC tick.
+- **Transient disconnect recovery (`crates/transport/src/driver.rs`)**: the host no longer tears
+  down the PeerConnection immediately on transient `RTCPeerConnectionState::Disconnected`, letting
+  ICE consent / RFC 7675 self-heal instead of forcing a slow reconnect cycle (teardown still runs on
+  `Failed`, `Closed`, or viewer `IceRestart`).
+- **Web viewer status indicator (`apps/web-viewer/index.html`)**: `"connection unstable —
+  recovering…"` now maps to amber `Linking…` rather than falling through to gray `Idle`.
+
 ## [0.10.8] - 2026-12-11
 
 ### Fixed
