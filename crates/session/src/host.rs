@@ -916,6 +916,8 @@ fn should_emit_idle_keyframe(force_pending: bool, since_last_send: Duration) -> 
 /// access unit to the transport. Shared by the live-frame and idle-keyframe paths so
 /// both apply zoom, bitrate, and packetization identically. When no zoom is active
 /// `crop_scale` returns `None` and the frame is encoded untouched (zero added cost).
+///
+/// Returns `true` when an encoded frame was emitted and queued on the transport.
 fn encode_and_send(
     encoder: &mut dyn codec::Encoder,
     scaler: &mut codec::Scaler,
@@ -924,7 +926,7 @@ fn encode_and_send(
     frame: &capture::Frame,
     ts_micros: u64,
     force_keyframe: bool,
-) {
+) -> bool {
     let rect = *zoom.lock().unwrap();
     let (data, width, height, stride) = match scaler.crop_scale(
         &frame.data,
@@ -944,9 +946,15 @@ fn encode_and_send(
         ),
     };
     match encoder.encode(data, width, height, stride, ts_micros, force_keyframe) {
-        Ok(Some(ef)) => sender.send_video(ef.data, ef.is_keyframe, ef.capture_ts_micros),
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error=%e, "encode error"),
+        Ok(Some(ef)) => {
+            sender.send_video(ef.data, ef.is_keyframe, ef.capture_ts_micros);
+            true
+        }
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(error=%e, "encode error");
+            false
+        }
     }
 }
 
@@ -1032,10 +1040,12 @@ fn spawn_encode_thread(
 
                 match frame {
                     // A fresh frame: encode and send it, forcing an IDR if one was
-                    // requested. Retain it for the idle path.
+                    // requested. Retain it for the idle path. If the encoder buffered
+                    // or dropped the frame, re-arm `force_keyframe` so a pending PLI /
+                    // join keyframe request is never lost.
                     Some(frame) => {
                         let force = force_keyframe.swap(false, Ordering::Relaxed);
-                        encode_and_send(
+                        let emitted = encode_and_send(
                             encoder.as_mut(),
                             &mut scaler,
                             &zoom,
@@ -1044,9 +1054,15 @@ fn spawn_encode_thread(
                             frame.capture_ts_micros,
                             force,
                         );
-                        last_sent = Instant::now();
+                        if force && !emitted {
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        }
+                        let now = Instant::now();
+                        if emitted {
+                            last_sent = now;
+                        }
                         last_frame = Some(frame);
-                        retained_at = last_sent;
+                        retained_at = now;
                     }
                     // No new frame this interval. Re-emit a keyframe if one was
                     // requested (PLI / RequestKeyframe / join) or the periodic interval
@@ -1062,7 +1078,7 @@ fn spawn_encode_thread(
                             let ts = frame
                                 .capture_ts_micros
                                 .saturating_add(retained_at.elapsed().as_micros() as u64);
-                            encode_and_send(
+                            let emitted = encode_and_send(
                                 encoder.as_mut(),
                                 &mut scaler,
                                 &zoom,
@@ -1071,7 +1087,11 @@ fn spawn_encode_thread(
                                 ts,
                                 true,
                             );
-                            last_sent = Instant::now();
+                            if emitted {
+                                last_sent = Instant::now();
+                            } else if force_pending {
+                                force_keyframe.store(true, Ordering::Relaxed);
+                            }
                         }
                     }
                 }

@@ -1007,12 +1007,21 @@ fn drain_events(
                 // `Failed` is terminal (dead ICE), so we rebuild even when the
                 // session never reached `Connected` — otherwise a host waiting
                 // with no viewer would park on a dead peer connection.
-                // `Disconnected` can still recover on its own and `Closed` only
-                // happens when we closed it, so those two only rebuild once a
-                // session was live.
-                RTCPeerConnectionState::Failed
-                | RTCPeerConnectionState::Disconnected
-                | RTCPeerConnectionState::Closed
+                // `Closed` only happens when the session was shut down, so rebuild
+                // once a session was live.
+                //
+                // Do NOT tear down immediately on `Disconnected`: RFC 7675 consent
+                // marks a pair `Disconnected` after 5 s of missed STUN responses,
+                // which can recover on its own (and the browser viewer also waits
+                // for `Failed` before reconnecting). Killing the host PC on
+                // `Disconnected` broke self-healing and stranded the browser on a
+                // dead connection until its own ICE timed out to `Failed`.
+                RTCPeerConnectionState::Disconnected if *connected => {
+                    tracing::warn!(
+                        "transport: ICE temporarily disconnected; waiting for self-heal or Failed"
+                    );
+                }
+                RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
                     if *connected || matches!(s, RTCPeerConnectionState::Failed) =>
                 {
                     let was_connected = *connected;
