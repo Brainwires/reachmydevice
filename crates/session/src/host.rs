@@ -211,14 +211,27 @@ where
     // Digital-zoom crop rect (viewer-driven, via `SetZoom`). Shared by the encode
     // thread (crops+scales to it) and the input path (remaps pointer coords).
     let zoom = Arc::new(Mutex::new(codec::CropRect::FULL));
+    // Locally-zoomed visible viewport reported by the viewer (`ViewportHint`).
+    // Shared by `handle_control` and the encode thread's crisp-tile refiner.
+    let viewport_hint = Arc::new(Mutex::new(None::<proto::ViewportHint>));
     // Local capture+encode plane: the default in-process video source.
     let video: Box<dyn VideoPlane> = Box::new(LocalVideoPlane::start(
         &cfg,
         transport.sender(),
         authorized.clone(),
         zoom.clone(),
+        viewport_hint.clone(),
     )?);
-    run_host_core(cfg, signal, on_status, transport, authorized, zoom, video)
+    run_host_core(
+        cfg,
+        signal,
+        on_status,
+        transport,
+        authorized,
+        zoom,
+        viewport_hint,
+        video,
+    )
 }
 
 /// Spawn the host's WebRTC transport (offerer role) from `cfg`. Shared by the
@@ -253,6 +266,7 @@ pub(crate) fn run_host_core<F>(
     transport: Transport,
     authorized: Arc<AtomicBool>,
     zoom: Arc<Mutex<codec::CropRect>>,
+    viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
     mut video: Box<dyn VideoPlane>,
 ) -> anyhow::Result<()>
 where
@@ -464,6 +478,7 @@ where
                 authorized.store(false, Ordering::Relaxed);
                 was_authorized = false;
                 view_only = false;
+                *viewport_hint.lock().unwrap() = None;
                 binding = Some(crate::identity::session_binding(
                     &remote_fingerprint,
                     &local_fingerprint,
@@ -482,6 +497,7 @@ where
                 authorized.store(false, Ordering::Relaxed);
                 was_authorized = false;
                 view_only = false;
+                *viewport_hint.lock().unwrap() = None;
                 binding = None;
                 peer_fingerprint = None;
                 unauthorized_since = None;
@@ -519,6 +535,7 @@ where
                     cfg.connect_password.as_deref(),
                     &mut pw_throttle,
                     &zoom,
+                    &viewport_hint,
                     &mut view_only,
                 );
                 let drop_peer = match outcome {
@@ -537,6 +554,7 @@ where
                 if drop_peer {
                     tracing::warn!("dropping the unauthorized peer (rebuilding the session)");
                     authorized.store(false, Ordering::Relaxed);
+                    *viewport_hint.lock().unwrap() = None;
                     unauthorized_since = None;
                     transport.request_ice_restart();
                 }
@@ -606,6 +624,7 @@ impl LocalVideoPlane {
         sender: TransportSender,
         authorized: Arc<AtomicBool>,
         zoom: Arc<Mutex<codec::CropRect>>,
+        viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
     ) -> anyhow::Result<Self> {
         // Force a keyframe on start and whenever a viewer (re)connects. Shared by
         // the capture controller (sets it on stream restart) and the encode thread.
@@ -633,7 +652,15 @@ impl LocalVideoPlane {
         // Encode thread: frames -> H.264 -> transport, with GCC-driven bitrate.
         // Gated on `authorized`, so screen content is never streamed to a peer that
         // has completed DTLS but not been authorized.
-        spawn_encode_thread(cfg, sender, force_keyframe, authorized, frame_rx, zoom)?;
+        spawn_encode_thread(
+            cfg,
+            sender,
+            force_keyframe,
+            authorized,
+            frame_rx,
+            zoom,
+            viewport_hint,
+        )?;
         Ok(Self { ctl })
     }
 }
@@ -893,15 +920,15 @@ impl CaptureController {
 }
 
 /// How long the encode thread waits for a new captured frame before falling
-/// through to its idle path. Small enough that a keyframe request is answered
-/// promptly on a static screen, large enough not to spin.
-const ENCODE_POLL: Duration = Duration::from_millis(250);
-/// Wall-clock period for a keyframe when no new frame is arriving. Mirrors the
-/// encoder's own ~2 s intra period (`fps * 2`), but driven by the clock instead of
-/// by `encode()` calls — so a static screen still refreshes and can recover from
-/// loss (the encoder's GOP counter only advances when we actually encode a frame,
-/// and on-change capture backends deliver nothing while the screen doesn't change).
-const KEYFRAME_INTERVAL: Duration = Duration::from_secs(2);
+/// through to its idle path. Small enough that a keyframe request or a settled
+/// zoomed-viewport crisp tile is answered promptly on a static screen, large
+/// enough not to spin.
+const ENCODE_POLL: Duration = Duration::from_millis(60);
+/// Wall-clock period for a keyframe when no new frame is arriving. Long enough
+/// that static screens don't thrash hardware encoder rate control every 2 s
+/// (PLI / NACK still trigger immediate keyframes on loss), while still
+/// refreshing on-change capture backends that deliver nothing while static.
+const KEYFRAME_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Whether the encode thread should emit a keyframe on its idle path (no new frame
 /// this interval). True when a keyframe was explicitly requested — a viewer join,
@@ -965,12 +992,14 @@ fn spawn_encode_thread(
     authorized: Arc<AtomicBool>,
     frame_rx: mpsc::Receiver<capture::Frame>,
     zoom: Arc<Mutex<codec::CropRect>>,
+    viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
 ) -> anyhow::Result<()> {
     let enc_cfg = codec::EncoderConfig {
         width: cfg.width,
         height: cfg.height,
         fps: cfg.fps,
         bitrate_bps: cfg.bitrate_bps,
+        high_profile: true,
     };
     let video_codec = cfg.video_codec;
     std::thread::Builder::new()
@@ -985,6 +1014,8 @@ fn spawn_encode_thread(
             };
             // Reused across frames; only does work when a zoom is active.
             let mut scaler = codec::Scaler::new();
+            // Crisp lossless PNG tile engine for locally-zoomed viewers.
+            let mut refiner = crate::viewport::ViewportRefiner::new();
             // The most recent raw frame, retained so we can re-emit a keyframe while
             // the screen is static (an on-change capture backend delivers nothing
             // then). `Frame.data` is `Bytes`, so holding it is a cheap Arc bump.
@@ -994,6 +1025,17 @@ fn spawn_encode_thread(
             // RTP timestamp moves forward (`send_video` steps from the ts delta).
             let mut retained_at = Instant::now();
             let mut last_sent = Instant::now();
+            let send_tiles = |envs: Vec<proto::Envelope>| {
+                if !authorized.load(Ordering::Relaxed) {
+                    return;
+                }
+                for env in envs {
+                    if !authorized.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    sender.send_data(Bytes::from(proto::encode(&env)));
+                }
+            };
             loop {
                 // Wait for the next captured frame, but wake on a timeout so the idle
                 // path below can still emit a keyframe when the screen isn't changing.
@@ -1028,6 +1070,7 @@ fn spawn_encode_thread(
                 // and saves CPU when idle). Still retain the latest frame so we can
                 // key-frame immediately once authorized, even on a static screen.
                 if !authorized.load(Ordering::Relaxed) {
+                    refiner.reset();
                     if let Some(f) = frame {
                         last_frame = Some(f);
                         retained_at = Instant::now();
@@ -1035,8 +1078,13 @@ fn spawn_encode_thread(
                     continue;
                 }
 
-                // Track the GCC target so the stream adapts to the link.
+                // Track the GCC target and negotiated H.264 profile so the stream
+                // adapts to both the link and legacy Baseline-only viewers.
                 encoder.set_target_bitrate(sender.target_bitrate_bps());
+                encoder.set_h264_high_profile(sender.negotiated_h264_high_profile());
+
+                let active_hint = *viewport_hint.lock().unwrap();
+                let zoom_is_full = zoom.lock().unwrap().is_full();
 
                 match frame {
                     // A fresh frame: encode and send it, forcing an IDR if one was
@@ -1061,6 +1109,9 @@ fn spawn_encode_thread(
                         if emitted {
                             last_sent = now;
                         }
+                        let tiles =
+                            refiner.on_frame(&frame, active_hint.as_ref(), zoom_is_full, now);
+                        send_tiles(tiles);
                         last_frame = Some(frame);
                         retained_at = now;
                     }
@@ -1093,6 +1144,13 @@ fn spawn_encode_thread(
                                 force_keyframe.store(true, Ordering::Relaxed);
                             }
                         }
+                        let tiles = refiner.on_idle(
+                            last_frame.as_ref(),
+                            active_hint.as_ref(),
+                            zoom_is_full,
+                            Instant::now(),
+                        );
+                        send_tiles(tiles);
                     }
                 }
             }
@@ -1293,6 +1351,7 @@ fn handle_control(
     connect_password: Option<&str>,
     pw_throttle: &mut PasswordThrottle,
     zoom: &Mutex<codec::CropRect>,
+    viewport_hint: &Mutex<Option<proto::ViewportHint>>,
     view_only: &mut bool,
 ) -> ControlOutcome {
     let env = match proto::decode(bytes) {
@@ -1481,6 +1540,9 @@ fn handle_control(
             }
             .sanitized();
         }
+        Payload::ViewportHint(vh) => {
+            *viewport_hint.lock().unwrap() = Some(vh);
+        }
         _ => {}
     }
     ControlOutcome::Other
@@ -1522,6 +1584,7 @@ mod tests {
     /// screen recover even though the on-change capture backend delivers no frames.
     #[test]
     fn idle_keyframe_fires_on_request_or_interval_only() {
+        assert_eq!(KEYFRAME_INTERVAL, Duration::from_secs(5));
         let short = KEYFRAME_INTERVAL - Duration::from_millis(1);
         // A pending request forces a keyframe immediately, regardless of timing.
         assert!(should_emit_idle_keyframe(true, Duration::ZERO));
@@ -1560,6 +1623,8 @@ mod tests {
             Payload::Ping(pb::Ping::default()),
             Payload::ViewOnly(pb::ViewOnly::default()),
             Payload::Audio(pb::AudioFrame::default()),
+            Payload::SetZoom(pb::SetZoom::default()),
+            Payload::ViewportHint(pb::ViewportHint::default()),
         ];
         for p in &gated {
             assert!(
@@ -1613,6 +1678,7 @@ mod tests {
             Payload::ViewOnly(pb::ViewOnly { enabled: false }),
             Payload::ViewOnly(pb::ViewOnly { enabled: true }),
             Payload::SetZoom(pb::SetZoom::default()),
+            Payload::ViewportHint(pb::ViewportHint::default()),
         ];
         for p in &passthrough {
             assert!(
@@ -1848,6 +1914,7 @@ mod tests {
         host_id: DeviceIdentity,
         throttle: super::PasswordThrottle,
         zoom: std::sync::Mutex<crate::codec::CropRect>,
+        viewport_hint: std::sync::Mutex<Option<proto::ViewportHint>>,
         view_only: bool,
         injector: Option<Box<dyn rmd_input::Injector>>,
         password: Option<&'static str>,
@@ -1867,7 +1934,7 @@ mod tests {
             );
             Self {
                 sent,
-                clipboard: crate::clipboard::ClipboardSync::spawn(|_| {}),
+                clipboard: crate::clipboard::ClipboardSync::noop(),
                 files,
                 video: FakeVideo::default(),
                 access: AccessControl {
@@ -1879,6 +1946,7 @@ mod tests {
                 host_id: DeviceIdentity::generate().unwrap(),
                 throttle: super::PasswordThrottle::new(),
                 zoom: std::sync::Mutex::new(crate::codec::CropRect::FULL),
+                viewport_hint: std::sync::Mutex::new(None),
                 view_only: false,
                 injector: None,
                 password: None,
@@ -1905,6 +1973,7 @@ mod tests {
                 self.password,
                 &mut self.throttle,
                 &self.zoom,
+                &self.viewport_hint,
                 &mut self.view_only,
             )
         }
@@ -2129,6 +2198,7 @@ mod tests {
             authorized.clone(),
             frame_rx,
             std::sync::Arc::new(std::sync::Mutex::new(codec::CropRect::FULL)),
+            std::sync::Arc::new(std::sync::Mutex::new(None)),
         )
         .expect("encode thread");
 
@@ -2189,5 +2259,32 @@ mod tests {
         let legacy = hello_with_codecs(vec![]);
         assert!(check_codec_compatible(&legacy, VideoCodec::H264).is_ok());
         assert!(check_codec_compatible(&legacy, VideoCodec::Av1).is_err());
+    }
+
+    #[test]
+    fn viewport_hint_requires_auth_and_works_in_view_only() {
+        let viewer = DeviceIdentity::generate().unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(viewer.device_id());
+        let mut h = Harness::new(allowed, true);
+        let binding = h.binding;
+
+        // Pre-auth: ViewportHint is ignored.
+        h.feed(&proto::viewport_hint(0.1, 0.2, 0.3, 0.4, 800, 600, 1));
+        assert!(h.viewport_hint.lock().unwrap().is_none());
+
+        // Authorize + turn on view_only.
+        assert_eq!(
+            h.feed(&viewer_hello_env(&viewer, &binding)),
+            super::ControlOutcome::Accepted
+        );
+        h.feed(&proto::view_only(true));
+        assert!(h.view_only);
+
+        // Authorized + view_only: ViewportHint IS stored.
+        h.feed(&proto::viewport_hint(0.1, 0.2, 0.3, 0.4, 800, 600, 2));
+        let stored = (*h.viewport_hint.lock().unwrap()).expect("stored");
+        assert_eq!(stored.seq, 2);
+        assert_eq!(stored.max_width, 800);
     }
 }

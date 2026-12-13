@@ -78,7 +78,8 @@ fn the_hosts_offer_writes_its_bundle_only_sections_in_the_form_browsers_accept()
         require_post_quantum: false,
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
-    let (mut pc, _state) = host_session(&config, &bitrate, Instant::now()).unwrap();
+    let high_profile = Arc::new(AtomicBool::new(false));
+    let (mut pc, _state) = host_session(&config, &bitrate, &high_profile, Instant::now()).unwrap();
     let offer = pc.create_offer(None).unwrap();
 
     let sections: Vec<&str> = offer.sdp.split("\r\nm=").skip(1).collect();
@@ -100,6 +101,273 @@ fn the_hosts_offer_writes_its_bundle_only_sections_in_the_form_browsers_accept()
     }
 }
 
+/// For H.264 the host offers High Profile (PT 102, `640032`) first and
+/// Constrained Baseline (PT 103, `42e01f`) second; AV1 remains single-codec.
+#[test]
+fn the_hosts_offer_advertises_h264_high_and_baseline_profiles() {
+    let mk = |video_codec| {
+        let config = TransportConfig {
+            role: TransportRole::Host,
+            ice_servers: vec![],
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            video_bitrate_bps: 1_500_000,
+            video_codec,
+            require_post_quantum: false,
+        };
+        let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
+        let high_profile = Arc::new(AtomicBool::new(false));
+        let (mut pc, _state) =
+            host_session(&config, &bitrate, &high_profile, Instant::now()).unwrap();
+        pc.create_offer(None).unwrap().sdp
+    };
+
+    let h264_sdp = mk(VideoCodec::H264);
+    assert!(
+        h264_sdp.contains(
+            "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032"
+        ),
+        "expected H.264 High Profile on PT 102:\n{h264_sdp}"
+    );
+    assert!(
+        h264_sdp.contains(
+            "a=fmtp:103 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+        ),
+        "expected H.264 Constrained Baseline on PT 103:\n{h264_sdp}"
+    );
+    let m_video = h264_sdp
+        .lines()
+        .find(|l| l.starts_with("m=video "))
+        .expect("m=video line");
+    let pos_102 = m_video.find(" 102").expect("PT 102 in m=video");
+    let pos_103 = m_video.find(" 103").expect("PT 103 in m=video");
+    assert!(
+        pos_102 < pos_103,
+        "High Profile (102) must be offered ahead of Baseline (103): {m_video}"
+    );
+
+    let av1_sdp = mk(VideoCodec::Av1);
+    assert!(
+        av1_sdp.contains("a=rtpmap:41 AV1/90000"),
+        "expected AV1 on PT 41:\n{av1_sdp}"
+    );
+    assert!(
+        !av1_sdp.contains("H264/90000"),
+        "AV1 offer must not list H.264:\n{av1_sdp}"
+    );
+}
+
+/// Build a legacy Baseline-only viewer peer connection (pre-High-Profile viewer
+/// registering only `42e01f` on PT 102) for interoperability testing.
+fn legacy_baseline_viewer_session(
+    bitrate_bps: &Arc<AtomicU32>,
+    negotiated_high_profile: &Arc<AtomicBool>,
+    now: Instant,
+) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_codec(
+            video_codec_param(MIME_TYPE_H264, H264_BASELINE_FMTP, 102),
+            RtpCodecKind::Video,
+        )
+        .context("register legacy baseline H264 codec")?;
+    let (registry, _handles) =
+        register_default_interceptors_with_handles(Registry::new(), &mut media_engine)
+            .context("default interceptors")?;
+    let setting_engine = app_engine_policy(SettingEngineBuilder::new())
+        .dtls(|d| {
+            d.with_answering_role(RTCDtlsRole::Server)
+                .with_require_post_quantum_key_exchange(true)
+        })
+        .build();
+    let mut pc = RTCPeerConnectionBuilder::new()
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_bundle_policy(BUNDLE_POLICY)
+                .build(),
+        )
+        .with_setting_engine(setting_engine)
+        .with_media_engine(media_engine)
+        .with_interceptor_registry(registry)
+        .build(now)
+        .context("build legacy viewer peer connection")?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Video, Some(RTCRtpTransceiverInit::recvonly()))
+        .context("add recvonly video transceiver")?;
+    let sample_builder = SampleBuilder::new(
+        SAMPLE_BUILDER_MAX_LATE,
+        H264Packet::default(),
+        VIDEO_CLOCK_RATE,
+    );
+    let state = RoleState {
+        gcc: None,
+        pli_sender_ssrc: rand::random::<u32>().max(1),
+        video: None,
+        sample_builder: Some(sample_builder),
+        remote_video_ssrc: None,
+        data_channel_id: None,
+        pending_data: Vec::new(),
+        remote_description_set: false,
+        pending_remote_candidates: Vec::new(),
+        bitrate_bps: bitrate_bps.clone(),
+        negotiated_high_profile: negotiated_high_profile.clone(),
+        is_host: false,
+        negotiated_once: false,
+        rebuild: false,
+        pending_offer: None,
+    };
+    Ok((pc, state))
+}
+
+/// Host negotiates High Profile (PT 102) with a High-capable viewer and falls
+/// back cleanly to Constrained Baseline (PT 103) — updating its outbound RTP
+/// payload type with zero PT rewrites — when answering a legacy Baseline-only
+/// viewer, delivering video in both cases.
+#[test]
+fn host_negotiates_high_with_modern_viewer_and_falls_back_to_baseline_with_legacy_viewer() {
+    // 1. Direct SDP negotiation check: High-capable viewer selects High (PT 102).
+    let now = Instant::now();
+    let host_cfg = TransportConfig {
+        role: TransportRole::Host,
+        ice_servers: vec![],
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        video_bitrate_bps: 1_500_000,
+        video_codec: VideoCodec::H264,
+        require_post_quantum: false,
+    };
+    let viewer_cfg = TransportConfig {
+        role: TransportRole::Viewer,
+        require_post_quantum: true,
+        ..host_cfg.clone()
+    };
+    {
+        let h_br = Arc::new(AtomicU32::new(host_cfg.video_bitrate_bps));
+        let h_hp = Arc::new(AtomicBool::new(false));
+        let (mut hpc, mut hstate) = host_session(&host_cfg, &h_br, &h_hp, now).unwrap();
+        let offer = hpc.create_offer(None).unwrap();
+        hpc.set_local_description(now, offer.clone()).unwrap();
+
+        let v_br = Arc::new(AtomicU32::new(viewer_cfg.video_bitrate_bps));
+        let v_hp = Arc::new(AtomicBool::new(false));
+        let (mut vpc, _vstate) = viewer_session(&viewer_cfg, &v_br, &v_hp, now).unwrap();
+        vpc.set_remote_description(now, offer).unwrap();
+        let answer = vpc.create_answer(None).unwrap();
+        vpc.set_local_description(now, answer.clone()).unwrap();
+
+        let (tx, _rx) = mpsc::channel();
+        let answer_json = serde_json::to_string(&answer).unwrap();
+        apply_signal(
+            &mut hpc,
+            now,
+            &tx,
+            &mut hstate,
+            SignalMsg::Answer(answer_json),
+        )
+        .unwrap();
+
+        assert!(
+            h_hp.load(Ordering::Relaxed),
+            "High-capable viewer should negotiate High Profile"
+        );
+        assert_eq!(
+            hstate.video.as_ref().unwrap().payload_type,
+            H264_HIGH_PAYLOAD_TYPE
+        );
+    }
+
+    // 2. Full virtual-time session against a legacy Baseline-only viewer:
+    //    host must fall back to Baseline (PT 103), stamp PT 103 with zero
+    //    rewrites, and deliver video frames cleanly.
+    let runtime = MockRuntime::new();
+    runtime.net().set_links(
+        HOST_IP,
+        VIEWER_IP,
+        LinkConfig::new().with_delay(Duration::from_millis(10)),
+    );
+    let (host, host_hp, host_loop) = peer_with_high_flag(
+        &runtime,
+        TransportRole::Host,
+        SocketAddr::new(HOST_IP, 0),
+        vec![],
+    );
+    let (v_cmd, mut v_cmd_rx) = unbounded_channel();
+    let (v_ev_tx, v_events) = mpsc::channel();
+    let viewer = Peer {
+        cmd: v_cmd,
+        events: v_events,
+    };
+    let viewer_runtime = runtime.clone();
+    let viewer_loop = async move {
+        let shared: Arc<dyn Runtime> = Arc::new(viewer_runtime);
+        let dcfg = driver_config(SocketAddr::new(VIEWER_IP, 0))?;
+        let br = Arc::new(AtomicU32::new(1_500_000));
+        let hp = Arc::new(AtomicBool::new(false));
+        let (pc, mut state) = legacy_baseline_viewer_session(&br, &hp, shared.now())?;
+        let mut driver = PeerDriver::with_runtime(shared, pc, dcfg);
+        let outcome = event_loop(&mut driver, &mut v_cmd_rx, &v_ev_tx, &mut state, None).await;
+        let _ = driver.shutdown(RELEASE_LINGER).await;
+        if let Ok(LoopOutcome::Shutdown(Some(ref done))) = outcome {
+            let _ = done.send(());
+        }
+        outcome.map(|_| ())
+    };
+
+    let script = async {
+        let mut bridge = Bridge::default();
+        for _ in 0..2_000 {
+            bridge.pump(&host, Some(&viewer));
+            if bridge.connected() {
+                break;
+            }
+            tick(&runtime).await;
+        }
+        let frame = synthetic_keyframe();
+        let mut ts_micros = 0;
+        for _ in 0..200 {
+            if bridge.video.is_some() || !bridge.connected() {
+                break;
+            }
+            let _ = host.cmd.send(DriverCmd::Video {
+                annexb: frame.clone(),
+                is_keyframe: true,
+                ts_micros,
+            });
+            ts_micros += 33_000;
+            for _ in 0..7 {
+                bridge.pump(&host, Some(&viewer));
+                tick(&runtime).await;
+            }
+        }
+        let host_done = shut_down(&host);
+        let viewer_done = shut_down(&viewer);
+        confirmed(&runtime, &host_done, 1_000).await;
+        confirmed(&runtime, &viewer_done, 1_000).await;
+        bridge
+    };
+    let (bridge, host_result, viewer_result) =
+        runtime.run(async { tokio::join!(script, host_loop, viewer_loop) });
+    host_result.expect("host loop");
+    viewer_result.expect("legacy viewer loop");
+
+    assert!(bridge.connected(), "host and legacy viewer connect");
+    assert!(
+        !host_hp.load(Ordering::Relaxed),
+        "legacy Baseline-only viewer must not report High Profile"
+    );
+    let answer = bridge
+        .viewer_answer
+        .as_deref()
+        .expect("legacy viewer answered");
+    assert!(
+        answer.contains("profile-level-id=42e01f") && !answer.contains("profile-level-id=640032"),
+        "legacy viewer answer must select Baseline only: {answer}"
+    );
+    let video = bridge
+        .video
+        .as_ref()
+        .expect("legacy Baseline-only viewer must receive reassembled H.264 video");
+    assert!(video.starts_with(&[0x00, 0x00, 0x00, 0x01]));
+    assert!(video.windows(8).any(|w| w == [0xAB; 8]));
+}
+
 // --- sessions on virtual time -------------------------------------------------
 
 /// One transport's ends, as `Transport` holds them, with its loop as a future
@@ -115,6 +383,20 @@ fn peer(
     bind_addr: SocketAddr,
     ice_servers: Vec<IceServer>,
 ) -> (Peer, impl Future<Output = anyhow::Result<()>>) {
+    let (p, _hp, fut) = peer_with_high_flag(runtime, role, bind_addr, ice_servers);
+    (p, fut)
+}
+
+fn peer_with_high_flag(
+    runtime: &MockRuntime,
+    role: TransportRole,
+    bind_addr: SocketAddr,
+    ice_servers: Vec<IceServer>,
+) -> (
+    Peer,
+    Arc<AtomicBool>,
+    impl Future<Output = anyhow::Result<()>>,
+) {
     let (cmd, cmd_rx) = unbounded_channel();
     let (event_tx, events) = mpsc::channel();
     let shared: Arc<dyn Runtime> = Arc::new(runtime.clone());
@@ -127,9 +409,11 @@ fn peer(
         require_post_quantum: matches!(role, TransportRole::Viewer),
     };
     let bitrate = Arc::new(AtomicU32::new(config.video_bitrate_bps));
+    let high_profile = Arc::new(AtomicBool::new(false));
     (
         Peer { cmd, events },
-        run_on(shared, config, cmd_rx, event_tx, bitrate),
+        high_profile.clone(),
+        run_on(shared, config, cmd_rx, event_tx, bitrate, high_profile),
     )
 }
 

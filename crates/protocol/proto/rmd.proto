@@ -39,6 +39,12 @@ message Envelope {
     // crop + scale to full frame (added in MINOR 7; older hosts ignore it and
     // stay full-screen).
     SetZoom set_zoom = 27;
+    // Crisp zoomed-viewport overlay (added in MINOR 9; older peers ignore
+    // unknown fields). The viewer reports its locally-zoomed visible sub-region
+    // (`viewport_hint`), and when pixels settle the host sends lossless PNG
+    // tiles (`viewport_tile`, chunked <= 16 KiB) to overlay on the video.
+    ViewportHint viewport_hint = 28;
+    ViewportTile viewport_tile = 29;
   }
 }
 
@@ -291,4 +297,40 @@ message ViewOnly {
 message AudioFrame {
   bytes opus = 1;
   uint64 seq = 2;
+}
+
+// --- Crisp zoomed-viewport overlay (added in MINOR 9) ----------------------
+
+// Viewer -> host: the normalized [0,1] sub-region of the screen currently
+// visible under local zoom. `w <= 0 || h <= 0 || (w >= 0.95 && h >= 0.95)`
+// means unzoomed (disable crisp tiles).
+message ViewportHint {
+  double x = 1;
+  double y = 2;
+  double w = 3;
+  double h = 4;
+  // Desired physical pixel cap on the viewer (host clamps to 1..=1600).
+  uint32 max_width = 5;
+  uint32 max_height = 6;
+  // Monotonic viewer hint sequence number.
+  uint64 seq = 7;
+}
+
+// Host -> viewer: lossless PNG tile covering the exact snapped normalized rect
+// `[x, y, w, h]`, chunked into `<= 16 KiB` payloads to avoid SCTP message-size
+// limits and control-channel head-of-line blocking. `total_chunks == 0` is a
+// CLEAR signal telling the viewer to hide the overlay immediately (motion /
+// screen change started).
+message ViewportTile {
+  double x = 1;
+  double y = 2;
+  double w = 3;
+  double h = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  uint64 seq = 7;
+  uint32 tile_id = 8;
+  uint32 chunk_index = 9;
+  uint32 total_chunks = 10;
+  bytes data = 11;
 }

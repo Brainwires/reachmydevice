@@ -40,6 +40,13 @@ impl ClipboardSync {
         }
     }
 
+    /// A no-op handle for unit tests (spawns no thread and touches no OS clipboard).
+    #[cfg(test)]
+    pub(crate) fn noop() -> Self {
+        let (incoming, _) = mpsc::channel();
+        Self { incoming }
+    }
+
     /// Apply a clipboard update received from the peer.
     pub fn apply_remote(&self, update: proto::ClipboardUpdate) {
         let _ = self.incoming.send(update);

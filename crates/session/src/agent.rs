@@ -524,6 +524,7 @@ fn spawn_agent_encode_thread(
         height: cfg.height,
         fps: cfg.fps,
         bitrate_bps: cfg.bitrate_bps,
+        high_profile: true,
     };
     let video_codec = cfg.video_codec;
     std::thread::Builder::new()

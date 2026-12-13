@@ -48,8 +48,18 @@ where
     // so input coordinates map through unchanged. A future SetZoom relay to the
     // agent could enable zoom; for now it's a no-op.
     let zoom = Arc::new(Mutex::new(crate::codec::CropRect::FULL));
+    let viewport_hint = Arc::new(Mutex::new(None));
     let video: Box<dyn VideoPlane> = Box::new(BrokerVideoPlane::start(transport.sender())?);
-    run_host_core(cfg, signal, on_status, transport, authorized, zoom, video)
+    run_host_core(
+        cfg,
+        signal,
+        on_status,
+        transport,
+        authorized,
+        zoom,
+        viewport_hint,
+        video,
+    )
 }
 
 /// Plane → broker-thread control commands (the [`VideoPlane`] surface).
