@@ -635,10 +635,6 @@ impl Encoder for Av1ScreenEncoder {
     fn set_target_bitrate(&mut self, bps: u32) {
         self.pending_bitrate_bps = bps;
     }
-
-    fn set_h264_high_profile(&mut self, high: bool) {
-        self.pending_high_profile = high;
-    }
 }
 
 fn annexb_nal_ranges(annexb: &[u8]) -> Vec<(usize, usize)> {
