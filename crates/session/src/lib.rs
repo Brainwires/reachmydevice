@@ -28,6 +28,7 @@ pub mod settings;
 pub mod signal;
 pub mod tls;
 pub mod viewer;
+pub mod viewport;
 
 pub use account::{AccountClient, BoundDevice, DeviceInfo};
 pub use filexfer::{FileEvent, FileTransferConfig};

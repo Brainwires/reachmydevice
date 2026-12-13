@@ -32,9 +32,25 @@ pub fn mouse_scroll(dx: f64, dy: f64) -> Vec<u8> {
 
 // NB: the host also supports a `SetZoom` crop message (server-side digital zoom),
 // but the browser viewer does zoom LOCALLY (a CSS transform on #zoomwrap — instant,
-// no round-trip), so it doesn't send SetZoom. Re-add a `set_zoom` encoder here to
-// drive host-side crop again (worthwhile only on a much higher-res display where
-// streaming the whole frame is too costly).
+// no round-trip), so it doesn't send SetZoom. Instead, while locally zoomed it
+// sends `ViewportHint` so the host can stream crisp lossless PNG tiles over the
+// data channel once the zoomed region settles.
+
+/// Encode a locally-zoomed visible viewport hint (normalized `[0,1]` rect +
+/// desired physical pixel cap + monotonic sequence).
+pub fn viewport_hint(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    max_width: u32,
+    max_height: u32,
+    seq: u64,
+) -> Vec<u8> {
+    proto::encode(&proto::viewport_hint(
+        x, y, w, h, max_width, max_height, seq,
+    ))
+}
 
 /// Encode a key event (HID usage + modifier bitmask).
 pub fn key(hid_usage: u32, pressed: bool, modifiers: u32) -> Vec<u8> {

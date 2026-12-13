@@ -15,7 +15,7 @@
 
 use bytes::Bytes;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -239,6 +239,7 @@ fn unregister_driver(id: u64) {
 pub struct TransportSender {
     cmd_tx: UnboundedSender<DriverCmd>,
     bitrate_bps: Arc<AtomicU32>,
+    negotiated_high_profile: Arc<AtomicBool>,
 }
 
 impl TransportSender {
@@ -271,6 +272,14 @@ impl TransportSender {
     pub fn target_bitrate_bps(&self) -> u32 {
         self.bitrate_bps.load(Ordering::Relaxed)
     }
+
+    /// Whether the active SDP negotiation selected H.264 High Profile
+    /// (`profile-level-id=64…`) rather than Constrained Baseline (`42e01f`).
+    /// Host-side: `false` until a remote answer accepts High Profile, and reset
+    /// to `false` whenever the peer connection rebuilds.
+    pub fn negotiated_h264_high_profile(&self) -> bool {
+        self.negotiated_high_profile.load(Ordering::Relaxed)
+    }
 }
 
 /// Owning handle to the transport driver thread and its event stream.
@@ -292,6 +301,8 @@ impl Transport {
         let (event_tx, event_rx) = mpsc::channel();
         let bitrate_bps = Arc::new(AtomicU32::new(config.video_bitrate_bps));
         let driver_bitrate = bitrate_bps.clone();
+        let negotiated_high_profile = Arc::new(AtomicBool::new(false));
+        let driver_high_profile = negotiated_high_profile.clone();
         // Either role may hold TURN allocations (the engine gathers relay
         // candidates from its ICE servers): register every driver so the process can
         // release them before it exits or re-execs (see `release_turn_allocations`).
@@ -300,7 +311,13 @@ impl Transport {
         let spawned = std::thread::Builder::new()
             .name("rmd-transport".into())
             .spawn(move || {
-                if let Err(e) = driver::run(config, cmd_rx, event_tx, driver_bitrate) {
+                if let Err(e) = driver::run(
+                    config,
+                    cmd_rx,
+                    event_tx,
+                    driver_bitrate,
+                    driver_high_profile,
+                ) {
                     tracing::error!("transport driver exited with error: {e:?}");
                 }
                 unregister_driver(registry_id);
@@ -317,6 +334,7 @@ impl Transport {
             sender: TransportSender {
                 cmd_tx,
                 bitrate_bps,
+                negotiated_high_profile,
             },
             event_rx,
             handle: Some(handle),
@@ -363,6 +381,11 @@ impl Transport {
     /// Latest GCC target bitrate (bits/sec).
     pub fn target_bitrate_bps(&self) -> u32 {
         self.sender.target_bitrate_bps()
+    }
+
+    /// Whether H.264 High Profile was negotiated for the active session.
+    pub fn negotiated_h264_high_profile(&self) -> bool {
+        self.sender.negotiated_h264_high_profile()
     }
 }
 

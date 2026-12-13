@@ -26,10 +26,10 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    HtmlCanvasElement, HtmlVideoElement, MediaStream, MessageEvent, MouseEvent, Response,
-    RtcConfiguration, RtcDataChannel, RtcDataChannelEvent, RtcIceCandidateInit, RtcPeerConnection,
-    RtcPeerConnectionIceEvent, RtcRtpReceiver, RtcSdpType, RtcSessionDescriptionInit,
-    RtcTrackEvent, TouchEvent, WheelEvent,
+    Blob, BlobPropertyBag, HtmlCanvasElement, HtmlImageElement, HtmlVideoElement, MediaStream,
+    MessageEvent, MouseEvent, Response, RtcConfiguration, RtcDataChannel, RtcDataChannelEvent,
+    RtcIceCandidateInit, RtcPeerConnection, RtcPeerConnectionIceEvent, RtcRtpReceiver, RtcSdpType,
+    RtcSessionDescriptionInit, RtcTrackEvent, TouchEvent, WheelEvent,
 };
 
 /// Runtime configuration. `server` + `host` come from the page URL query
@@ -200,6 +200,149 @@ struct Session {
     input_attached: Cell<bool>,
     /// Shared with [`App::refused`].
     refused: Rc<Cell<bool>>,
+    /// Reassembly + DOM state for the crisp zoomed-viewport PNG overlay (`#tile`).
+    tile_overlay: RefCell<TileOverlay>,
+}
+
+/// Maximum number of chunks accepted for a single crisp viewport tile.
+const MAX_TILE_CHUNKS: u32 = 64;
+/// Maximum reassembled PNG size accepted on the viewer (1 MiB safety cap).
+const MAX_TILE_BYTES: usize = 1024 * 1024;
+
+/// Reassembles chunked [`rmd_protocol::ViewportTile`] messages from the host
+/// and manages the `#tile` `<img>` element + its Blob ObjectURL lifecycle.
+#[derive(Default)]
+struct TileOverlay {
+    active_tile_id: Option<u32>,
+    expected_chunks: u32,
+    received_chunks: u32,
+    chunks: Vec<Option<Vec<u8>>>,
+    total_bytes: usize,
+    last_applied_tile_id: u32,
+    current_url: Option<String>,
+}
+
+impl TileOverlay {
+    /// Hide `#tile`, drop any in-flight assembly, and revoke any live ObjectURL.
+    fn clear(&mut self) {
+        self.active_tile_id = None;
+        self.expected_chunks = 0;
+        self.received_chunks = 0;
+        self.chunks.clear();
+        self.total_bytes = 0;
+        if let Some(img) = tile_img() {
+            let _ = img.class_list().add_1("hidden");
+            img.set_src("");
+        }
+        if let Some(url) = self.current_url.take() {
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
+    }
+
+    /// Process one incoming [`rmd_protocol::ViewportTile`] chunk or clear signal.
+    fn handle_tile(&mut self, t: rmd_protocol::ViewportTile) {
+        // `total_chunks == 0` is an immediate CLEAR (motion started on host).
+        if t.total_chunks == 0 {
+            self.last_applied_tile_id = self.last_applied_tile_id.max(t.tile_id);
+            self.clear();
+            return;
+        }
+        // Drop stale tiles older than the last applied or currently assembling one.
+        if t.tile_id < self.last_applied_tile_id {
+            return;
+        }
+        if self.active_tile_id.is_some_and(|cur| t.tile_id < cur) {
+            return;
+        }
+        if t.total_chunks > MAX_TILE_CHUNKS || t.chunk_index >= t.total_chunks {
+            return;
+        }
+
+        if self.active_tile_id != Some(t.tile_id) {
+            self.active_tile_id = Some(t.tile_id);
+            self.expected_chunks = t.total_chunks;
+            self.received_chunks = 0;
+            self.chunks = vec![None; t.total_chunks as usize];
+            self.total_bytes = 0;
+        } else if t.total_chunks != self.expected_chunks {
+            return;
+        }
+
+        let idx = t.chunk_index as usize;
+        if self.chunks[idx].is_some() {
+            return;
+        }
+        let Some(new_total) = self.total_bytes.checked_add(t.data.len()) else {
+            self.abort_assembly();
+            return;
+        };
+        if new_total > MAX_TILE_BYTES {
+            self.abort_assembly();
+            return;
+        }
+        self.total_bytes = new_total;
+        self.chunks[idx] = Some(t.data);
+        self.received_chunks += 1;
+
+        if self.received_chunks == self.expected_chunks {
+            let mut png = Vec::with_capacity(self.total_bytes);
+            for slot in &mut self.chunks {
+                if let Some(chunk) = slot.take() {
+                    png.extend_from_slice(&chunk);
+                }
+            }
+            self.abort_assembly();
+            self.last_applied_tile_id = t.tile_id;
+            self.present_png(&png, t.x, t.y, t.w, t.h);
+        }
+    }
+
+    fn abort_assembly(&mut self) {
+        self.active_tile_id = None;
+        self.expected_chunks = 0;
+        self.received_chunks = 0;
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+
+    fn present_png(&mut self, png: &[u8], x: f64, y: f64, w: f64, h: f64) {
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite())
+            || w <= 0.0
+            || h <= 0.0
+        {
+            return;
+        }
+        let Some(img) = tile_img() else { return };
+        let u8arr = js_sys::Uint8Array::from(png);
+        let parts = js_sys::Array::of1(&u8arr);
+        let bag = BlobPropertyBag::new();
+        bag.set_type("image/png");
+        let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
+            return;
+        };
+        let Ok(url) = web_sys::Url::create_object_url_with_blob(&blob) else {
+            return;
+        };
+        let style = img.style();
+        let _ = style.set_property("left", &format!("{:.6}%", x * 100.0));
+        let _ = style.set_property("top", &format!("{:.6}%", y * 100.0));
+        let _ = style.set_property("width", &format!("{:.6}%", w * 100.0));
+        let _ = style.set_property("height", &format!("{:.6}%", h * 100.0));
+        img.set_src(&url);
+        let _ = img.class_list().remove_1("hidden");
+        if let Some(old) = self.current_url.replace(url) {
+            let _ = web_sys::Url::revoke_object_url(&old);
+        }
+    }
+}
+
+/// Find the `<img id="tile">` crisp-overlay element.
+fn tile_img() -> Option<HtmlImageElement> {
+    web_sys::window()?
+        .document()?
+        .get_element_by_id("tile")?
+        .dyn_into::<HtmlImageElement>()
+        .ok()
 }
 
 /// What the non-blocking password modal needs to authenticate on submit: the
@@ -228,6 +371,8 @@ impl Session {
         // frame while disconnected/reconnecting — it reappears on the next touch of a
         // live session (a fresh session starts with no established position).
         hide_touch_cursor();
+        // Clear any crisp zoomed-viewport overlay + release its Blob ObjectURL.
+        self.tile_overlay.borrow_mut().clear();
     }
 
     /// The host failed identity verification: end the session for good (no
@@ -460,6 +605,7 @@ async fn connect(app: Rc<App>) {
         pw_auto_tried: Cell::new(false),
         input_attached: Cell::new(false),
         refused: app.refused.clone(),
+        tile_overlay: RefCell::new(TileOverlay::default()),
     });
 
     wire_pc_callbacks(&session, &app);
@@ -824,107 +970,117 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
             if let Ok(buf) = ev.data().dyn_into::<js_sys::ArrayBuffer>() {
                 let bytes = js_sys::Uint8Array::new(&buf).to_vec();
                 if let Ok(env) = rmd_protocol::decode(&bytes) {
-                    if let Some(rmd_protocol::pb::envelope::Payload::HelloAck(ack)) = env.payload {
-                        web_sys::console::log_1(
-                            &format!(
-                                "[rmd] HelloAck: password_required={} accepted={} proof={}",
-                                ack.password_required,
-                                ack.accepted,
-                                !ack.host_proof.is_empty()
-                            )
-                            .into(),
-                        );
-                        // Verify the host's identity proof on EVERY ack before acting
-                        // on it: a valid proof under the dialed device's key, over
-                        // this session's binding, matching the pinned key (pinned on
-                        // first use). Anything else ends the session, and the
-                        // password is never sent to it (H2).
-                        let pinned = load_host_pin(&s.host_id);
-                        let verdict = rmd_protocol::proof::judge_host_ack(
-                            &ack,
-                            s.binding.borrow().as_ref(),
-                            &s.host_id,
-                            pinned.as_deref(),
-                        );
-                        match verdict {
-                            rmd_protocol::proof::HostAckVerdict::Refused(reason) => {
-                                s.refuse(&reason);
-                                if reason.contains("does not match the device") {
-                                    spawn_local(explain_unbound_host(
-                                        s.server.clone(),
-                                        s.token.clone(),
-                                        s.host_id.clone(),
-                                        reason,
-                                    ));
-                                }
-                                return;
-                            }
-                            rmd_protocol::proof::HostAckVerdict::Verified {
-                                public_key_hex,
-                                first_use,
-                                ..
-                            } => {
-                                if first_use {
-                                    store_host_pin(&s.host_id, &public_key_hex);
-                                    s.first_use.set(true);
-                                    web_sys::console::warn_1(
-                                        &format!(
-                                            "[rmd] host key pinned on FIRST USE (not verified \
-                                             out-of-band): {public_key_hex}"
-                                        )
-                                        .into(),
-                                    );
-                                }
-                                s.host_verified.set(true);
-                            }
+                    match env.payload {
+                        Some(rmd_protocol::pb::envelope::Payload::ViewportTile(tile)) => {
+                            s.tile_overlay.borrow_mut().handle_tile(tile);
                         }
-                        let trust = if s.first_use.get() {
-                            " — host key pinned on first use (unverified; compare it on the host)"
-                        } else {
-                            " — host verified"
-                        };
-                        if ack.password_required {
-                            // Remember this host needs a password so next time the
-                            // device list prompts inside the Connect tap (where iOS
-                            // will actually raise the keyboard). This on-page modal is
-                            // the fallback — it appears from a network callback with no
-                            // user gesture, so the soft keyboard won't auto-open here.
-                            remember_password_required(&s.host_id, true);
-                            // A remembered password goes out now, once, to the host
-                            // that just proved itself; a wrong one falls through to
-                            // the modal.
-                            let remembered = s.password.borrow().clone();
-                            if let Some(pw) = remembered.filter(|_| !s.pw_auto_tried.get()) {
-                                s.pw_auto_tried.set(true);
-                                let hello = rmd_protocol::with_password(
-                                    rmd_protocol::hello(
-                                        "web-viewer",
-                                        rmd_protocol::Role::Viewer,
-                                        rmd_protocol::FEATURE_CLIENT_CURSOR,
-                                    ),
-                                    pw,
-                                );
-                                let _ = dc_msg.send_with_u8_array(&rmd_protocol::encode(&hello));
-                                set_status(&format!("checking password…{trust}"));
+                        Some(rmd_protocol::pb::envelope::Payload::HelloAck(ack)) => {
+                            web_sys::console::log_1(
+                                &format!(
+                                    "[rmd] HelloAck: password_required={} accepted={} proof={}",
+                                    ack.password_required,
+                                    ack.accepted,
+                                    !ack.host_proof.is_empty()
+                                )
+                                .into(),
+                            );
+                            // Verify the host's identity proof on EVERY ack before acting
+                            // on it: a valid proof under the dialed device's key, over
+                            // this session's binding, matching the pinned key (pinned on
+                            // first use). Anything else ends the session, and the
+                            // password is never sent to it (H2).
+                            let pinned = load_host_pin(&s.host_id);
+                            let verdict = rmd_protocol::proof::judge_host_ack(
+                                &ack,
+                                s.binding.borrow().as_ref(),
+                                &s.host_id,
+                                pinned.as_deref(),
+                            );
+                            match verdict {
+                                rmd_protocol::proof::HostAckVerdict::Refused(reason) => {
+                                    s.refuse(&reason);
+                                    if reason.contains("does not match the device") {
+                                        spawn_local(explain_unbound_host(
+                                            s.server.clone(),
+                                            s.token.clone(),
+                                            s.host_id.clone(),
+                                            reason,
+                                        ));
+                                    }
+                                    return;
+                                }
+                                rmd_protocol::proof::HostAckVerdict::Verified {
+                                    public_key_hex,
+                                    first_use,
+                                    ..
+                                } => {
+                                    if first_use {
+                                        store_host_pin(&s.host_id, &public_key_hex);
+                                        s.first_use.set(true);
+                                        web_sys::console::warn_1(
+                                            &format!(
+                                                "[rmd] host key pinned on FIRST USE (not verified \
+                                                 out-of-band): {public_key_hex}"
+                                            )
+                                            .into(),
+                                        );
+                                    }
+                                    s.host_verified.set(true);
+                                }
+                            }
+                            let trust = if s.first_use.get() {
+                                " — host key pinned on first use (unverified; compare it on the host)"
                             } else {
-                                *s.pending_pw.borrow_mut() =
-                                    Some((dc_msg.clone(), s.password.clone()));
-                                show_password_modal();
-                                set_status(&format!("connection password required{trust}"));
+                                " — host verified"
+                            };
+                            if ack.password_required {
+                                // Remember this host needs a password so next time the
+                                // device list prompts inside the Connect tap (where iOS
+                                // will actually raise the keyboard). This on-page modal is
+                                // the fallback — it appears from a network callback with no
+                                // user gesture, so the soft keyboard won't auto-open here.
+                                remember_password_required(&s.host_id, true);
+                                // A remembered password goes out now, once, to the host
+                                // that just proved itself; a wrong one falls through to
+                                // the modal.
+                                let remembered = s.password.borrow().clone();
+                                if let Some(pw) = remembered.filter(|_| !s.pw_auto_tried.get()) {
+                                    s.pw_auto_tried.set(true);
+                                    let hello = rmd_protocol::with_password(
+                                        rmd_protocol::hello(
+                                            "web-viewer",
+                                            rmd_protocol::Role::Viewer,
+                                            rmd_protocol::FEATURE_CLIENT_CURSOR,
+                                        ),
+                                        pw,
+                                    );
+                                    let _ =
+                                        dc_msg.send_with_u8_array(&rmd_protocol::encode(&hello));
+                                    set_status(&format!("checking password…{trust}"));
+                                } else {
+                                    *s.pending_pw.borrow_mut() =
+                                        Some((dc_msg.clone(), s.password.clone()));
+                                    show_password_modal();
+                                    set_status(&format!("connection password required{trust}"));
+                                }
+                            } else if !ack.accepted {
+                                set_status(&format!("rejected: {}", ack.reason));
+                            } else {
+                                // Accepted by a verified host. Keep the per-host hint
+                                // accurate: if we got in WITHOUT a password this host
+                                // doesn't need one (forget it); if a password got us in,
+                                // remember it for next time. Only now does input go live.
+                                remember_password_required(
+                                    &s.host_id,
+                                    s.password.borrow().is_some(),
+                                );
+                                if !s.input_attached.replace(true) {
+                                    attach_input(&s, &dc_msg);
+                                }
+                                set_status(&format!("connected{trust}"));
                             }
-                        } else if !ack.accepted {
-                            set_status(&format!("rejected: {}", ack.reason));
-                        } else {
-                            // Accepted by a verified host. Keep the per-host hint
-                            // accurate: if we got in WITHOUT a password this host
-                            // doesn't need one (forget it); if a password got us in,
-                            // remember it for next time. Only now does input go live.
-                            remember_password_required(&s.host_id, s.password.borrow().is_some());
-                            if !s.input_attached.replace(true) {
-                                attach_input(&s, &dc_msg);
-                            }
-                            set_status(&format!("connected{trust}"));
                         }
+                        _ => {}
                     }
                 }
             }
@@ -1300,6 +1456,183 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         let pinch_dist = Rc::new(Cell::new(0.0f64)); // previous two-finger distance (0 = not pinching)
         let pinch_cen = Rc::new(Cell::new((0.0f64, 0.0f64))); // previous two-finger centroid (client px)
 
+        // --- Crisp zoomed-viewport hint reporting -----------------------------
+        // When zoomed (`scale > 1.10`), compute the visible normalized host rect
+        // (accounting for rotation and the on-screen keyboard if open) + desired
+        // physical pixel cap, and send a debounced `ViewportHint` so the host can
+        // stream lossless PNG tiles for the visible crop once pixels settle.
+        const VIEWPORT_DEBOUNCE_MS: i32 = 180;
+        struct VisibleViewport {
+            x: f64,
+            y: f64,
+            w: f64,
+            h: f64,
+            max_w: u32,
+            max_h: u32,
+        }
+        let vh_seq = Rc::new(Cell::new(0u64));
+        let vh_timer = Rc::new(Cell::new(None::<i32>));
+        let vh_last_active = Rc::new(Cell::new(false));
+        let compute_visible_rect: Rc<dyn Fn() -> Option<VisibleViewport>> = {
+            let scale = scale.clone();
+            let stage = stage.clone();
+            let video = video.clone();
+            let norm = norm.clone();
+            Rc::new(move || {
+                if scale.get() <= 1.10 {
+                    return None;
+                }
+                let srect = stage.as_ref()?.get_bounding_client_rect();
+                let mut left = srect.left();
+                let mut top = srect.top();
+                let mut right = srect.right();
+                let mut bottom = srect.bottom();
+                let rot = video.get_attribute("data-rot");
+                if let Some(doc) = web_sys::window().and_then(|w| w.document())
+                    && let Some(kb_wrap) = doc.get_element_by_id("kb-wrap")
+                    && !kb_wrap.class_list().contains("hidden")
+                    && let Some(kb) = doc.get_element_by_id("kb")
+                {
+                    let krect = kb.get_bounding_client_rect();
+                    let (mut cl, mut ct, mut cr, mut cb) = (left, top, right, bottom);
+                    match rot.as_deref() {
+                        Some("1") => cl = cl.max(krect.right()),
+                        Some("2") => ct = ct.max(krect.bottom()),
+                        Some("3") => cr = cr.min(krect.left()),
+                        _ => cb = cb.min(krect.top()),
+                    }
+                    if cr > cl + 1.0 && cb > ct + 1.0 {
+                        left = cl;
+                        top = ct;
+                        right = cr;
+                        bottom = cb;
+                    }
+                }
+                let corners = [
+                    norm(left, top),
+                    norm(right, top),
+                    norm(left, bottom),
+                    norm(right, bottom),
+                ];
+                let min_x = corners
+                    .iter()
+                    .map(|p| p.0)
+                    .fold(f64::INFINITY, f64::min)
+                    .clamp(0.0, 1.0);
+                let max_x = corners
+                    .iter()
+                    .map(|p| p.0)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .clamp(0.0, 1.0);
+                let min_y = corners
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(f64::INFINITY, f64::min)
+                    .clamp(0.0, 1.0);
+                let max_y = corners
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(f64::NEG_INFINITY, f64::max)
+                    .clamp(0.0, 1.0);
+                let vw = max_x - min_x;
+                let vh = max_y - min_y;
+                if vw <= 0.01 || vh <= 0.01 {
+                    return None;
+                }
+                let mx = vw * 0.05;
+                let my = vh * 0.05;
+                let x0 = (min_x - mx).clamp(0.0, 1.0);
+                let x1 = (max_x + mx).clamp(0.0, 1.0);
+                let y0 = (min_y - my).clamp(0.0, 1.0);
+                let y1 = (max_y + my).clamp(0.0, 1.0);
+                let w = x1 - x0;
+                let h = y1 - y0;
+                if w <= 0.01 || h <= 0.01 || (w >= 0.95 && h >= 0.95) {
+                    return None;
+                }
+                let dpr = web_sys::window()
+                    .map(|win| win.device_pixel_ratio())
+                    .unwrap_or(1.0)
+                    .max(1.0);
+                let stage_w = (right - left).max(1.0);
+                let stage_h = (bottom - top).max(1.0);
+                let (phys_w, phys_h) = match rot.as_deref() {
+                    Some("1") | Some("3") => (stage_h * dpr, stage_w * dpr),
+                    _ => (stage_w * dpr, stage_h * dpr),
+                };
+                let max_w = (phys_w.round() as u32).clamp(64, 1600);
+                let max_h = (phys_h.round() as u32).clamp(64, 1600);
+                Some(VisibleViewport {
+                    x: x0,
+                    y: y0,
+                    w,
+                    h,
+                    max_w,
+                    max_h,
+                })
+            })
+        };
+        let send_viewport_hint_now: Rc<dyn Fn()> = {
+            let dc = dc.clone();
+            let session_weak = Rc::downgrade(session);
+            let compute_visible_rect = compute_visible_rect.clone();
+            let vh_seq = vh_seq.clone();
+            let vh_last_active = vh_last_active.clone();
+            let vh_timer = vh_timer.clone();
+            Rc::new(move || {
+                clear_lp(&vh_timer);
+                if dc.ready_state() != web_sys::RtcDataChannelState::Open {
+                    return;
+                }
+                match compute_visible_rect() {
+                    Some(v) => {
+                        let seq = vh_seq.get().wrapping_add(1);
+                        vh_seq.set(seq);
+                        vh_last_active.set(true);
+                        let _ = dc.send_with_u8_array(&input::viewport_hint(
+                            v.x, v.y, v.w, v.h, v.max_w, v.max_h, seq,
+                        ));
+                    }
+                    None => {
+                        if let Some(s) = session_weak.upgrade() {
+                            s.tile_overlay.borrow_mut().clear();
+                        }
+                        if vh_last_active.replace(false) {
+                            let seq = vh_seq.get().wrapping_add(1);
+                            vh_seq.set(seq);
+                            let _ = dc.send_with_u8_array(&input::viewport_hint(
+                                0.0, 0.0, 0.0, 0.0, 0, 0, seq,
+                            ));
+                        }
+                    }
+                }
+            })
+        };
+        let vh_fn: Rc<js_sys::Function> = {
+            let send_now = send_viewport_hint_now.clone();
+            let vh_timer = vh_timer.clone();
+            let c = Closure::<dyn FnMut()>::new(move || {
+                vh_timer.set(None);
+                send_now();
+            });
+            let f = c.as_ref().unchecked_ref::<js_sys::Function>().clone();
+            c.forget();
+            Rc::new(f)
+        };
+        let schedule_viewport_hint: Rc<dyn Fn()> = {
+            let scale = scale.clone();
+            let send_now = send_viewport_hint_now.clone();
+            let vh_timer = vh_timer.clone();
+            let vh_fn = vh_fn.clone();
+            Rc::new(move || {
+                if scale.get() <= 1.10 {
+                    send_now();
+                } else {
+                    arm_lp(&vh_timer, &vh_fn, VIEWPORT_DEBOUNCE_MS);
+                }
+            })
+        };
+
         // Draw the local touch cursor at the virtual cursor's on-screen point — the
         // inverse of `norm()` (re-rotate for `data-rot`, then to viewport px via the
         // video's live bounding rect, which already includes the zoom transform). Only
@@ -1344,18 +1677,55 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
         };
 
         // Re-orient the cursor when the view rotates. The rotate control (page UI) sets
-        // `data-rot` + a CSS transform that transitions over ~0.2s; nothing else re-runs
-        // `place_cursor` until the next touch, so the arrow wouldn't re-rotate on its own.
-        // `transitionstart` fixes the angle immediately (data-rot is already set),
-        // `transitionend` finalizes the on-screen position once the video settles.
+        // `data-rot` on `#screen` and a CSS transform class on `#screenbox` that
+        // transitions over ~0.2s; nothing else re-runs `place_cursor` until the next
+        // touch, so the arrow wouldn't re-rotate on its own. `transitionstart` fixes
+        // the angle immediately (data-rot is already set), `transitionend` finalizes
+        // the on-screen position and refreshes the zoomed viewport hint once settled.
         {
-            let place_cursor = place_cursor.clone();
-            let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
-                place_cursor();
+            let place_cursor_start = place_cursor.clone();
+            let place_cursor_end = place_cursor.clone();
+            let send_vh = send_viewport_hint_now.clone();
+            let target: web_sys::EventTarget = doc
+                .as_ref()
+                .and_then(|d| d.get_element_by_id("screenbox"))
+                .map(|e| e.into())
+                .unwrap_or_else(|| video.clone().into());
+            let cb_start = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                place_cursor_start();
             });
-            for name in ["transitionstart", "transitionend"] {
-                let _ = video.add_event_listener_with_callback(name, cb.as_ref().unchecked_ref());
-            }
+            let _ = target.add_event_listener_with_callback(
+                "transitionstart",
+                cb_start.as_ref().unchecked_ref(),
+            );
+            cb_start.forget();
+
+            let cb_end = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                place_cursor_end();
+                send_vh();
+            });
+            let _ = target
+                .add_event_listener_with_callback("transitionend", cb_end.as_ref().unchecked_ref());
+            cb_end.forget();
+        }
+        // Re-send the zoomed viewport hint immediately on rotate, keyboard toggle, or resize.
+        if let Some(d) = &doc {
+            let send_vh = send_viewport_hint_now.clone();
+            let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                send_vh();
+            });
+            let _ = d.add_event_listener_with_callback(
+                "rmd-viewport-change",
+                cb.as_ref().unchecked_ref(),
+            );
+            cb.forget();
+        }
+        if let Some(win) = web_sys::window() {
+            let send_vh = send_viewport_hint_now.clone();
+            let cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                send_vh();
+            });
+            let _ = win.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
             cb.forget();
         }
 
@@ -1650,6 +2020,8 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
             let pan = pan.clone();
             let apply_zoom = apply_zoom.clone();
             let place_cursor = place_cursor.clone();
+            let send_viewport_hint_now = send_viewport_hint_now.clone();
+            let schedule_viewport_hint = schedule_viewport_hint.clone();
             let cb = Closure::<dyn FnMut(TouchEvent)>::new(move |ev: TouchEvent| {
                 last_touch.set(now_ms());
                 if let Some(p) = primary(&ev) {
@@ -1672,6 +2044,11 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                     pan.set((0.0, 0.0));
                     apply_zoom(1.0, 0.0, 0.0);
                     place_cursor(); // zoom reset moved the cursor's on-screen point
+                    send_viewport_hint_now();
+                } else if scale.get() <= 1.10 {
+                    send_viewport_hint_now();
+                } else if fingers >= 2 {
+                    schedule_viewport_hint();
                 }
                 // Release a held drag-select — this is a button-up, not a click.
                 if dragging.get() {

@@ -162,12 +162,16 @@
        match the video orientation. Hotspot is viewBox (2,1) rendered at 17/22 scale. */
     transform-origin:1.5px 0.8px;filter:drop-shadow(0 1px 1.5px rgba(0,0,0,.45));}
   #cursor.hidden{display:none;}
-  #screen{max-width:100vw;max-height:100vh;width:auto;height:auto;background:#000;outline:none;
-    transition:transform .2s;
+  /* Wrapper around the <video> and crisp zoomed-tile <img> overlay. Sizing and
+     rotation live here so #tile (positioned in % of #screenbox) shares the exact
+     pixel bounds, rotation, and #zoomwrap pinch-zoom transform of #screen. */
+  #screenbox{position:relative;display:inline-block;line-height:0;transition:transform .2s;}
+  #screen{display:block;max-width:100vw;max-height:100vh;width:auto;height:auto;background:#000;outline:none;
     /* The app owns every touch on the video: one/two/three-finger gestures are
        all handled in the WASM input layer (cursor, host-side pinch-zoom, scroll).
        `none` stops the browser from ever pinch-zooming or scrolling the page. */
     touch-action:none;}
+  #tile{position:absolute;pointer-events:none;user-select:none;-webkit-user-select:none;}
   /* Rotated views are centered explicitly (fixed + translate) and rotated about
      their center — grid centering doesn't reliably center a rotated child. The
      box is still sized to the video's aspect (constrained against the swapped
@@ -175,14 +179,14 @@
   /* Rotated views centre in the area below the header: shrink the long axis by the
      header height and drop the centre by half of it, so the top edge lands at the
      header's bottom instead of under it. */
-  #screen.rot1,#screen.rot2,#screen.rot3{position:fixed;top:calc(50% + var(--hdr) / 2);left:50%;}
-  #screen.rot1,#screen.rot3{max-width:calc(100vh - var(--hdr));max-height:100vw;}
+  #screenbox.rot1,#screenbox.rot2,#screenbox.rot3{position:fixed;top:calc(50% + var(--hdr) / 2);left:50%;}
+  #screenbox.rot1 #screen,#screenbox.rot3 #screen{max-width:calc(100vh - var(--hdr));max-height:100vw;}
   /* 180°: the header stays at the top, so the flipped-portrait video fills the same
      area as portrait (below the header), just rotated 180° in place. */
-  #screen.rot2{max-width:100vw;max-height:calc(100vh - var(--hdr));}
-  #screen.rot1{transform:translate(-50%,-50%) rotate(90deg);}
-  #screen.rot2{transform:translate(-50%,-50%) rotate(180deg);}
-  #screen.rot3{transform:translate(-50%,-50%) rotate(-90deg);}
+  #screenbox.rot2 #screen{max-width:100vw;max-height:calc(100vh - var(--hdr));}
+  #screenbox.rot1{transform:translate(-50%,-50%) rotate(90deg);}
+  #screenbox.rot2{transform:translate(-50%,-50%) rotate(180deg);}
+  #screenbox.rot3{transform:translate(-50%,-50%) rotate(-90deg);}
   #overlay{position:fixed;inset:0;display:grid;place-items:center;pointer-events:none;transition:opacity .3s;}
   #overlay .box{background:rgba(15,17,21,.85);border:1px solid var(--border);border-radius:14px;
     padding:24px 30px;text-align:center;max-width:80vw;}
@@ -338,7 +342,7 @@
 
   <div id="connect" class="hidden"><div class="card" id="cardBody"></div></div>
 
-  <div id="stage" class="hidden"><div id="zoomwrap"><video id="screen" playsinline autoplay muted tabindex="0"></video></div><!--
+  <div id="stage" class="hidden"><div id="zoomwrap"><div id="screenbox"><video id="screen" playsinline autoplay muted tabindex="0"></video><img id="tile" class="hidden" alt="" aria-hidden="true"></div></div><!--
     Local (touch) cursor. The host hides its OS cursor from the video (we advertise
     FEATURE_CLIENT_CURSOR in the Hello) and we draw the pointer here at the position we
     command — zero pipeline lag. Inside #stage so it hides with the video on disconnect;
@@ -434,7 +438,7 @@
       d.className=cls; d.title=t||'Idle';
       const L=d.querySelector('.status-label'); if(L)L.textContent=label;})
       .observe(status,{childList:true,characterData:true,subtree:true});
-    const vid=$('screen');
+    const vid=$('screen'), sbox=$('screenbox');
     vid.addEventListener('playing',()=>$('overlay').classList.add('hidden'));
     vid.addEventListener('emptied',()=>$('overlay').classList.remove('hidden'));
     // Rotate control (handy on phones: view a landscape desktop in landscape on a
@@ -463,13 +467,14 @@
         ? vid.offsetWidth+'px' : '';
     };
     const applyRot=()=>{
-      for(const el of [vid,kbWrap]){ el.classList.remove('rot1','rot2','rot3'); if(rot) el.classList.add('rot'+rot); }
+      for(const el of [sbox,kbWrap]){ el.classList.remove('rot1','rot2','rot3'); if(rot) el.classList.add('rot'+rot); }
       // The app frame (header) stays put — a normal top bar in every orientation.
       // Only the video, cursor, gestures and keyboard rotate. (We clear any legacy
       // rotate/move classes in case an older build left them on.)
       $('bar').classList.remove('brot1','brot2','brot3','at-bottom');
       vid.dataset.rot=rot;
       syncKbToVideo();
+      document.dispatchEvent(new CustomEvent('rmd-viewport-change'));
     };
     rotBtn.onclick=()=>{ rot=(rot+1)%4; applyRot(); };
     applyRot();
@@ -683,7 +688,7 @@
     klet.addEventListener('touchmove',e=>{ const t=e.touches[0]; if(t&&tpts.length) trailAdd(t.clientX,t.clientY); },{passive:true});
     // Show/hide the keyboard.
     let kbOpen=false;
-    const setKb=on=>{ kbOpen=on; kbWrap.classList.toggle('hidden',!on); syncKbToVideo(); };
+    const setKb=on=>{ kbOpen=on; kbWrap.classList.toggle('hidden',!on); syncKbToVideo(); document.dispatchEvent(new CustomEvent('rmd-viewport-change')); };
     kbtn.onclick=()=>setKb(!kbOpen);
     // Go fullscreen on the first tap, where the API exists (Android/desktop/iPad)
     // — it needs a user gesture, and the session auto-starts on load. iPhone Safari

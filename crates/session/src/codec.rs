@@ -17,7 +17,8 @@ use rtci_video::codec::mediafoundation::{MediaFoundationCodec, MediaFoundationDe
 use rtci_video::codec::openh264::{H264Decoder, H264Encoder};
 #[cfg(target_os = "macos")]
 use rtci_video::codec::videotoolbox::{
-    VideoToolboxCodec, VideoToolboxDecoder, VideoToolboxEncoder, VideoToolboxInputFormat,
+    VideoToolboxCodec, VideoToolboxDecoder, VideoToolboxEncoder, VideoToolboxEncoderConfig,
+    VideoToolboxH264Profile, VideoToolboxInputFormat,
 };
 use rtci_video::decoder::VideoDecoder as _;
 use rtci_video::encoder::VideoEncoder as _;
@@ -83,6 +84,10 @@ pub struct EncoderConfig {
     pub height: u32,
     pub fps: u32,
     pub bitrate_bps: u32,
+    /// Use H.264 High Profile (CABAC + 8x8 transform) when supported by the
+    /// hardware encoder and negotiated with the viewer; `false` forces
+    /// Constrained Baseline for legacy viewers.
+    pub high_profile: bool,
 }
 
 impl Default for EncoderConfig {
@@ -92,6 +97,7 @@ impl Default for EncoderConfig {
             height: 1080,
             fps: 30,
             bitrate_bps: 8_000_000,
+            high_profile: true,
         }
     }
 }
@@ -144,6 +150,11 @@ pub trait Encoder {
     ) -> anyhow::Result<Option<EncodedFrame>>;
 
     fn set_target_bitrate(&mut self, bps: u32);
+
+    /// Switch between H.264 High Profile (`true`) and Constrained Baseline
+    /// (`false`) to match SDP negotiation. No-op for codecs/backends that don't
+    /// distinguish H.264 profiles.
+    fn set_h264_high_profile(&mut self, _high: bool) {}
 }
 
 /// A thread-affine video decoder returning RGBA8 frames.
@@ -239,11 +250,16 @@ struct H264ScreenEncoder {
     backend: H264EncBackend,
     cfg: EncoderConfig,
     pending_bitrate_bps: u32,
+    pending_high_profile: bool,
     last_rebuild: Instant,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
     v_buf: Vec<u8>,
 }
+
+/// Quality-floor QP cap for VideoToolbox (`1..=51`, lower = sharper text/edges).
+#[cfg(target_os = "macos")]
+const VT_MAX_FRAME_QP: u32 = 30;
 
 impl H264ScreenEncoder {
     fn build_software(cfg: &EncoderConfig) -> anyhow::Result<H264EncBackend> {
@@ -261,14 +277,23 @@ impl H264ScreenEncoder {
     fn build(cfg: &EncoderConfig) -> anyhow::Result<H264EncBackend> {
         #[cfg(target_os = "macos")]
         {
-            match VideoToolboxEncoder::with_input_format(
+            let profile = if cfg.high_profile {
+                VideoToolboxH264Profile::High
+            } else {
+                VideoToolboxH264Profile::ConstrainedBaseline
+            };
+            let vt_cfg = VideoToolboxEncoderConfig::new(
                 VideoToolboxCodec::H264,
                 cfg.width,
                 cfg.height,
                 cfg.fps,
                 cfg.bitrate_bps,
-                VideoToolboxInputFormat::Bgra,
-            ) {
+            )
+            .with_input_format(VideoToolboxInputFormat::Bgra)
+            .with_h264_profile(profile)
+            .with_max_frame_qp(VT_MAX_FRAME_QP)
+            .with_prioritize_encoding_speed_over_quality(false);
+            match VideoToolboxEncoder::with_config(vt_cfg) {
                 Ok(enc) => {
                     tracing::info!(
                         backend = enc.implementation_name(),
@@ -276,6 +301,8 @@ impl H264ScreenEncoder {
                         height = cfg.height,
                         fps = cfg.fps,
                         bitrate_bps = cfg.bitrate_bps,
+                        high_profile = cfg.high_profile,
+                        max_frame_qp = VT_MAX_FRAME_QP,
                         "H.264 encoder initialized (direct BGRA hardware path)"
                     );
                     return Ok(H264EncBackend::VideoToolboxBgra(enc));
@@ -328,6 +355,7 @@ impl H264ScreenEncoder {
         Ok(Self {
             backend: Self::build(&cfg)?,
             pending_bitrate_bps: cfg.bitrate_bps,
+            pending_high_profile: cfg.high_profile,
             cfg,
             last_rebuild: Instant::now(),
             y_buf: Vec::new(),
@@ -381,14 +409,31 @@ impl Encoder for H264ScreenEncoder {
         height: u32,
         stride: u32,
         capture_ts_micros: u64,
-        force_keyframe: bool,
+        mut force_keyframe: bool,
     ) -> anyhow::Result<Option<EncodedFrame>> {
-        if width != self.cfg.width || height != self.cfg.height {
+        let dims_changed = width != self.cfg.width || height != self.cfg.height;
+        let profile_changed = self.pending_high_profile != self.cfg.high_profile;
+        #[cfg(target_os = "macos")]
+        let needs_profile_rebuild =
+            profile_changed && matches!(self.backend, H264EncBackend::VideoToolboxBgra(_));
+        #[cfg(not(target_os = "macos"))]
+        let needs_profile_rebuild = false;
+
+        if dims_changed || needs_profile_rebuild {
             self.cfg.width = width;
             self.cfg.height = height;
+            self.cfg.high_profile = self.pending_high_profile;
             self.backend = Self::build(&self.cfg)?;
             self.last_rebuild = Instant::now();
-            tracing::debug!(width, height, "encoder rebuilt for new frame size");
+            force_keyframe = true;
+            tracing::debug!(
+                width,
+                height,
+                high_profile = self.cfg.high_profile,
+                "encoder rebuilt for new frame size or H.264 profile"
+            );
+        } else if profile_changed {
+            self.cfg.high_profile = self.pending_high_profile;
         }
         self.maybe_reconfigure()?;
 
@@ -461,6 +506,10 @@ impl Encoder for H264ScreenEncoder {
 
     fn set_target_bitrate(&mut self, bps: u32) {
         self.pending_bitrate_bps = bps;
+    }
+
+    fn set_h264_high_profile(&mut self, high: bool) {
+        self.pending_high_profile = high;
     }
 }
 
@@ -585,6 +634,10 @@ impl Encoder for Av1ScreenEncoder {
 
     fn set_target_bitrate(&mut self, bps: u32) {
         self.pending_bitrate_bps = bps;
+    }
+
+    fn set_h264_high_profile(&mut self, high: bool) {
+        self.pending_high_profile = high;
     }
 }
 
@@ -879,6 +932,7 @@ mod tests {
                 height: h,
                 fps: 30,
                 bitrate_bps: 2_000_000,
+                high_profile: true,
             },
         )
         .expect("encoder");
@@ -934,5 +988,81 @@ mod tests {
         assert!(dec.reset_on_sps_change(&sps_b).unwrap());
         assert_eq!(dec.active_sps.as_deref(), Some(&sps_b[4..]));
         assert!(!dec.reset_on_sps_change(&sps_b).unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_high_and_baseline_profile_roundtrip() {
+        let (w, h) = (160u32, 120u32);
+        let stride = w * 4;
+        let mut bgra = vec![0u8; (stride * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * stride) + x * 4) as usize;
+                bgra[i] = ((x * 2) % 256) as u8;
+                bgra[i + 1] = ((y * 2) % 256) as u8;
+                bgra[i + 2] = ((x + y) % 256) as u8;
+                bgra[i + 3] = 255;
+            }
+        }
+
+        // 1. High Profile initial encode + decode roundtrip (profile_idc == 100 / 0x64).
+        let mut enc = new_encoder(
+            VideoCodec::H264,
+            EncoderConfig {
+                width: w,
+                height: h,
+                fps: 30,
+                bitrate_bps: 2_000_000,
+                high_profile: true,
+            },
+        )
+        .expect("high-profile encoder");
+        let mut dec = new_decoder(VideoCodec::H264).expect("decoder");
+
+        let mut high_au = None;
+        for i in 0..4u64 {
+            if let Some(pkt) = enc
+                .encode(&bgra, w, h, stride, 1000 + i * 33_333, i == 0)
+                .expect("encode high")
+            {
+                high_au = Some(pkt);
+                break;
+            }
+        }
+        let high_au = high_au.expect("high-profile output");
+        assert!(high_au.is_keyframe);
+        let high_sps = sequence_parameter_set(&high_au.data).expect("high SPS");
+        assert_eq!(high_sps[1], 100, "expected High Profile profile_idc=100");
+        let frame = dec
+            .decode(&high_au.data)
+            .expect("decode high")
+            .expect("decoded high frame");
+        assert_eq!((frame.width, frame.height), (w, h));
+
+        // 2. Dynamic switch to Constrained Baseline (profile_idc == 66 / 0x42) + roundtrip.
+        enc.set_h264_high_profile(false);
+        let mut base_au = None;
+        for i in 0..4u64 {
+            if let Some(pkt) = enc
+                .encode(&bgra, w, h, stride, 200_000 + i * 33_333, false)
+                .expect("encode baseline")
+            {
+                base_au = Some(pkt);
+                break;
+            }
+        }
+        let base_au = base_au.expect("baseline output after switch");
+        assert!(base_au.is_keyframe, "profile switch must force an IDR");
+        let base_sps = sequence_parameter_set(&base_au.data).expect("baseline SPS");
+        assert_eq!(
+            base_sps[1], 66,
+            "expected Constrained Baseline profile_idc=66"
+        );
+        let frame = dec
+            .decode(&base_au.data)
+            .expect("decode baseline")
+            .expect("decoded baseline frame");
+        assert_eq!((frame.width, frame.height), (w, h));
     }
 }

@@ -41,7 +41,7 @@ use bytes::{Bytes, BytesMut};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -82,8 +82,10 @@ use rtci_stream_driver::sockets::{AddressSelection, PortRange};
 
 /// Video RTP clock rate (Hz) — timestamps advance at 90 kHz for H.264 and AV1.
 const VIDEO_CLOCK_RATE: u32 = 90_000;
-/// H.264 dynamic payload type used on the wire.
-const H264_PAYLOAD_TYPE: u8 = 102;
+/// H.264 High Profile dynamic payload type (preferred when peer supports it).
+const H264_HIGH_PAYLOAD_TYPE: u8 = 102;
+/// H.264 Constrained Baseline dynamic payload type (fallback for older peers).
+const H264_BASELINE_PAYLOAD_TYPE: u8 = 103;
 /// AV1 dynamic payload type used on the wire.
 const AV1_PAYLOAD_TYPE: u8 = 41;
 /// AV1 `sdp_fmtp_line` (main profile, level auto).
@@ -96,8 +98,12 @@ const SAMPLE_BUILDER_MAX_LATE: u16 = 128;
 /// for a datagram, an engine timer, or a command, so this only bounds how stale
 /// the published GCC target can get on an idle session.
 const MAX_STEP_WAIT: Duration = Duration::from_millis(20);
-/// `sdp_fmtp_line` announcing constrained-baseline, packetization-mode 1.
-const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
+/// `sdp_fmtp_line` announcing H.264 High Profile (level 5.0), packetization-mode 1.
+const H264_HIGH_FMTP: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032";
+/// `sdp_fmtp_line` announcing H.264 Constrained Baseline (level 3.1), packetization-mode 1.
+const H264_BASELINE_FMTP: &str =
+    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 /// How long ending a session (or the transport) waits for the engine's TURN
 /// allocations to be released before its sockets close (RFC 8656 section 8).
 const RELEASE_LINGER: Duration = Duration::from_secs(1);
@@ -110,6 +116,7 @@ pub(crate) fn run(
     cmd_rx: UnboundedReceiver<DriverCmd>,
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
+    negotiated_high_profile: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -117,7 +124,15 @@ pub(crate) fn run(
         .context("build the transport thread's runtime")?;
     rt.block_on(async move {
         let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime::new());
-        run_on(runtime, config, cmd_rx, event_tx, bitrate_bps).await
+        run_on(
+            runtime,
+            config,
+            cmd_rx,
+            event_tx,
+            bitrate_bps,
+            negotiated_high_profile,
+        )
+        .await
     })
 }
 
@@ -130,6 +145,7 @@ pub(crate) async fn run_on(
     mut cmd_rx: UnboundedReceiver<DriverCmd>,
     event_tx: Sender<TransportEvent>,
     bitrate_bps: Arc<AtomicU32>,
+    negotiated_high_profile: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
     let driver_config = driver_config(config.bind_addr)?;
     // An offer to apply on the freshly-built PC after a viewer-side rebuild
@@ -141,9 +157,14 @@ pub(crate) async fn run_on(
     // gets clean DTLS + a new data channel.
     loop {
         let now = runtime.now();
+        negotiated_high_profile.store(false, Ordering::Relaxed);
         let (pc, mut state) = match config.role {
-            TransportRole::Host => host_session(&config, &bitrate_bps, now)?,
-            TransportRole::Viewer => viewer_session(&config, &bitrate_bps, now)?,
+            TransportRole::Host => {
+                host_session(&config, &bitrate_bps, &negotiated_high_profile, now)?
+            }
+            TransportRole::Viewer => {
+                viewer_session(&config, &bitrate_bps, &negotiated_high_profile, now)?
+            }
         };
         let mut driver = PeerDriver::with_runtime(runtime.clone(), pc, driver_config.clone());
 
@@ -239,16 +260,12 @@ fn driver_config(bind: SocketAddr) -> anyhow::Result<PeerDriverConfig> {
     })
 }
 
-/// The codec parameters shared by the send track and the RTP packetizer.
-///
-/// The fork's `RTCRtpCodec::payloader()` selects the payloader from the MIME
-/// type, so switching this to AV1 auto-selects `Av1Payloader` — no packetizer
-/// change needed. Both use the 90 kHz video clock.
-fn codec_params(codec: VideoCodec) -> RTCRtpCodecParameters {
-    let (mime_type, sdp_fmtp_line, payload_type) = match codec {
-        VideoCodec::H264 => (MIME_TYPE_H264, H264_FMTP, H264_PAYLOAD_TYPE),
-        VideoCodec::Av1 => (MIME_TYPE_AV1, AV1_FMTP, AV1_PAYLOAD_TYPE),
-    };
+/// Build one `RTCRtpCodecParameters` entry at the 90 kHz video clock.
+fn video_codec_param(
+    mime_type: &str,
+    sdp_fmtp_line: &str,
+    payload_type: u8,
+) -> RTCRtpCodecParameters {
     RTCRtpCodecParameters {
         rtp_codec: RTCRtpCodec {
             mime_type: mime_type.to_owned(),
@@ -259,6 +276,40 @@ fn codec_params(codec: VideoCodec) -> RTCRtpCodecParameters {
         },
         payload_type,
     }
+}
+
+/// The codec parameters registered on the media engine in preference order.
+///
+/// For H.264 we advertise High Profile (PT 102, `640032`) first and Constrained
+/// Baseline (PT 103, `42e01f`) second so modern browsers and viewers negotiate
+/// High Profile (CABAC + 8x8 transform, markedly sharper screen text) while
+/// Baseline-only peers still negotiate cleanly on PT 103. AV1 stays unchanged.
+fn video_codecs(codec: VideoCodec) -> Vec<RTCRtpCodecParameters> {
+    match codec {
+        VideoCodec::H264 => vec![
+            video_codec_param(MIME_TYPE_H264, H264_HIGH_FMTP, H264_HIGH_PAYLOAD_TYPE),
+            video_codec_param(
+                MIME_TYPE_H264,
+                H264_BASELINE_FMTP,
+                H264_BASELINE_PAYLOAD_TYPE,
+            ),
+        ],
+        VideoCodec::Av1 => vec![video_codec_param(MIME_TYPE_AV1, AV1_FMTP, AV1_PAYLOAD_TYPE)],
+    }
+}
+
+/// Whether an H.264 `a=fmtp` line carries a High Profile `profile-level-id`
+/// (`profile_idc == 0x64`).
+fn is_h264_high_profile(fmtp: &str) -> bool {
+    fmtp.split(';').any(|part| {
+        let part = part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            return false;
+        };
+        k.trim().eq_ignore_ascii_case("profile-level-id")
+            && v.trim().len() >= 2
+            && v.trim()[..2].eq_ignore_ascii_case("64")
+    })
 }
 
 /// Translate the app's ICE servers into `rtci`'s config type. The engine gathers
@@ -282,14 +333,19 @@ fn ice_servers(servers: &[IceServer]) -> Vec<RTCIceServer> {
 fn host_session(
     config: &TransportConfig,
     bitrate_bps: &Arc<AtomicU32>,
+    negotiated_high_profile: &Arc<AtomicBool>,
     now: Instant,
 ) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
-    // Media engine: register the configured send codec (H.264 or AV1).
+    // Media engine: register the configured send codec(s) in preference order
+    // (H.264 High + Constrained Baseline, or AV1).
     let mut media_engine = MediaEngine::default();
-    let codec = codec_params(config.video_codec);
-    media_engine
-        .register_codec(codec.clone(), RtpCodecKind::Video)
-        .context("register video codec")?;
+    let codecs = video_codecs(config.video_codec);
+    for codec in &codecs {
+        media_engine
+            .register_codec(codec.clone(), RtpCodecKind::Video)
+            .context("register video codec")?;
+    }
+    let primary_codec = codecs[0].clone();
 
     // Interceptor chain: rtci's default set — NACK, RTCP reports, the TWCC /
     // RFC 8888 feedback headers, and per-transport GCC congestion control with
@@ -319,7 +375,9 @@ fn host_session(
 
     // Add the video send track (its SSRC drives the packetizer) and the reliable
     // ordered control data channel *before* creating the offer, so both are
-    // negotiated in the initial SDP.
+    // negotiated in the initial SDP. Leave `encoding.codec` unset (default) so
+    // `add_track` offers EVERY registered codec on the media engine (High first,
+    // Baseline fallback) rather than pinning codec preferences to only one.
     let video_ssrc: SSRC = rand::random();
     let track = MediaStreamTrack::new(
         "rmd-video".to_owned(),
@@ -331,7 +389,6 @@ fn host_session(
                 ssrc: Some(video_ssrc),
                 ..Default::default()
             },
-            codec: codec.rtp_codec.clone(),
             ..Default::default()
         }],
     );
@@ -345,13 +402,18 @@ fn host_session(
         .context("create control data channel")?;
 
     // Packetizer for outbound encoded frames. The payloader is selected from the
-    // codec's MIME type (H264Payloader or Av1Payloader) by the fork.
+    // codec's MIME type (H264Payloader or Av1Payloader) by the fork; the actual
+    // wire payload type is refreshed from `sender.send_codec("")` once the remote
+    // answer is applied.
     let packetizer: Box<dyn Packetizer> = Box::new(new_packetizer(
         now,
         RTP_OUTBOUND_MTU,
-        codec.payload_type,
+        primary_codec.payload_type,
         video_ssrc,
-        codec.rtp_codec.payloader().context("video payloader")?,
+        primary_codec
+            .rtp_codec
+            .payloader()
+            .context("video payloader")?,
         Box::new(rtci::rtp::sequence::new_random_sequencer()),
         VIDEO_CLOCK_RATE,
     ));
@@ -362,6 +424,7 @@ fn host_session(
         video: Some(VideoSend {
             sender_id: video_sender_id,
             ssrc: video_ssrc,
+            payload_type: primary_codec.payload_type,
             packetizer,
             last_ts_micros: None,
         }),
@@ -372,6 +435,7 @@ fn host_session(
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
+        negotiated_high_profile: negotiated_high_profile.clone(),
         is_host: true,
         negotiated_once: false,
         rebuild: false,
@@ -384,14 +448,18 @@ fn host_session(
 fn viewer_session(
     config: &TransportConfig,
     bitrate_bps: &Arc<AtomicU32>,
+    negotiated_high_profile: &Arc<AtomicBool>,
     now: Instant,
 ) -> anyhow::Result<(RTCPeerConnection, RoleState)> {
     // The viewer receives H.264 (its SampleBuilder uses the H.264 depacketizer;
     // AV1 has no pure-Rust decoder and is consumed only by the browser viewer).
+    // Register both High Profile and Constrained Baseline so we accept either.
     let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_codec(codec_params(VideoCodec::H264), RtpCodecKind::Video)
-        .context("register H264 codec")?;
+    for codec in video_codecs(VideoCodec::H264) {
+        media_engine
+            .register_codec(codec, RtpCodecKind::Video)
+            .context("register H264 codec")?;
+    }
 
     // Default interceptors give us NACK, RTCP reports, and — crucially for the
     // host's GCC — the TWCC *receiver* that generates congestion feedback.
@@ -453,6 +521,7 @@ fn viewer_session(
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
+        negotiated_high_profile: negotiated_high_profile.clone(),
         is_host: false,
         negotiated_once: false,
         rebuild: false,
@@ -528,10 +597,13 @@ fn log_video_codecs(what: &str, sdp: &str) {
     tracing::info!(video = %lines.join(" | "), "transport: {what} video codecs");
 }
 
-/// Outbound H.264 send state (host only).
+/// Outbound video send state (host only).
 struct VideoSend {
     sender_id: RTCRtpSenderId,
     ssrc: SSRC,
+    /// Negotiated wire RTP payload type (updated from `send_codec("")` once the
+    /// remote answer is applied, e.g. 102 for High Profile or 103 for Baseline).
+    payload_type: u8,
     packetizer: Box<dyn Packetizer>,
     /// Timestamp of the previous access unit, for computing the 90 kHz delta.
     last_ts_micros: Option<u64>,
@@ -567,6 +639,8 @@ struct RoleState {
     pending_remote_candidates: Vec<String>,
     /// Shared cell the encoder reads for its bitrate target.
     bitrate_bps: Arc<AtomicU32>,
+    /// Shared cell recording whether H.264 High Profile was negotiated.
+    negotiated_high_profile: Arc<AtomicBool>,
 
     // --- reconnect bookkeeping --------------------------------------------
     /// True on the host (offerer). The host rebuilds the session on connection
@@ -826,9 +900,11 @@ fn send_video(
     };
 
     let ssrc = video.ssrc;
+    let payload_type = video.payload_type;
     let sender_id = video.sender_id;
     for mut packet in packets {
         packet.header.ssrc = ssrc;
+        packet.header.payload_type = payload_type;
         if let Some(mut sender) = pc.rtp_sender(sender_id)
             && let Err(e) = sender.write_rtp(now, packet)
         {
@@ -924,6 +1000,26 @@ fn apply_signal(
             log_video_codecs("remote answer", &answer.sdp);
             pc.set_remote_description(now, answer)
                 .context("set remote answer")?;
+            if let Some(video) = state.video.as_mut()
+                && let Some(negotiated) = pc
+                    .rtp_sender(video.sender_id)
+                    .and_then(|mut s| s.send_codec(""))
+            {
+                video.payload_type = negotiated.payload_type;
+                let high = negotiated
+                    .rtp_codec
+                    .mime_type
+                    .eq_ignore_ascii_case(MIME_TYPE_H264)
+                    && is_h264_high_profile(&negotiated.rtp_codec.sdp_fmtp_line);
+                state.negotiated_high_profile.store(high, Ordering::Relaxed);
+                tracing::info!(
+                    mime = %negotiated.rtp_codec.mime_type,
+                    payload_type = negotiated.payload_type,
+                    fmtp = %negotiated.rtp_codec.sdp_fmtp_line,
+                    high_profile = high,
+                    "transport(host): negotiated outbound video codec"
+                );
+            }
             state.remote_description_set = true;
             state.negotiated_once = true;
             flush_remote_candidates(pc, state);

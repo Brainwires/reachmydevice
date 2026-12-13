@@ -65,6 +65,7 @@ fn end_to_end_encode_transport_decode() {
             height: h,
             fps: 30,
             bitrate_bps: 1_500_000,
+            high_profile: true,
         },
     )
     .expect("encoder");

@@ -23,7 +23,8 @@ pub use pb::{
     AudioFrame, Bye, ClipboardKind, ClipboardUpdate, DisplayDescriptor, DisplayList, Envelope,
     FileAck, FileCancel, FileChunk, FileComplete, FileOffer, Hello, HelloAck, InputEvent, KeyEvent,
     MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, RequestKeyframe, Role,
-    SelectDisplay, SetZoom, VideoCodec, ViewOnly, envelope, input_event,
+    SelectDisplay, SetZoom, VideoCodec, ViewOnly, ViewportHint, ViewportTile, envelope,
+    input_event,
 };
 
 /// Protocol major version. **Incompatible across mismatches** — bump only on a
@@ -43,8 +44,10 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 /// MINOR 8 versioned the identity proofs (`ProofAlg`; `Hello.proof_alg`,
 ///   `HelloAck.host_proof_alg`) and moved them to the v3 format bound to both
 ///   DTLS fingerprints. Not backward compatible for the proofs: a v2 proof is
-///   refused (pre-1.0 break, both ends update together).
-pub const PROTOCOL_MINOR: u32 = 8;
+///   refused (pre-1.0 break, both ends update together);
+/// MINOR 9 added the crisp zoomed-viewport overlay (`ViewportHint` /
+///   `ViewportTile`, backward-compatible additive oneof tags).
+pub const PROTOCOL_MINOR: u32 = 9;
 
 /// Errors from encoding/decoding or handshake validation.
 #[derive(Debug, thiserror::Error)]
@@ -370,6 +373,79 @@ pub fn set_zoom(x: f64, y: f64, w: f64, h: f64) -> Envelope {
     envelope(pb::envelope::Payload::SetZoom(SetZoom { x, y, w, h }))
 }
 
+/// Viewer → host: report the locally-zoomed visible sub-region of the screen
+/// (normalized `[0,1]`) so the host can send crisp lossless PNG tiles when the
+/// region settles. Passing `w <= 0 || h <= 0 || (w >= 0.95 && h >= 0.95)`
+/// disables crisp tiles.
+pub fn viewport_hint(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    max_width: u32,
+    max_height: u32,
+    seq: u64,
+) -> Envelope {
+    envelope(pb::envelope::Payload::ViewportHint(ViewportHint {
+        x,
+        y,
+        w,
+        h,
+        max_width,
+        max_height,
+        seq,
+    }))
+}
+
+/// Host → viewer: one chunk of a crisp lossless PNG tile covering the snapped
+/// normalized rect `[x, y, w, h]`.
+#[allow(clippy::too_many_arguments)]
+pub fn viewport_tile(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    width: u32,
+    height: u32,
+    seq: u64,
+    tile_id: u32,
+    chunk_index: u32,
+    total_chunks: u32,
+    data: Vec<u8>,
+) -> Envelope {
+    envelope(pb::envelope::Payload::ViewportTile(ViewportTile {
+        x,
+        y,
+        w,
+        h,
+        width,
+        height,
+        seq,
+        tile_id,
+        chunk_index,
+        total_chunks,
+        data,
+    }))
+}
+
+/// Host → viewer: immediately clear any displayed crisp tile overlay (sent when
+/// the pixels inside the zoomed region change / motion starts).
+pub fn viewport_tile_clear(seq: u64, tile_id: u32) -> Envelope {
+    envelope(pb::envelope::Payload::ViewportTile(ViewportTile {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+        width: 0,
+        height: 0,
+        seq,
+        tile_id,
+        chunk_index: 0,
+        total_chunks: 0,
+        data: Vec::new(),
+    }))
+}
+
 /// 64-bit FNV-1a hash — a cheap content fingerprint for the clipboard loop guard.
 pub fn fnv1a(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -516,6 +592,68 @@ mod tests {
         let decoded = decode(&encode(&ping(t))).unwrap();
         match decoded.payload.unwrap() {
             pb::envelope::Payload::Ping(p) => assert_eq!(p.t_micros, t),
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn viewport_hint_and_tile_roundtrip() {
+        let hint = viewport_hint(0.1, 0.2, 0.4, 0.3, 1200, 900, 42);
+        let decoded = decode(&encode(&hint)).unwrap();
+        assert_eq!(decoded.protocol_minor, PROTOCOL_MINOR);
+        match decoded.payload.unwrap() {
+            pb::envelope::Payload::ViewportHint(h) => {
+                assert!((h.x - 0.1).abs() < f64::EPSILON);
+                assert!((h.y - 0.2).abs() < f64::EPSILON);
+                assert!((h.w - 0.4).abs() < f64::EPSILON);
+                assert!((h.h - 0.3).abs() < f64::EPSILON);
+                assert_eq!(h.max_width, 1200);
+                assert_eq!(h.max_height, 900);
+                assert_eq!(h.seq, 42);
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+
+        let tile = viewport_tile(
+            0.125,
+            0.25,
+            0.5,
+            0.375,
+            640,
+            480,
+            42,
+            7,
+            1,
+            3,
+            vec![1, 2, 3, 4],
+        );
+        let decoded = decode(&encode(&tile)).unwrap();
+        match decoded.payload.unwrap() {
+            pb::envelope::Payload::ViewportTile(t) => {
+                assert!((t.x - 0.125).abs() < f64::EPSILON);
+                assert!((t.y - 0.25).abs() < f64::EPSILON);
+                assert!((t.w - 0.5).abs() < f64::EPSILON);
+                assert!((t.h - 0.375).abs() < f64::EPSILON);
+                assert_eq!(t.width, 640);
+                assert_eq!(t.height, 480);
+                assert_eq!(t.seq, 42);
+                assert_eq!(t.tile_id, 7);
+                assert_eq!(t.chunk_index, 1);
+                assert_eq!(t.total_chunks, 3);
+                assert_eq!(t.data, vec![1, 2, 3, 4]);
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+
+        let clear = viewport_tile_clear(42, 8);
+        let decoded = decode(&encode(&clear)).unwrap();
+        match decoded.payload.unwrap() {
+            pb::envelope::Payload::ViewportTile(t) => {
+                assert_eq!(t.seq, 42);
+                assert_eq!(t.tile_id, 8);
+                assert_eq!(t.total_chunks, 0);
+                assert!(t.data.is_empty());
+            }
             other => panic!("wrong payload: {other:?}"),
         }
     }

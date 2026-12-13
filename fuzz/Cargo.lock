@@ -3650,6 +3650,7 @@ dependencies = [
  "libc",
  "ml-kem",
  "openh264",
+ "png",
  "rand_core 0.10.1",
  "rmd-input",
  "rmd-ipc",
@@ -4095,9 +4096,9 @@ dependencies = [
 
 [[package]]
 name = "rtci-video"
-version = "0.9.0"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7fda3d267b199ae70911f748b906f6cdef437cc418929148283de7a4b6707f51"
+checksum = "dd142293103bbf4ea7c4878d3d010fe3a36d5e11446cd9a4f89cbb7df724856e"
 dependencies = [
  "bytes",
  "libloading 0.9.1",
