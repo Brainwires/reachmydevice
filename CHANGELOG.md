@@ -4,6 +4,15 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.11] - 2026-12-13
+
+### Changed
+- **Unified `rtci 0.9.0` WebRTC & media stack upgrade**: bumped `rtci`, `rtci-dtls`,
+  `rtci-stream-driver`, `rtci-capture`, `rtci-audio`, and `rtci-video` across the workspace and
+  secondary lockfiles to `0.9.0` (stabilised 0.9 public API with typed `rtci::Error`, grouped
+  `SettingEngineBuilder`, `#[non_exhaustive]` constructors, CNSA 2.0 / FIPS 140-3 / ML-DSA-87
+  support, and zero-copy transport refinements).
+
 ## [0.10.10] - 2026-12-12
 
 ### Changed
