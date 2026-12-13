@@ -4,6 +4,25 @@ All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.10.12] - 2026-12-13
+
+### Added
+- **Crisp native-resolution zoomed viewport overlay (`PROTOCOL_MINOR` 9)**: added backward-compatible
+  `ViewportHint` and chunked `<= 16 KiB` lossless PNG `ViewportTile` frames over the WebRTC
+  DataChannel. When zoomed in on the web viewer (`> 1.1×`), the host detects settle (180 ms) and
+  streams a native-pixel 4:4:4 lossless PNG crop of the visible region directly onto an aligned
+  overlay across all 4 rotations — snapping zoomed terminal/code text to pixel-perfect clarity while
+  clearing immediately on scroll/typing so live video stays responsive.
+- **H.264 High Profile + Baseline dual SDP negotiation**: both host and viewer advertise H.264 High
+  Profile (`640032`, PT 102) with automatic Constrained Baseline (`42e01f`, PT 103) fallback for
+  legacy viewers.
+
+### Changed
+- **Apple Silicon VideoToolbox text quality (`rtci-video 0.9.1`)**: switched macOS hardware H.264
+  encoding to High Profile (when negotiated), capped `kVTCompressionPropertyKey_MaxAllowedFrameQP`
+  at 30, disabled `PrioritizeEncodingSpeedOverQuality`, and raised the idle keyframe interval from
+  2 s to 5 s (+11 dB luma PSNR on high-contrast terminal text at 1.5 Mbps).
+
 ## [0.10.11] - 2026-12-13
 
 ### Changed
