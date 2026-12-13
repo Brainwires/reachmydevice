@@ -74,9 +74,7 @@ use rtci::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
 };
-use rtci::rtp_transceiver::{
-    RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit, SSRC,
-};
+use rtci::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverInit, SSRC};
 use rtci::sansio::Protocol;
 use rtci_stream_driver::peer::{PeerDriver, PeerDriverConfig};
 use rtci_stream_driver::runtime::{Runtime, TokioRuntime};
@@ -342,10 +340,7 @@ fn host_session(
     let _ = pc
         .create_data_channel(
             "control",
-            Some(RTCDataChannelInit {
-                ordered: true, // reliable + ordered (no lifetime/retransmit limits)
-                ..Default::default()
-            }),
+            Some(RTCDataChannelInit::new().with_ordered(true)), // reliable + ordered (no lifetime/retransmit limits)
         )
         .context("create control data channel")?;
 
@@ -412,8 +407,10 @@ fn viewer_session(
     // keys are post-quantum or there is no session. Only here: the host also
     // serves browsers, which are DTLS 1.2 without the hybrids.
     let setting_engine = app_engine_policy(SettingEngineBuilder::new())
-        .with_answering_dtls_role(RTCDtlsRole::Server)
-        .with_require_post_quantum_key_exchange(config.require_post_quantum)
+        .dtls(|d| {
+            d.with_answering_role(RTCDtlsRole::Server)
+                .with_require_post_quantum_key_exchange(config.require_post_quantum)
+        })
         .build();
 
     let mut pc = RTCPeerConnectionBuilder::new()
@@ -430,14 +427,8 @@ fn viewer_session(
         .context("build viewer peer connection")?;
 
     // Receive one video track.
-    pc.add_transceiver_from_kind(
-        RtpCodecKind::Video,
-        Some(RTCRtpTransceiverInit {
-            direction: RTCRtpTransceiverDirection::Recvonly,
-            ..Default::default()
-        }),
-    )
-    .context("add recvonly video transceiver")?;
+    pc.add_transceiver_from_kind(RtpCodecKind::Video, Some(RTCRtpTransceiverInit::recvonly()))
+        .context("add recvonly video transceiver")?;
 
     // H.264 depacketizer + sample builder reassemble RTP into Annex-B access
     // units. `H264Packet` defaults to `is_avc = false`, so it emits NAL units
@@ -509,11 +500,11 @@ fn viewer_session(
 /// the configured servers through the driver's sockets.
 fn app_engine_policy(builder: SettingEngineBuilder) -> SettingEngineBuilder {
     builder
-        .with_multicast_dns_mode(MulticastDnsMode::Disabled)
-        .with_ice_failed_without_end_of_candidates(true)
-        .with_data_channel_congestion_coupling(false)
-        .with_bundle_only_sections_in_browser_form(true)
-        .with_prefer_post_quantum_1024(true)
+        .mdns(|m| m.with_mode(MulticastDnsMode::Disabled))
+        .ice(|ice| ice.with_failed_without_end_of_candidates(true))
+        .congestion(|c| c.with_data_channel_congestion_coupling(false))
+        .sdp(|s| s.with_bundle_only_sections_in_browser_form(true))
+        .dtls(|d| d.with_prefer_post_quantum_1024(true))
 }
 
 /// Log the video m-section's payload types (m=, rtpmap, fmtp) of a description,
@@ -620,7 +611,7 @@ fn emit_session(
 
 /// What ended one wait of the [`event_loop`].
 enum Woke {
-    Stepped(rtci::shared::error::Result<()>),
+    Stepped(rtci::Result<()>),
     Command(Option<DriverCmd>),
 }
 
