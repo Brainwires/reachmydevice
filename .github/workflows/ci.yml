@@ -34,8 +34,7 @@ jobs:
   # dispatch run everything). A tiny job, no toolchain.
   changes:
     name: changes
-    # The self-hosted Linux runner RUNNER_LINUX_X64 names, else ubuntu-24.04 (always the image on a fork's pull_request).
-    runs-on: ${{ fromJSON((startsWith(github.event_name, 'pull_request') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository)) && '"ubuntu-24.04"' || (startsWith(vars.RUNNER_LINUX_X64, '[') && vars.RUNNER_LINUX_X64 || format('"{0}"', vars.RUNNER_LINUX_X64 || 'ubuntu-24.04'))) }}
+    runs-on: ubuntu-latest
     outputs:
       fuzz: ${{ steps.diff.outputs.fuzz }}
     steps:
