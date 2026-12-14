@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ReachMyDevice host agent — end-to-end-encrypted remote-desktop host (screen capture, input injection, WebRTC)."
+description = "RTCI Access host agent — end-to-end-encrypted remote-desktop host (screen capture, input injection, WebRTC)."
 repository.workspace = true
 
 # Debian package: `cargo deb -p rmd-host`. Ships the binary + docs; the
@@ -16,14 +16,14 @@ maintainer = "Brainwires <viipe.com@gmail.com>"
 section = "net"
 priority = "optional"
 extended-description = """\
-ReachMyDevice is a self-hostable, end-to-end-encrypted remote desktop / KVM-over-IP \
-system. This package installs the host agent (the machine you connect to). After \
-install, run `rmd-host` or set up the per-user service with \
+RTCI Access (formerly ReachMyDevice) is a self-hostable, end-to-end-encrypted remote desktop / KVM-over-IP \
+system powered by rtci. This package installs the host agent (the machine you connect to). After \
+install, run `rtci-accessd` or set up the per-user service with \
 deploy/install-host.sh."""
 
-# The host agent is a daemon → Unix-style name `rmdd`. (Package stays rmd-host.)
+# The host agent is a daemon → Unix-style name `rtci-accessd`. (Package stays rmd-host.)
 [[bin]]
-name = "rmdd"
+name = "rtci-accessd"
 path = "src/main.rs"
 
 [dependencies]

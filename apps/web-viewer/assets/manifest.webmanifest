@@ -1,6 +1,6 @@
 {
-  "name": "ReachMyDevice",
-  "short_name": "ReachMyDevice",
+  "name": "RTCI Access",
+  "short_name": "RTCI Access",
   "description": "Self-hostable, end-to-end-encrypted remote desktop — in your browser.",
   "start_url": "/app/",
   "scope": "/app/",

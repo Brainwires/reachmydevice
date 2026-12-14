@@ -27,6 +27,6 @@ async fn main() -> anyhow::Result<()> {
     let state = init_state(cfg).await?;
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, "ReachMyDevice rendezvous listening");
+    tracing::info!(%addr, "RTCI Access rendezvous listening");
     serve(state, listener).await
 }

@@ -8,9 +8,9 @@ edition.workspace = true
 rust-version = "1.92"
 license.workspace = true
 
-# The client/viewer is the main command users run → `rmd`. (Package stays rmd-viewer.)
+# The client/viewer is the main command users run → `rtci-access`. (Package stays rmd-viewer.)
 [[bin]]
-name = "rmd"
+name = "rtci-access"
 path = "src/main.rs"
 
 [dependencies]

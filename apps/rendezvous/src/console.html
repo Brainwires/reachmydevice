@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ReachMyDevice</title>
+<title>RTCI Access</title>
 <style>
   :root {
     --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --border:#2a2f3a;
@@ -60,8 +60,8 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="logo">RMD</div>
-    <h1>ReachMyDevice</h1>
+    <div class="logo">RTCI</div>
+    <h1>RTCI Access</h1>
     <div class="sp"></div>
     <span id="whoami" class="muted"></span>
     <button id="logoutBtn" class="ghost hidden" onclick="logout()">Sign out</button>
@@ -193,11 +193,11 @@ async function registerDevice(){
     document.getElementById('tokenBox').classList.remove('hidden');
     document.getElementById('tokenVal').value="";
     document.getElementById('onboardCmd').textContent =
-      `# Install the host once:  curl -fsSL https://reachmy.dev/install.sh | sh\n` +
-      `rmdd set rendezvous_url wss://${location.host}/ws\n` +
-      `rmdd register      # asks for this account's username and password\n` +
-      `rmdd`;
-    toast("Hosts register themselves: run rmdd register on the host");
+      `# Install the host once:  curl -fsSL ${location.origin}/install.sh | sh\n` +
+      `rtci-accessd set rendezvous_url wss://${location.host}/ws\n` +
+      `rtci-accessd register      # asks for this account's username and password\n` +
+      `rtci-accessd`;
+    toast("Hosts register themselves: run rtci-accessd register on the host");
     return;
   }
   const device_id = crypto.randomUUID().replace(/-/g,'');
@@ -209,8 +209,8 @@ async function registerDevice(){
   document.getElementById('tokenVal').value=token;
   const host = location.host;
   document.getElementById('onboardCmd').textContent =
-    `# Install the host once:  curl -fsSL https://reachmy.dev/install.sh | sh\n` +
-    `RMD_RENDEZVOUS_URL=wss://${host}/ws \\\n  RMD_TOKEN=${token} \\\n  rmdd`;
+    `# Install the host once:  curl -fsSL ${location.origin}/install.sh | sh\n` +
+    `RMD_RENDEZVOUS_URL=wss://${host}/ws \\\n  RMD_TOKEN=${token} \\\n  rtci-accessd`;
   toast("Device registered");
   refresh();
 }

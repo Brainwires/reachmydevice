@@ -68,21 +68,21 @@ const KEYFRAME_REQ_THROTTLE: Duration = Duration::from_millis(500);
 
 /// Default rendezvous server shown in the login form (overridable in the field
 /// or via `RMD_RENDEZVOUS_URL`).
-const DEFAULT_SERVER: &str = "https://app.reachmy.dev";
+const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
 
 fn main() {
     // Lightweight flags before opening a window, so `--version` works headless.
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--version" | "-V" => {
-                println!("rmd {}", env!("CARGO_PKG_VERSION"));
+                println!("rtci-access {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
             "--help" | "-h" => {
                 println!(
-                    "rmd {} — ReachMyDevice viewer/client\n\n\
+                    "rtci-access {} — RTCI Access viewer/client\n\n\
                      A windowed viewer. Sign in and pick a host from the device list,\n\
-                     or pair directly. Server via RMD_SERVER (default https://app.reachmy.dev).",
+                     or pair directly. Server via RMD_SERVER (default http://127.0.0.1:8080).",
                     env!("CARGO_PKG_VERSION")
                 );
                 return;
@@ -1074,7 +1074,7 @@ impl App {
         egui::CentralPanel::default().show(root, |ui| {
             ui.add_space(24.0);
             ui.vertical_centered(|ui| {
-                ui.heading("ReachMyDevice");
+                ui.heading("RTCI Access");
                 ui.label("Sign in to your rendezvous server");
             });
             ui.add_space(16.0);
@@ -1579,7 +1579,7 @@ impl ApplicationHandler for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title("ReachMyDevice Viewer");
+        let attrs = Window::default_attributes().with_title("RTCI Access Viewer");
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -1777,8 +1777,8 @@ fn quick_connect_signaling() -> Option<anyhow::Result<Box<dyn Signaling>>> {
         std::env::var("RMD_TOKEN"),
         std::env::var("RMD_PEER_DEVICE_ID"),
     ) {
-        let ws = std::env::var("RMD_RENDEZVOUS_URL")
-            .unwrap_or_else(|_| "wss://app.reachmy.dev/ws".into());
+        let ws =
+            std::env::var("RMD_RENDEZVOUS_URL").unwrap_or_else(|_| "ws://127.0.0.1:8080/ws".into());
         tracing::info!(%ws, %peer, "quick-connect via rendezvous");
         return Some(
             RendezvousClient::connect(&ws, &token, Some(peer), None, None)

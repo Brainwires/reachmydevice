@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ReachMyDevice — self-hostable remote desktop</title>
+<title>RTCI Access — self-hostable remote desktop</title>
 <meta name="description" content="Open-source, self-hostable, end-to-end-encrypted remote desktop. Pure-Rust host, WebRTC transport, and a no-install browser viewer.">
 <meta name="theme-color" content="#0f1115">
 <!-- Icons served by the viewer bundle at /app/. -->
@@ -88,10 +88,10 @@
 <body>
 <div class="wrap">
   <header>
-    <div class="logo">RMD</div>
-    <h1>ReachMyDevice</h1>
+    <div class="logo">RTCI</div>
+    <h1>RTCI Access</h1>
     <nav>
-      <a href="https://github.com/Brainwires/reachmydevice">GitHub</a>
+      <a href="https://github.com/Brainwires/rtci-access">GitHub</a>
       <a class="btn primary" href="/app/">Open the web app</a>
     </nav>
   </header>
@@ -141,27 +141,28 @@
     <h3>Download</h3>
     <p class="sub">Pre-built, signed binaries. Windows users build from source (see the repo).</p>
     <div class="dl-row">
-      <a class="dl" href="https://github.com/Brainwires/reachmydevice/releases/latest">
+      <a class="dl" href="https://github.com/Brainwires/rtci-access/releases/latest">
         <div class="os">macOS · Apple Silicon</div><div class="arch">.dmg · arm64</div></a>
-      <a class="dl" href="https://github.com/Brainwires/reachmydevice/releases/latest">
+      <a class="dl" href="https://github.com/Brainwires/rtci-access/releases/latest">
         <div class="os">macOS · Intel</div><div class="arch">.dmg · x86_64</div></a>
-      <a class="dl" href="https://github.com/Brainwires/reachmydevice/releases/latest">
+      <a class="dl" href="https://github.com/Brainwires/rtci-access/releases/latest">
         <div class="os">Linux</div><div class="arch">.deb / tarball · x86_64</div></a>
     </div>
     <p class="note">Or install the host with one line:</p>
-    <pre>curl -fsSL https://reachmy.dev/install.sh | sh</pre>
+    <pre id="installCmd">curl -fsSL https://raw.githubusercontent.com/Brainwires/rtci-access/main/deploy/release/install.sh | sh</pre>
+    <script>if(location.protocol.startsWith('http')){document.getElementById('installCmd').textContent='curl -fsSL '+location.origin+'/install.sh | sh';}</script>
     <p class="note">
       Every artifact is signed (minisign / rsign2) and listed with SHA-256 checksums on the
-      <a href="https://github.com/Brainwires/reachmydevice/releases/latest">releases page</a>.
-      Windows: <a href="https://github.com/Brainwires/reachmydevice#build-from-source">build from source</a>.
+      <a href="https://github.com/Brainwires/rtci-access/releases/latest">releases page</a>.
+      Windows: <a href="https://github.com/Brainwires/rtci-access#build-from-source">build from source</a>.
     </p>
   </section>
 
   <footer>
-    <div class="logo" style="width:32px;height:32px;font-size:11px">RMD</div>
-    <div>ReachMyDevice — self-hostable, end-to-end-encrypted remote desktop.</div>
+    <div class="logo" style="width:32px;height:32px;font-size:11px">RTCI</div>
+    <div>RTCI Access — self-hostable, end-to-end-encrypted remote desktop powered by rtci.</div>
     <div class="sp"></div>
-    <a href="https://github.com/Brainwires/reachmydevice">Source</a>
+    <a href="https://github.com/Brainwires/rtci-access">Source</a>
     <a href="/app/">Open the web app</a>
   </footer>
 </div>

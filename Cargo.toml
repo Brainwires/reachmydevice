@@ -1,4 +1,4 @@
-# ReachMyDevice — cross-platform self-hostable remote KVM.
+# RTCI Access (formerly ReachMyDevice) — cross-platform self-hostable remote KVM powered by rtci.
 # Workspace root. See docs/architecture.md for the crate map.
 [workspace]
 resolver = "2"
@@ -19,14 +19,14 @@ members = [
 exclude = ["apps/web-viewer"]
 
 [workspace.package]
-version = "0.10.12"
+version = "0.11.0"
 edition = "2024"
 rust-version = "1.89"
 # Relicensed from "MIT OR Apache-2.0" at 0.2.16: internal/commercial self-hosting
 # stays free, but offering the software as a hosted/managed service is not
 # permitted (see LICENSE + NOTICE). Prior releases remain MIT/Apache.
 license = "Elastic-2.0"
-repository = "https://github.com/Brainwires/reachmydevice"
+repository = "https://github.com/Brainwires/rtci-access"
 authors = ["Brainwires"]
 
 # Shared dependency versions. Individual crates opt in via `foo.workspace = true`.
@@ -56,10 +56,10 @@ rmd-transport = { path = "crates/transport" }
 rmd-input = { path = "crates/input" }
 rmd-ipc = { path = "crates/ipc" }
 rmd-session = { path = "crates/session" }
-# upstream rtci media/capture crates (0.9.0)
-rtci-capture = { version = "0.9.0", default-features = false, features = ["synthetic", "screen", "scale", "convert"] }
-rtci-audio = { version = "0.9.0", default-features = false }
-rtci-video = { version = "0.9.1", default-features = false }
+# upstream rtci media/capture crates (1.0.0)
+rtci-capture = { version = "1.0.0", default-features = false, features = ["synthetic", "screen", "scale", "convert"] }
+rtci-audio = { version = "1.0.0", default-features = false }
+rtci-video = { version = "1.0.0", default-features = false }
 # Relay-entitlement seam: the open-source default is `AllowAll`; a private plugin
 # can inject a paid policy when composing the server (see apps/rendezvous).
 rmd-entitlement = { path = "crates/entitlement" }

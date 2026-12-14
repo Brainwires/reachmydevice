@@ -5,7 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ReachMyDevice rendezvous — self-hostable signaling + device registry + web console (untrusted for session content)."
+description = "RTCI Access rendezvous — self-hostable signaling + device registry + web console (untrusted for session content)."
 repository.workspace = true
 
 # Debian package: `cargo deb -p rmd-rendezvous`. Ships the binary + docs;
@@ -15,12 +15,12 @@ maintainer = "Brainwires <viipe.com@gmail.com>"
 section = "net"
 priority = "optional"
 extended-description = """\
-The ReachMyDevice rendezvous server: WebSocket signaling relay, account/device \
+The RTCI Access rendezvous server: WebSocket signaling relay, account/device \
 registry, stateless direct-pairing mailbox, and web console. It never sees \
 session plaintext (media + control are E2E-encrypted host to viewer)."""
 
 [[bin]]
-name = "rmd-rendezvous"
+name = "rtci-access-rendezvous"
 path = "src/main.rs"
 
 [dependencies]

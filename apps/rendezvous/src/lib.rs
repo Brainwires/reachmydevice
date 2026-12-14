@@ -94,11 +94,12 @@ pub fn router_with(state: AppState, extra: Router) -> Router {
     // per-IP GovernorLayer wraps ONLY this router; the static web-viewer bundle is
     // mounted afterwards so its many asset fetches never touch the rate budget.
     let limited = Router::new()
-        // `/` is host-aware: the apex (reachmy.dev) serves the marketing landing
-        // page; `app.reachmy.dev` (and any other host) serves the web console.
+        // `/` serves the RTCI Access home page on apex hosts and redirects `app.*`
+        // (or non-landing hosts when `landing_hosts` / `RMD_LANDING_HOSTS` is set)
+        // straight to `/app/`.
         .route("/", get(root))
         .route("/health", get(health))
-        // The `curl https://reachmy.dev/install.sh | sh` one-liner.
+        // The `curl -fsSL <origin>/install.sh | sh` one-liner.
         .route("/install.sh", get(install_script))
         .route("/api/register", post(api::register_user))
         // Password sign-in → opaque session token (parallels passkey login), so the
@@ -225,40 +226,58 @@ pub async fn serve_router(app: Router, listener: tokio::net::TcpListener) -> any
 /// `/app/` — the WASM viewer, which is now the single sign-in / device-management
 /// / connect UI. It supersedes the old static `console.html` (kept in the tree
 /// only for reference; it lacked the browser Connect flow).
-async fn root(headers: HeaderMap) -> axum::response::Response {
+async fn root(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    headers: HeaderMap,
+) -> axum::response::Response {
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if is_apex_host(host) {
-        axum::response::Html(landing_html()).into_response()
+    if is_apex_host(host, &state) {
+        axum::response::Html(landing_html(&state)).into_response()
     } else {
         axum::response::Redirect::temporary("/app/").into_response()
     }
 }
 
-/// The landing-page HTML. If `RMD_LANDING_FILE` is set and readable, it's served
-/// from there (so the page can be updated by swapping a bind-mounted file — no
-/// rebuild, mirroring how `RMD_WEBVIEWER_DIR` hot-swaps `/app`); otherwise the
-/// copy embedded at build time. Read per request — the apex page is low-traffic.
-fn landing_html() -> String {
+/// The landing-page HTML. Precedence:
+/// 1. `RMD_LANDING_FILE` env var (bind-mounted override, hot-swappable without rebuild)
+/// 2. `state.landing_html` (custom landing page injected by a downstream wrapper)
+/// 3. The open-source RTCI Access home page embedded at build time.
+fn landing_html(state: &AppState) -> String {
     if let Ok(path) = std::env::var("RMD_LANDING_FILE") {
         if let Ok(contents) = std::fs::read_to_string(&path) {
             return contents;
         }
-        tracing::warn!(%path, "RMD_LANDING_FILE unreadable; using embedded landing page");
+        tracing::warn!(%path, "RMD_LANDING_FILE unreadable; using fallback landing page");
+    }
+    if let Some(custom) = &state.landing_html {
+        return custom.to_string();
     }
     include_str!("landing.html").to_string()
 }
 
-/// Whether a `Host` header names the bare apex domain (landing page), as opposed
-/// to the `app.` console subdomain. Port and case are ignored.
-fn is_apex_host(host: &str) -> bool {
+/// Whether a `Host` header should serve the landing page on `/` rather than
+/// redirecting to `/app/`. Port and case are ignored.
+fn is_apex_host(host: &str, state: &AppState) -> bool {
     let h = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-    matches!(h.as_str(), "reachmy.dev" | "www.reachmy.dev")
+    if let Ok(raw) = std::env::var("RMD_LANDING_HOSTS") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .split(',')
+                .any(|entry| entry.trim().eq_ignore_ascii_case(&h));
+        }
+    }
+    if let Some(hosts) = &state.landing_hosts {
+        return hosts.iter().any(|entry| entry.eq_ignore_ascii_case(&h));
+    }
+    // Open-source default: serve the RTCI Access home page on any host except `app.*`.
+    !h.starts_with("app.")
 }
 
-/// Serve the host install one-liner script (`curl https://reachmy.dev/install.sh`).
+/// Serve the host install one-liner script (`curl -fsSL <origin>/install.sh | sh`).
 ///
 /// Reads `RMD_INSTALL_SH` (a mounted file) if set + readable, so the script can be
 /// updated without rebuilding the binary; otherwise falls back to the version
@@ -281,10 +300,10 @@ async fn webviewer_unavailable() -> impl IntoResponse {
         axum::response::Html(
             "<!doctype html><meta charset=utf-8><title>Web viewer</title>\
              <body style=\"font:16px system-ui;max-width:40rem;margin:4rem auto;padding:0 1rem\">\
-             <h1>Web viewer not installed</h1><p>This ReachMyDevice deployment was built \
+             <h1>Web viewer not installed</h1><p>This RTCI Access deployment was built \
              without the WASM web viewer bundle. Build it with <code>trunk build --release</code> \
              in <code>apps/web-viewer</code> and set <code>RMD_WEBVIEWER_DIR</code>, or use the \
-             native app from <a href=\"https://github.com/Brainwires/reachmydevice/releases\">Releases</a>.</p>",
+             native app from <a href=\"https://github.com/Brainwires/rtci-access/releases\">Releases</a>.</p>",
         ),
     )
 }
