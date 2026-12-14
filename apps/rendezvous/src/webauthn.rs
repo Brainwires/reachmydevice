@@ -64,12 +64,20 @@ pub fn from_env() -> Option<Arc<Webauthn>> {
 
 const CH_TTL: Duration = Duration::from_secs(300);
 
+/// Pending authentication state: either discoverable (usernameless passkey
+/// login, where the authenticator returns the user handle + credential id) or
+/// username-scoped (legacy fallback when a caller explicitly supplies a username).
+enum PendingAuth {
+    Discoverable(DiscoverableAuthentication),
+    Scoped(i64, PasskeyAuthentication),
+}
+
 /// In-memory store of in-progress ceremony state, keyed by an opaque id returned
 /// to the client between the start and finish calls (single-use, short TTL).
 #[derive(Default)]
 pub struct ChallengeStore {
     reg: Mutex<HashMap<String, (i64, PasskeyRegistration, Instant)>>,
-    auth: Mutex<HashMap<String, (i64, PasskeyAuthentication, Instant)>>,
+    auth: Mutex<HashMap<String, (PendingAuth, Instant)>>,
 }
 
 impl ChallengeStore {
@@ -87,19 +95,19 @@ impl ChallengeStore {
             .filter(|(_, _, e)| *e > Instant::now())
             .map(|(u, s, _)| (u, s))
     }
-    fn put_auth(&self, uid: i64, s: PasskeyAuthentication) -> String {
+    fn put_auth(&self, s: PendingAuth) -> String {
         let id = crate::auth::generate_token();
         let now = Instant::now();
         let mut m = self.auth.lock().unwrap();
-        m.retain(|_, (_, _, e)| *e > now);
-        m.insert(id.clone(), (uid, s, now + CH_TTL));
+        m.retain(|_, (_, e)| *e > now);
+        m.insert(id.clone(), (s, now + CH_TTL));
         id
     }
-    fn take_auth(&self, id: &str) -> Option<(i64, PasskeyAuthentication)> {
+    fn take_auth(&self, id: &str) -> Option<PendingAuth> {
         let mut m = self.auth.lock().unwrap();
         m.remove(id)
-            .filter(|(_, _, e)| *e > Instant::now())
-            .map(|(u, s, _)| (u, s))
+            .filter(|(_, e)| *e > Instant::now())
+            .map(|(s, _)| s)
     }
 }
 
@@ -167,8 +175,23 @@ pub async fn register_start(
     let (ccr, reg) = wa
         .start_passkey_registration(uuid, &username, &username, exclude)
         .map_err(wa_err)?;
+    // Always request a discoverable (resident) passkey so future logins never
+    // need a username — the authenticator carries `user.id` and shows the
+    // account in its native passkey picker.
+    let mut options = serde_json::to_value(&ccr).map_err(ser_err)?;
+    if let Some(sel) = options
+        .get_mut("publicKey")
+        .and_then(|pk| pk.get_mut("authenticatorSelection"))
+        .and_then(|s| s.as_object_mut())
+    {
+        sel.insert("requireResidentKey".into(), serde_json::Value::Bool(true));
+        sel.insert(
+            "residentKey".into(),
+            serde_json::Value::String("required".into()),
+        );
+    }
     let id = state.webauthn_reg.put_reg(user_id, reg);
-    Ok(Json(serde_json::json!({ "state": id, "options": ccr })))
+    Ok(Json(serde_json::json!({ "state": id, "options": options })))
 }
 
 #[derive(Deserialize)]
@@ -221,28 +244,46 @@ pub async fn register_finish(
 
 // --- authentication (passwordless login) -----------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct LoginStart {
-    username: String,
+    #[serde(default)]
+    username: Option<String>,
 }
 
-/// `POST /api/webauthn/login/start` — begin a passkey login for `username`.
+/// `POST /api/webauthn/login/start` — begin a passkey login.
+///
+/// When `username` is omitted or blank (the default), starts a **discoverable**
+/// (usernameless) passkey ceremony so the authenticator identifies the account
+/// directly from the stored passkey without asking the user to type a username.
+/// When a non-empty `username` is supplied, falls back to a username-scoped
+/// ceremony for backwards compatibility with non-resident credentials.
 pub async fn login_start(
     State(state): State<AppState>,
-    Json(body): Json<LoginStart>,
+    body: Option<Json<LoginStart>>,
 ) -> AppResult<Json<serde_json::Value>> {
     let wa = webauthn(&state)?;
-    let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE username = ?")
-        .bind(&body.username)
-        .fetch_optional(&state.pool)
-        .await?;
-    let user_id = row.map(|(u,)| u).ok_or(AppError::Unauthorized)?;
-    let passkeys = load_passkeys(&state.pool, user_id).await?;
-    if passkeys.is_empty() {
-        return Err(AppError::Unauthorized);
-    }
-    let (rcr, auth) = wa.start_passkey_authentication(&passkeys).map_err(wa_err)?;
-    let id = state.webauthn_reg.put_auth(user_id, auth);
+    let username = body
+        .and_then(|Json(b)| b.username)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let (rcr, pending) = if let Some(username) = username {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT id FROM users WHERE username = ?")
+            .bind(&username)
+            .fetch_optional(&state.pool)
+            .await?;
+        let user_id = row.map(|(u,)| u).ok_or(AppError::Unauthorized)?;
+        let passkeys = load_passkeys(&state.pool, user_id).await?;
+        if passkeys.is_empty() {
+            return Err(AppError::Unauthorized);
+        }
+        let (rcr, auth) = wa.start_passkey_authentication(&passkeys).map_err(wa_err)?;
+        (rcr, PendingAuth::Scoped(user_id, auth))
+    } else {
+        let (rcr, auth) = wa.start_discoverable_authentication().map_err(wa_err)?;
+        (rcr, PendingAuth::Discoverable(auth))
+    };
+    let id = state.webauthn_reg.put_auth(pending);
     Ok(Json(serde_json::json!({ "state": id, "options": rcr })))
 }
 
@@ -259,13 +300,40 @@ pub async fn login_finish(
     Json(body): Json<LoginFinish>,
 ) -> AppResult<Json<serde_json::Value>> {
     let wa = webauthn(&state)?;
-    let (user_id, auth) = state
+    let pending = state
         .webauthn_reg
         .take_auth(&body.state)
         .ok_or(AppError::Unauthorized)?;
-    let result = wa
-        .finish_passkey_authentication(&body.credential, &auth)
-        .map_err(wa_err)?;
+    let (user_id, result) = match pending {
+        PendingAuth::Scoped(user_id, auth) => {
+            let result = wa
+                .finish_passkey_authentication(&body.credential, &auth)
+                .map_err(wa_err)?;
+            (user_id, result)
+        }
+        PendingAuth::Discoverable(auth) => {
+            let (uuid, cred_id_bytes) = wa
+                .identify_discoverable_authentication(&body.credential)
+                .map_err(wa_err)?;
+            let user_id = i64::try_from(uuid.as_u128()).map_err(|_| AppError::Unauthorized)?;
+            use base64::Engine;
+            let cid = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cred_id_bytes);
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT passkey FROM webauthn_credentials WHERE user_id = ? AND credential_id = ?",
+            )
+            .bind(user_id)
+            .bind(&cid)
+            .fetch_optional(&state.pool)
+            .await?;
+            let pk_json = row.map(|(j,)| j).ok_or(AppError::Unauthorized)?;
+            let pk: Passkey = serde_json::from_str(&pk_json).map_err(ser_err)?;
+            let dk = DiscoverableKey::from(pk);
+            let result = wa
+                .finish_discoverable_authentication(&body.credential, auth, &[dk])
+                .map_err(wa_err)?;
+            (user_id, result)
+        }
+    };
     let cid = cred_id_b64(result.cred_id());
     if result.needs_update() {
         // Persist the advanced sign counter for the credential that authenticated.
@@ -359,4 +427,56 @@ pub async fn delete_credential(
         return Err(AppError::NotFound);
     }
     Ok(Json(serde_json::json!({ "deleted": b.id })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::db;
+
+    async fn test_state_with_passkeys() -> AppState {
+        let pool = db::connect_and_migrate("sqlite::memory:").await.unwrap();
+        let wa = WebauthnBuilder::new("reachmy.dev", &Url::parse("https://reachmy.dev").unwrap())
+            .unwrap()
+            .rp_name("ReachMyDevice")
+            .build()
+            .unwrap();
+        let mut state = AppState::new(pool, Config::from_env(), rmd_entitlement::allow_all());
+        state.webauthn = Some(Arc::new(wa));
+        state
+    }
+
+    #[tokio::test]
+    async fn login_start_without_username_returns_discoverable_challenge() {
+        let state = test_state_with_passkeys().await;
+        // Both omitted body and empty `{}` start a discoverable (usernameless) ceremony.
+        for body in [None, Some(Json(LoginStart::default()))] {
+            let Json(json) = login_start(State(state.clone()), body).await.unwrap();
+            let id = json["state"].as_str().expect("ceremony state id");
+            assert!(!id.is_empty());
+            let pk = &json["options"]["publicKey"];
+            assert!(pk["challenge"].as_str().is_some_and(|s| !s.is_empty()));
+            // Discoverable login must NOT restrict to a pre-selected credential list.
+            let allow = pk.get("allowCredentials").and_then(|v| v.as_array());
+            assert!(allow.is_none_or(|a| a.is_empty()));
+            assert!(matches!(
+                state.webauthn_reg.take_auth(id),
+                Some(PendingAuth::Discoverable(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn login_start_with_unknown_username_returns_unauthorized() {
+        let state = test_state_with_passkeys().await;
+        let res = login_start(
+            State(state),
+            Some(Json(LoginStart {
+                username: Some("nobody".into()),
+            })),
+        )
+        .await;
+        assert!(matches!(res, Err(AppError::Unauthorized)));
+    }
 }

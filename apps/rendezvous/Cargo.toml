@@ -58,7 +58,7 @@ thiserror = { workspace = true }
 # WebAuthn / passkeys — optional. Behind the default-off `passkeys` feature so the
 # default self-host build stays lean (webauthn-rs pulls OpenSSL); the hosted build
 # enables it with `--features passkeys`.
-webauthn-rs = { version = "0.5", optional = true }
+webauthn-rs = { version = "0.5", optional = true, features = ["conditional-ui"] }
 uuid = { version = "1", optional = true }
 
 [features]
