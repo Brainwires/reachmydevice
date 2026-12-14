@@ -1,7 +1,6 @@
 # RTCI Access
 
 > Part of the [`rtci`](https://github.com/Brainwires/rtci) ecosystem (formerly ReachMyDevice).
-> Hosted instance: [reachmy.dev](https://reachmy.dev).
 
 **Self-hostable, end-to-end-encrypted remote desktop / KVM-over-IP powered by [`rtci 1.0`](https://rtci.dev).** A clean, ownable replacement for
 RealVNC's departed cloud tier: install a host agent on the machine you want to reach, a viewer anywhere

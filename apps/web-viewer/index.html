@@ -927,7 +927,7 @@
       <div style="font-size:15px;font-weight:600">Add a device to view</div>
       <div class="hint" style="max-width:430px;margin:6px auto 0">Install the RTCI Access host
         (<span class="mono">rtci-accessd</span>) on the machine you want to control, then register it here.</div>
-      <pre class="mono" style="text-align:left;margin-top:12px">curl -fsSL https://reachmy.dev/install.sh | sh</pre>
+      <pre class="mono" style="text-align:left;margin-top:12px">curl -fsSL ${esc(location.origin)}/install.sh | sh</pre>
       <div class="hint">…or <a href="https://github.com/Brainwires/rtci-access/releases/latest" target="_blank" rel="noopener">download from the releases page ↗</a>
         and put <span class="mono">rtci-accessd</span> on your PATH.</div>
       <div class="row" style="justify-content:center;margin-top:12px"><button id="addHostCta">+ Register your first host</button></div></div>`;
@@ -964,7 +964,7 @@
     ).join('');
     panelHtml=`<div class="panel"><h2>${esc(title)}</h2>
       <div class="hint" style="margin-top:2px"><b>1.</b> Install once:
-        <span class="mono">curl -fsSL https://reachmy.dev/install.sh | sh</span>
+        <span class="mono">curl -fsSL ${esc(location.origin)}/install.sh | sh</span>
         — or <a href="https://github.com/Brainwires/rtci-access/releases/latest" target="_blank" rel="noopener">download ↗</a>
         and put <span class="mono">rtci-accessd</span> on your PATH.</div>
       <div class="hint" style="margin:10px 0 4px"><b>2.</b> Configure &amp; run (grant Screen Recording on first launch):</div>
@@ -1049,7 +1049,7 @@
     ).join('');
     panelHtml=`<div class="panel"><h2>Register a host</h2>
       <div class="hint" style="margin-top:2px"><b>1.</b> Install once:
-        <span class="mono">curl -fsSL https://reachmy.dev/install.sh | sh</span>
+        <span class="mono">curl -fsSL ${esc(location.origin)}/install.sh | sh</span>
         — or <a href="https://github.com/Brainwires/rtci-access/releases/latest" target="_blank" rel="noopener">download ↗</a>
         and put <span class="mono">rtci-accessd</span> on your PATH.</div>
       <div class="hint" style="margin:10px 0 4px"><b>2.</b> On the host, register it with this account
