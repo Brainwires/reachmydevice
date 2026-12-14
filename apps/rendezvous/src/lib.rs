@@ -281,10 +281,10 @@ async fn webviewer_unavailable() -> impl IntoResponse {
         axum::response::Html(
             "<!doctype html><meta charset=utf-8><title>Web viewer</title>\
              <body style=\"font:16px system-ui;max-width:40rem;margin:4rem auto;padding:0 1rem\">\
-             <h1>Web viewer not installed</h1><p>This ReachMyDevice deployment was built \
+             <h1>Web viewer not installed</h1><p>This RTCI Access deployment was built \
              without the WASM web viewer bundle. Build it with <code>trunk build --release</code> \
              in <code>apps/web-viewer</code> and set <code>RMD_WEBVIEWER_DIR</code>, or use the \
-             native app from <a href=\"https://github.com/Brainwires/reachmydevice/releases\">Releases</a>.</p>",
+             native app from <a href=\"https://github.com/Brainwires/rtci-access/releases\">Releases</a>.</p>",
         ),
     )
 }

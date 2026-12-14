@@ -848,7 +848,7 @@ fn run_setup_system() -> anyhow::Result<()> {
     let exe = exe.to_string_lossy().to_string();
     let user = std::env::var("USER").unwrap_or_default();
 
-    println!("Setting up ReachMyDevice system mode (broker + per-session agent)…\n");
+    println!("Setting up RTCI Access system mode (broker + per-session agent)…\n");
 
     // 1. Dedicated non-root system user + group; `input` group for /dev/uinput.
     sudo_run(&[
@@ -1449,7 +1449,7 @@ fn main() -> anyhow::Result<()> {
                 #[cfg(not(target_os = "linux"))]
                 let setup_help = "";
                 println!(
-                    "rmdd {} — ReachMyDevice host agent (daemon)\n\n\
+                    "rtci-accessd {} — RTCI Access host agent (daemon)\n\n\
                      Commands:\n  \
                      rmdd                 start the host\n  \
                      rmdd set <k> <v>     store a secret setting (encrypted at rest)\n  \
@@ -1740,7 +1740,7 @@ fn main() -> anyhow::Result<()> {
     tracing::info!(
         display = cfg.display_index,
         res = format!("{}x{}@{}", cfg.width, cfg.height, cfg.fps),
-        "starting ReachMyDevice host"
+        "starting RTCI Access host"
     );
     // Whether a viewer session is currently active — watched by the rendezvous
     // client so its wedged-resolver watchdog never restarts us mid-session.

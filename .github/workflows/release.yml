@@ -69,7 +69,7 @@ jobs:
         env:
           APPLE_SIGN_ID: ${{ secrets.APPLE_SIGN_ID }}
         run: |
-          for b in rmd-host rmd-viewer; do
+          for b in rtci-accessd rtci-access; do
             codesign --force --options runtime --sign "$APPLE_SIGN_ID" \
               "target/${{ matrix.target }}/release/$b" || true
           done
@@ -78,12 +78,12 @@ jobs:
       - name: Stage artifacts
         run: |
           mkdir -p dist
-          for b in rmd-host rmd-viewer; do
+          for b in rtci-accessd rtci-access; do
             cp "target/${{ matrix.target }}/release/$b" "dist/$b-${{ matrix.name }}" 2>/dev/null || true
           done
           # Package the rendezvous deploy bundle once (on Linux).
           if [ "${{ runner.os }}" = "Linux" ]; then
-            tar czf dist/rmd-rendezvous-deploy.tar.gz deploy/ docs/vps-deployment.md
+            tar czf dist/rtci-access-rendezvous-deploy.tar.gz deploy/ docs/vps-deployment.md
           fi
           (cd dist && ls -la && shasum -a 256 * > SHA256SUMS || sha256sum * > SHA256SUMS)
 
@@ -100,7 +100,7 @@ jobs:
           printf '%s' "$MINISIGN_SECRET" > /tmp/minisign.key
           for f in dist/*; do
             [ -f "$f" ] && rsign sign -W -s /tmp/minisign.key -x "$f.minisig" \
-              -c "ReachMyDevice release" "$f" || true
+              -c "RTCI Access release" "$f" || true
           done
           rm -f /tmp/minisign.key
 

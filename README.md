@@ -1,6 +1,9 @@
-# ReachMyDevice
+# RTCI Access
 
-**Self-hostable, end-to-end-encrypted remote desktop / KVM-over-IP.** A clean, ownable replacement for
+> Part of the [`rtci`](https://github.com/Brainwires/rtci) ecosystem (formerly ReachMyDevice).
+> Hosted instance: [reachmy.dev](https://reachmy.dev).
+
+**Self-hostable, end-to-end-encrypted remote desktop / KVM-over-IP powered by [`rtci 1.0`](https://rtci.dev).** A clean, ownable replacement for
 RealVNC's departed cloud tier: install a host agent on the machine you want to reach, a viewer anywhere
 else, point both at your own rendezvous server on a cheap VPS, and get a low-latency encrypted session —
 **P2P when possible, relayed when not, with no third-party cloud and no subscription required.**
@@ -14,15 +17,10 @@ else, point both at your own rendezvous server on a cheap VPS, and get a low-lat
 
 ## Components
 
-- **Host agent** (`apps/host`) — captures the screen, **pure-Rust** encodes it (H.264 by default; optional
-  AV1 via `rav1e`, `--features av1`), streams it over WebRTC, and injects the viewer's keyboard/mouse.
-  Headless; runs unattended. Ships for macOS (Intel + Apple Silicon) and Linux.
-- **Viewer** (`apps/viewer`) — GPU-accelerated (winit + wgpu) native display of the remote desktop; sends input.
-- **Web viewer** (`apps/web-viewer`) — a **no-install browser viewer** (WASM): connects over WebRTC and
-  decodes H.264 in the browser. Served at `/app` by the rendezvous. _Preview in 0.2.0._
-- **Rendezvous** (`apps/rendezvous`) — self-hostable signaling + device registry + **web console** +
-  **public landing page** (axum + SQLite), paired with **coturn** for STUN/TURN. Ships as Docker + a
-  Cloudflare-tunnel or Caddy/ACME deployment.
+- **Host agent** (`apps/host`, binary `rtci-accessd`) — captures the screen, hardware-accelerated or software H.264 encodes it (VideoToolbox, VA-API, NVENC, Media Foundation, or OpenH264; optional AV1 via `rav1e`), streams it over `rtci` WebRTC, and injects the viewer's keyboard/mouse. Headless; runs unattended.
+- **Viewer** (`apps/viewer`, binary `rtci-access`) — GPU-accelerated (winit + wgpu) native display of the remote desktop; sends input.
+- **Web viewer** (`apps/web-viewer`) — a **no-install browser viewer** (WASM): connects over WebRTC, decodes H.264 in the browser, supports usernameless WebAuthn passkeys and crisp zoomed viewport overlays, and ships a responsive mobile touch keyboard. Served at `/app` by the rendezvous.
+- **Rendezvous** (`apps/rendezvous`, binary `rtci-access-rendezvous`) — self-hostable signaling + device registry + **web console** + **public landing page** (axum + SQLite), paired with **coturn** for STUN/TURN. Ships as Docker + a Cloudflare-tunnel or Caddy/ACME deployment.
 
 ## How it fits together
 

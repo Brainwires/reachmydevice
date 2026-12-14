@@ -50,7 +50,7 @@ pub fn from_env() -> Option<Arc<Webauthn>> {
             }
         }
     }
-    match b.rp_name("ReachMyDevice").build() {
+    match b.rp_name("RTCI Access").build() {
         Ok(w) => {
             tracing::info!(rp_id, "passkeys enabled");
             Some(Arc::new(w))
@@ -439,7 +439,7 @@ mod tests {
         let pool = db::connect_and_migrate("sqlite::memory:").await.unwrap();
         let wa = WebauthnBuilder::new("reachmy.dev", &Url::parse("https://reachmy.dev").unwrap())
             .unwrap()
-            .rp_name("ReachMyDevice")
+            .rp_name("RTCI Access")
             .build()
             .unwrap();
         let mut state = AppState::new(pool, Config::from_env(), rmd_entitlement::allow_all());

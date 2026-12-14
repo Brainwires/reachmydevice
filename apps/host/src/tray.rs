@@ -61,13 +61,13 @@ struct TrayApp {
 
 impl TrayApp {
     fn build_tray(&mut self) {
-        let quit = MenuItem::new("Quit ReachMyDevice host", true, None);
+        let quit = MenuItem::new("Quit RTCI Access host", true, None);
         self.quit_id = Some(quit.id().clone());
         let menu = Menu::new();
         let _ = menu.append(&quit);
         match TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("ReachMyDevice host — waiting")
+            .with_tooltip("RTCI Access host — waiting")
             .with_icon(status_icon(HostStatus::Waiting))
             .build()
         {
@@ -81,8 +81,8 @@ impl TrayApp {
             return;
         };
         let tip = match status {
-            HostStatus::Active => "ReachMyDevice host — ● remote connected",
-            HostStatus::Waiting | HostStatus::Ended => "ReachMyDevice host — waiting",
+            HostStatus::Active => "RTCI Access host — ● remote connected",
+            HostStatus::Waiting | HostStatus::Ended => "RTCI Access host — waiting",
         };
         let _ = tray.set_tooltip(Some(tip));
         let _ = tray.set_icon(Some(status_icon(status)));

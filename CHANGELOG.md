@@ -1,8 +1,20 @@
 # Changelog
 
-All notable changes to ReachMyDevice. Format loosely follows Keep a Changelog.
+All notable changes to RTCI Access (formerly ReachMyDevice). Format loosely follows Keep a Changelog.
 
 ## [Unreleased]
+
+## [0.11.0] - 2026-12-14
+
+### Changed
+- **Rebranded to RTCI Access (`Brainwires/rtci-access`)**: moved under the `rtci` ecosystem umbrella
+  with binaries renamed to `rtci-accessd` (host daemon), `rtci-access` (native viewer), and
+  `rtci-access-rendezvous` (signaling server), and updated web/native/PWA branding to **RTCI Access**
+  while preserving `reachmy.dev` hosting, WebAuthn passkey RP ID, `RMD_*` environment variables, and
+  existing configuration/database paths for zero-downtime upgrades.
+- **Upgraded to `rtci 1.0.0`**: bumped `rtci`, `rtci-dtls`, `rtci-stream-driver`, `rtci-capture`,
+  `rtci-audio`, and `rtci-video` to the stable `1.0.0` release (picking up the `1.05 ms` ICE restart
+  failover, `102.7 Mbit/s` WAN SCTP slow-start fix, and RFC 3550 §6.6 teardown fix).
 
 ## [0.10.12] - 2026-12-13
 
