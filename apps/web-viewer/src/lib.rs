@@ -576,6 +576,9 @@ async fn connect(app: Rc<App>) {
             return;
         }
     };
+    // Expose the active peer connection so the Settings modal can display live
+    // inbound bitrate / FPS / RTT from `getStats()` while open.
+    let _ = js_sys::Reflect::set(&window, &JsValue::from_str("__rmdPc"), pc.as_ref());
     let relay = match Relay::connect(&app.cfg.server, &app.cfg.token).await {
         Ok(r) => r,
         Err(e) => {
@@ -1077,6 +1080,7 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
                                 if !s.input_attached.replace(true) {
                                     attach_input(&s, &dc_msg);
                                 }
+                                send_quality_from_dom(&dc_msg);
                                 set_status(&format!("connected{trust}"));
                             }
                         }
@@ -1089,6 +1093,38 @@ fn wire_data_channel(session: &Rc<Session>, dc: &RtcDataChannel) {
         dc.set_onmessage(Some(cb.as_ref().unchecked_ref()));
         cb.forget();
     }
+}
+
+/// Read the user's current Bandwidth & Latency settings off `#screen`'s `data-*`
+/// attributes (written by `index.html` on startup and whenever changed in Settings)
+/// and send a `SetQuality` control envelope over the open DataChannel.
+fn send_quality_from_dom(dc: &RtcDataChannel) {
+    if dc.ready_state() != web_sys::RtcDataChannelState::Open {
+        return;
+    }
+    let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("screen"))
+        .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+    else {
+        return;
+    };
+    let ds = el.dataset();
+    let max_bitrate_bps = ds
+        .get("maxBitrateBps")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let max_fps = ds
+        .get("maxFps")
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(0);
+    let mode = match ds.get("qualityMode").as_deref() {
+        Some("responsive") => rmd_protocol::QualityMode::Responsive,
+        Some("crisp") => rmd_protocol::QualityMode::Crisp,
+        _ => rmd_protocol::QualityMode::Balanced,
+    };
+    let env = rmd_protocol::set_quality(max_bitrate_bps, max_fps, mode);
+    let _ = dc.send_with_u8_array(&rmd_protocol::encode(&env));
 }
 
 /// Whether the password modal is currently shown (its `#pwmodal` lacks `.hidden`).
@@ -1719,6 +1755,18 @@ fn attach_input(session: &Rc<Session>, dc: &RtcDataChannel) {
                 cb.as_ref().unchecked_ref(),
             );
             cb.forget();
+
+            // Send live SetQuality updates whenever the user adjusts Bandwidth &
+            // Latency settings in the Settings modal (no reconnect required).
+            let dc_q = dc.clone();
+            let cb_q = Closure::<dyn FnMut(web_sys::Event)>::new(move |_e: web_sys::Event| {
+                send_quality_from_dom(&dc_q);
+            });
+            let _ = d.add_event_listener_with_callback(
+                "rmd-quality-change",
+                cb_q.as_ref().unchecked_ref(),
+            );
+            cb_q.forget();
         }
         if let Some(win) = web_sys::window() {
             let send_vh = send_viewport_hint_now.clone();
