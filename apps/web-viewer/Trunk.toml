@@ -1,0 +1,5 @@
+[build]
+# The rendezvous server serves the web viewer bundle under `/app/`.
+# Setting public_url here prevents bare `trunk build --release` from emitting
+# root-relative `/rmd-web-viewer-*.{js,wasm}` URLs that 404 at runtime.
+public_url = "/app/"
