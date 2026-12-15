@@ -49,6 +49,7 @@ where
     // agent could enable zoom; for now it's a no-op.
     let zoom = Arc::new(Mutex::new(crate::codec::CropRect::FULL));
     let viewport_hint = Arc::new(Mutex::new(None));
+    let stream_quality = Arc::new(Mutex::new(crate::host::StreamQuality::default()));
     let video: Box<dyn VideoPlane> = Box::new(BrokerVideoPlane::start(transport.sender())?);
     run_host_core(
         cfg,
@@ -58,6 +59,7 @@ where
         authorized,
         zoom,
         viewport_hint,
+        stream_quality,
         video,
     )
 }

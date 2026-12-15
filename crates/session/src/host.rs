@@ -189,6 +189,19 @@ pub enum HostStatus {
     Ended,
 }
 
+/// Viewer-requested stream bandwidth / FPS / quality-latency settings, shared
+/// between the control loop and the encode thread. Reset to default on each
+/// disconnect so a fresh viewer starts clean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct StreamQuality {
+    /// Optional upper bitrate cap (bits/sec). `None` = host default.
+    pub(crate) max_bitrate_bps: Option<u32>,
+    /// Optional encode FPS cap. `None` = host default.
+    pub(crate) max_fps: Option<u32>,
+    /// Quality vs latency bias (`Balanced`, `Responsive`, `Crisp`).
+    pub(crate) mode: proto::QualityMode,
+}
+
 /// Run the host session with the given signaling backend. Blocks until stopped.
 pub fn run_host(cfg: HostConfig, signal: Box<dyn Signaling>) -> anyhow::Result<()> {
     run_host_reporting(cfg, signal, |_| {})
@@ -214,6 +227,8 @@ where
     // Locally-zoomed visible viewport reported by the viewer (`ViewportHint`).
     // Shared by `handle_control` and the encode thread's crisp-tile refiner.
     let viewport_hint = Arc::new(Mutex::new(None::<proto::ViewportHint>));
+    // Viewer-driven bandwidth / FPS / quality-latency balance (`SetQuality`).
+    let stream_quality = Arc::new(Mutex::new(StreamQuality::default()));
     // Local capture+encode plane: the default in-process video source.
     let video: Box<dyn VideoPlane> = Box::new(LocalVideoPlane::start(
         &cfg,
@@ -221,6 +236,7 @@ where
         authorized.clone(),
         zoom.clone(),
         viewport_hint.clone(),
+        stream_quality.clone(),
     )?);
     run_host_core(
         cfg,
@@ -230,6 +246,7 @@ where
         authorized,
         zoom,
         viewport_hint,
+        stream_quality,
         video,
     )
 }
@@ -267,6 +284,7 @@ pub(crate) fn run_host_core<F>(
     authorized: Arc<AtomicBool>,
     zoom: Arc<Mutex<codec::CropRect>>,
     viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
+    stream_quality: Arc<Mutex<StreamQuality>>,
     mut video: Box<dyn VideoPlane>,
 ) -> anyhow::Result<()>
 where
@@ -479,6 +497,8 @@ where
                 was_authorized = false;
                 view_only = false;
                 *viewport_hint.lock().unwrap() = None;
+                *stream_quality.lock().unwrap() = StreamQuality::default();
+                transport.set_max_bitrate_bps(None);
                 binding = Some(crate::identity::session_binding(
                     &remote_fingerprint,
                     &local_fingerprint,
@@ -498,6 +518,8 @@ where
                 was_authorized = false;
                 view_only = false;
                 *viewport_hint.lock().unwrap() = None;
+                *stream_quality.lock().unwrap() = StreamQuality::default();
+                transport.set_max_bitrate_bps(None);
                 binding = None;
                 peer_fingerprint = None;
                 unauthorized_since = None;
@@ -518,9 +540,13 @@ where
                 let send = |env: proto::Envelope| {
                     transport.send_data(Bytes::from(proto::encode(&env)));
                 };
+                let set_max_bitrate = |cap: Option<u32>| {
+                    transport.set_max_bitrate_bps(cap);
+                };
                 let outcome = handle_control(
                     &bytes,
                     &send,
+                    &set_max_bitrate,
                     &mut injector,
                     &clipboard,
                     &mut files,
@@ -532,10 +558,13 @@ where
                     cfg.identity.as_deref(),
                     &cfg.device_name,
                     to_proto_codec(cfg.video_codec),
+                    cfg.bitrate_bps,
+                    cfg.fps,
                     cfg.connect_password.as_deref(),
                     &mut pw_throttle,
                     &zoom,
                     &viewport_hint,
+                    &stream_quality,
                     &mut view_only,
                 );
                 let drop_peer = match outcome {
@@ -555,6 +584,8 @@ where
                     tracing::warn!("dropping the unauthorized peer (rebuilding the session)");
                     authorized.store(false, Ordering::Relaxed);
                     *viewport_hint.lock().unwrap() = None;
+                    *stream_quality.lock().unwrap() = StreamQuality::default();
+                    transport.set_max_bitrate_bps(None);
                     unauthorized_since = None;
                     transport.request_ice_restart();
                 }
@@ -625,6 +656,7 @@ impl LocalVideoPlane {
         authorized: Arc<AtomicBool>,
         zoom: Arc<Mutex<codec::CropRect>>,
         viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
+        stream_quality: Arc<Mutex<StreamQuality>>,
     ) -> anyhow::Result<Self> {
         // Force a keyframe on start and whenever a viewer (re)connects. Shared by
         // the capture controller (sets it on stream restart) and the encode thread.
@@ -660,6 +692,7 @@ impl LocalVideoPlane {
             frame_rx,
             zoom,
             viewport_hint,
+            stream_quality,
         )?;
         Ok(Self { ctl })
     }
@@ -985,6 +1018,7 @@ fn encode_and_send(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_encode_thread(
     cfg: &HostConfig,
     sender: TransportSender,
@@ -993,6 +1027,7 @@ fn spawn_encode_thread(
     frame_rx: mpsc::Receiver<capture::Frame>,
     zoom: Arc<Mutex<codec::CropRect>>,
     viewport_hint: Arc<Mutex<Option<proto::ViewportHint>>>,
+    stream_quality: Arc<Mutex<StreamQuality>>,
 ) -> anyhow::Result<()> {
     let enc_cfg = codec::EncoderConfig {
         width: cfg.width,
@@ -1025,6 +1060,7 @@ fn spawn_encode_thread(
             // RTP timestamp moves forward (`send_video` steps from the ts delta).
             let mut retained_at = Instant::now();
             let mut last_sent = Instant::now();
+            let mut pending_frame = false;
             let send_tiles = |envs: Vec<proto::Envelope>| {
                 if !authorized.load(Ordering::Relaxed) {
                     return;
@@ -1037,9 +1073,21 @@ fn spawn_encode_thread(
                 }
             };
             loop {
+                let quality = *stream_quality.lock().unwrap();
+                let min_frame_gap = quality
+                    .max_fps
+                    .map(|fps| Duration::from_secs_f64(1.0 / f64::from(fps.max(1))));
+                let wait = if pending_frame {
+                    min_frame_gap
+                        .map(|gap| gap.saturating_sub(last_sent.elapsed()).min(ENCODE_POLL))
+                        .unwrap_or(Duration::ZERO)
+                } else {
+                    ENCODE_POLL
+                };
+
                 // Wait for the next captured frame, but wake on a timeout so the idle
-                // path below can still emit a keyframe when the screen isn't changing.
-                let frame = match frame_rx.recv_timeout(ENCODE_POLL) {
+                // path (or a rate-paced pending frame) still runs promptly.
+                let frame = match frame_rx.recv_timeout(wait) {
                     Ok(mut frame) => {
                         // Keep-latest: if we fell behind (encoding slower than capture,
                         // or a slow link backing the pipeline up), skip straight to the
@@ -1071,6 +1119,7 @@ fn spawn_encode_thread(
                 // key-frame immediately once authorized, even on a static screen.
                 if !authorized.load(Ordering::Relaxed) {
                     refiner.reset();
+                    pending_frame = false;
                     if let Some(f) = frame {
                         last_frame = Some(f);
                         retained_at = Instant::now();
@@ -1078,28 +1127,48 @@ fn spawn_encode_thread(
                     continue;
                 }
 
-                // Track the GCC target and negotiated H.264 profile so the stream
-                // adapts to both the link and legacy Baseline-only viewers.
-                encoder.set_target_bitrate(sender.target_bitrate_bps());
+                // Track the GCC target (bounded by any viewer cap), quality/latency
+                // mode, and negotiated H.264 profile so the stream adapts live.
+                let target_bps = match quality.max_bitrate_bps {
+                    Some(cap) => sender.target_bitrate_bps().min(cap),
+                    None => sender.target_bitrate_bps(),
+                };
+                encoder.set_target_bitrate(target_bps);
                 encoder.set_h264_high_profile(sender.negotiated_h264_high_profile());
+                encoder.set_quality_mode(quality.mode);
 
-                let active_hint = *viewport_hint.lock().unwrap();
+                // In Responsive mode, pause lossless zoomed PNG bursts so SCTP
+                // mouse input never competes with multi-packet PNG tiles.
+                let active_hint = if quality.mode == proto::QualityMode::Responsive {
+                    refiner.reset();
+                    None
+                } else {
+                    *viewport_hint.lock().unwrap()
+                };
                 let zoom_is_full = zoom.lock().unwrap().is_full();
 
-                match frame {
-                    // A fresh frame: encode and send it, forcing an IDR if one was
-                    // requested. Retain it for the idle path. If the encoder buffered
-                    // or dropped the frame, re-arm `force_keyframe` so a pending PLI /
-                    // join keyframe request is never lost.
-                    Some(frame) => {
+                if let Some(f) = frame {
+                    last_frame = Some(f);
+                    retained_at = Instant::now();
+                    pending_frame = true;
+                }
+
+                let force_pending = force_keyframe.load(Ordering::Relaxed);
+                let due_for_fps = min_frame_gap.is_none_or(|gap| last_sent.elapsed() >= gap);
+
+                if pending_frame && (force_pending || due_for_fps) {
+                    if let Some(frame) = last_frame.as_ref() {
                         let force = force_keyframe.swap(false, Ordering::Relaxed);
+                        let ts = frame
+                            .capture_ts_micros
+                            .saturating_add(retained_at.elapsed().as_micros() as u64);
                         let emitted = encode_and_send(
                             encoder.as_mut(),
                             &mut scaler,
                             &zoom,
                             &sender,
-                            &frame,
-                            frame.capture_ts_micros,
+                            frame,
+                            ts,
                             force,
                         );
                         if force && !emitted {
@@ -1109,49 +1178,46 @@ fn spawn_encode_thread(
                         if emitted {
                             last_sent = now;
                         }
+                        pending_frame = false;
                         let tiles =
-                            refiner.on_frame(&frame, active_hint.as_ref(), zoom_is_full, now);
+                            refiner.on_frame(frame, active_hint.as_ref(), zoom_is_full, now);
                         send_tiles(tiles);
-                        last_frame = Some(frame);
-                        retained_at = now;
                     }
+                } else if !pending_frame {
                     // No new frame this interval. Re-emit a keyframe if one was
                     // requested (PLI / RequestKeyframe / join) or the periodic interval
                     // elapsed, so a static screen still recovers from loss and refreshes
                     // late joiners — the encoder's own periodic IDR never fires here
                     // because we never call `encode()` without a frame.
-                    None => {
-                        let force_pending = force_keyframe.load(Ordering::Relaxed);
-                        if let Some(frame) = last_frame.as_ref()
-                            && should_emit_idle_keyframe(force_pending, last_sent.elapsed())
-                        {
-                            force_keyframe.store(false, Ordering::Relaxed);
-                            let ts = frame
-                                .capture_ts_micros
-                                .saturating_add(retained_at.elapsed().as_micros() as u64);
-                            let emitted = encode_and_send(
-                                encoder.as_mut(),
-                                &mut scaler,
-                                &zoom,
-                                &sender,
-                                frame,
-                                ts,
-                                true,
-                            );
-                            if emitted {
-                                last_sent = Instant::now();
-                            } else if force_pending {
-                                force_keyframe.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        let tiles = refiner.on_idle(
-                            last_frame.as_ref(),
-                            active_hint.as_ref(),
-                            zoom_is_full,
-                            Instant::now(),
+                    if let Some(frame) = last_frame.as_ref()
+                        && should_emit_idle_keyframe(force_pending, last_sent.elapsed())
+                    {
+                        force_keyframe.store(false, Ordering::Relaxed);
+                        let ts = frame
+                            .capture_ts_micros
+                            .saturating_add(retained_at.elapsed().as_micros() as u64);
+                        let emitted = encode_and_send(
+                            encoder.as_mut(),
+                            &mut scaler,
+                            &zoom,
+                            &sender,
+                            frame,
+                            ts,
+                            true,
                         );
-                        send_tiles(tiles);
+                        if emitted {
+                            last_sent = Instant::now();
+                        } else if force_pending {
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        }
                     }
+                    let tiles = refiner.on_idle(
+                        last_frame.as_ref(),
+                        active_hint.as_ref(),
+                        zoom_is_full,
+                        Instant::now(),
+                    );
+                    send_tiles(tiles);
                 }
             }
             tracing::info!("encode thread ended (capture closed)");
@@ -1337,6 +1403,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 fn handle_control(
     bytes: &[u8],
     send: &dyn Fn(proto::Envelope),
+    set_max_bitrate: &dyn Fn(Option<u32>),
     injector: &mut Option<Box<dyn input::Injector>>,
     clipboard: &ClipboardSync,
     files: &mut FileTransfers,
@@ -1348,10 +1415,13 @@ fn handle_control(
     host_identity: Option<&crate::identity::DeviceIdentity>,
     device_name: &str,
     host_codec: proto::VideoCodec,
+    host_bitrate_bps: u32,
+    host_fps: u32,
     connect_password: Option<&str>,
     pw_throttle: &mut PasswordThrottle,
     zoom: &Mutex<codec::CropRect>,
     viewport_hint: &Mutex<Option<proto::ViewportHint>>,
+    stream_quality: &Mutex<StreamQuality>,
     view_only: &mut bool,
 ) -> ControlOutcome {
     let env = match proto::decode(bytes) {
@@ -1543,6 +1613,35 @@ fn handle_control(
         Payload::ViewportHint(vh) => {
             *viewport_hint.lock().unwrap() = Some(vh);
         }
+        Payload::SetQuality(q) => {
+            let max_bitrate_bps = if q.max_bitrate_bps == 0 {
+                None
+            } else {
+                Some(
+                    q.max_bitrate_bps
+                        .clamp(200_000, host_bitrate_bps.max(200_000)),
+                )
+            };
+            let max_fps = if q.max_fps == 0 {
+                None
+            } else {
+                Some(q.max_fps.clamp(5, host_fps.max(60)))
+            };
+            let mode = proto::QualityMode::try_from(q.mode).unwrap_or(proto::QualityMode::Balanced);
+            let next = StreamQuality {
+                max_bitrate_bps,
+                max_fps,
+                mode,
+            };
+            *stream_quality.lock().unwrap() = next;
+            set_max_bitrate(max_bitrate_bps);
+            tracing::info!(
+                max_bitrate_bps = ?max_bitrate_bps,
+                max_fps = ?max_fps,
+                mode = ?mode,
+                "viewer updated stream bandwidth/quality balance"
+            );
+        }
         _ => {}
     }
     ControlOutcome::Other
@@ -1625,6 +1724,7 @@ mod tests {
             Payload::Audio(pb::AudioFrame::default()),
             Payload::SetZoom(pb::SetZoom::default()),
             Payload::ViewportHint(pb::ViewportHint::default()),
+            Payload::SetQuality(pb::SetQuality::default()),
         ];
         for p in &gated {
             assert!(
@@ -1679,6 +1779,7 @@ mod tests {
             Payload::ViewOnly(pb::ViewOnly { enabled: true }),
             Payload::SetZoom(pb::SetZoom::default()),
             Payload::ViewportHint(pb::ViewportHint::default()),
+            Payload::SetQuality(pb::SetQuality::default()),
         ];
         for p in &passthrough {
             assert!(
@@ -1915,6 +2016,8 @@ mod tests {
         throttle: super::PasswordThrottle,
         zoom: std::sync::Mutex<crate::codec::CropRect>,
         viewport_hint: std::sync::Mutex<Option<proto::ViewportHint>>,
+        stream_quality: std::sync::Mutex<super::StreamQuality>,
+        max_bitrate_updates: std::sync::Arc<std::sync::Mutex<Vec<Option<u32>>>>,
         view_only: bool,
         injector: Option<Box<dyn rmd_input::Injector>>,
         password: Option<&'static str>,
@@ -1947,6 +2050,8 @@ mod tests {
                 throttle: super::PasswordThrottle::new(),
                 zoom: std::sync::Mutex::new(crate::codec::CropRect::FULL),
                 viewport_hint: std::sync::Mutex::new(None),
+                stream_quality: std::sync::Mutex::new(super::StreamQuality::default()),
+                max_bitrate_updates: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 view_only: false,
                 injector: None,
                 password: None,
@@ -1956,9 +2061,12 @@ mod tests {
         fn feed(&mut self, env: &proto::Envelope) -> super::ControlOutcome {
             let sent = self.sent.clone();
             let send = move |e: proto::Envelope| sent.lock().unwrap().push(e);
+            let br_updates = self.max_bitrate_updates.clone();
+            let set_max_bitrate = move |cap: Option<u32>| br_updates.lock().unwrap().push(cap);
             super::handle_control(
                 &proto::encode(env),
                 &send,
+                &set_max_bitrate,
                 &mut self.injector,
                 &self.clipboard,
                 &mut self.files,
@@ -1970,10 +2078,13 @@ mod tests {
                 Some(&self.host_id),
                 "host",
                 proto::VideoCodec::H264,
+                8_000_000,
+                30,
                 self.password,
                 &mut self.throttle,
                 &self.zoom,
                 &self.viewport_hint,
+                &self.stream_quality,
                 &mut self.view_only,
             )
         }
@@ -2199,6 +2310,7 @@ mod tests {
             frame_rx,
             std::sync::Arc::new(std::sync::Mutex::new(codec::CropRect::FULL)),
             std::sync::Arc::new(std::sync::Mutex::new(None)),
+            std::sync::Arc::new(std::sync::Mutex::new(super::StreamQuality::default())),
         )
         .expect("encode thread");
 
@@ -2286,5 +2398,67 @@ mod tests {
         let stored = (*h.viewport_hint.lock().unwrap()).expect("stored");
         assert_eq!(stored.seq, 2);
         assert_eq!(stored.max_width, 800);
+    }
+
+    #[test]
+    fn set_quality_requires_auth_clamps_and_updates_bitrate() {
+        let viewer = DeviceIdentity::generate().unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(viewer.device_id());
+        let mut h = Harness::new(allowed, true);
+        let binding = h.binding;
+
+        // Pre-auth: SetQuality is ignored.
+        h.feed(&proto::set_quality(
+            1_500_000,
+            20,
+            proto::QualityMode::Responsive,
+        ));
+        assert_eq!(
+            *h.stream_quality.lock().unwrap(),
+            super::StreamQuality::default()
+        );
+        assert!(h.max_bitrate_updates.lock().unwrap().is_empty());
+
+        // Authorize + turn on view_only.
+        assert_eq!(
+            h.feed(&viewer_hello_env(&viewer, &binding)),
+            super::ControlOutcome::Accepted
+        );
+        h.feed(&proto::view_only(true));
+
+        // Authorized + view_only: SetQuality applies and clamps to host bounds.
+        h.feed(&proto::set_quality(
+            1_500_000,
+            20,
+            proto::QualityMode::Responsive,
+        ));
+        assert_eq!(
+            *h.stream_quality.lock().unwrap(),
+            super::StreamQuality {
+                max_bitrate_bps: Some(1_500_000),
+                max_fps: Some(20),
+                mode: proto::QualityMode::Responsive,
+            }
+        );
+        assert_eq!(
+            *h.max_bitrate_updates.lock().unwrap(),
+            vec![Some(1_500_000)]
+        );
+
+        // Zero values restore host defaults.
+        h.feed(&proto::set_quality(0, 0, proto::QualityMode::Crisp));
+        assert_eq!(
+            *h.stream_quality.lock().unwrap(),
+            super::StreamQuality {
+                max_bitrate_bps: None,
+                max_fps: None,
+                mode: proto::QualityMode::Crisp,
+            }
+        );
+        assert_eq!(
+            *h.max_bitrate_updates.lock().unwrap(),
+            vec![Some(1_500_000), None]
+        );
     }
 }

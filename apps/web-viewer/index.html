@@ -218,7 +218,7 @@
   .dlg{position:fixed;inset:0;z-index:95;display:grid;place-items:center;background:rgba(0,0,0,.55);
     padding:calc(16px + env(safe-area-inset-top,0)) 16px calc(16px + env(safe-area-inset-bottom,0)) 16px;}
   .dlgbox{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:22px;
-    width:min(92vw,380px);box-shadow:0 12px 44px rgba(0,0,0,.55);}
+    width:min(92vw,420px);max-height:88dvh;overflow:auto;box-shadow:0 12px 44px rgba(0,0,0,.55);}
   .dlgtitle{font-weight:700;font-size:16px;margin:0 0 6px;}
   .dlgsub{color:var(--muted);font-size:13.5px;line-height:1.45;margin:0;}
   .dlgrow{display:flex;gap:10px;justify-content:flex-end;margin-top:20px;}
@@ -235,6 +235,19 @@
   .seg button{border:0;background:transparent;color:var(--muted);font-size:12.5px;font-weight:600;
     padding:6px 11px;border-radius:7px;cursor:pointer;}
   .seg button.on{background:var(--accent);color:#fff;}
+  .setcol{padding:14px 0;border-top:1px solid var(--border);}
+  .setcol:first-of-type{border-top:0;padding-top:4px;}
+  .setcol .sethead{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin-bottom:8px;}
+  .setcol .setname{font-weight:600;font-size:14px;}
+  .setcol .setval{font-size:12.5px;font-weight:600;color:var(--accent);font-variant-numeric:tabular-nums;}
+  .setcol .setdesc{color:var(--muted);font-size:12px;margin-top:6px;line-height:1.35;}
+  .seg.full{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;width:100%;}
+  .seg.full button{padding:7px 6px;}
+  .qrange{width:100%;margin:4px 0 0;accent-color:var(--accent);cursor:pointer;}
+  .qstats{margin-top:10px;padding:8px 10px;border-radius:9px;background:var(--panel2);
+    border:1px solid var(--border);font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;
+    display:flex;align-items:center;justify-content:space-between;gap:8px;}
+  .qstats b{color:var(--text);font-weight:600;}
   .switch{position:relative;width:46px;height:27px;flex:0 0 auto;cursor:pointer;}
   .switch input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer;}
   .switch .track{position:absolute;inset:0;background:var(--border);border-radius:999px;transition:background .16s;}
@@ -380,7 +393,32 @@
 
   <!-- Settings. -->
   <div id="setdlg" class="dlg hidden"><div class="dlgbox">
-    <div class="dlgtitle" style="margin-bottom:14px">Settings</div>
+    <div class="dlgtitle" style="margin-bottom:12px">Settings</div>
+    <div class="setcol">
+      <div class="sethead"><div class="setname">Bandwidth &amp; latency</div><span class="setval" id="qmodeval">Balanced</span></div>
+      <div class="seg full" id="setqmode">
+        <button data-q="responsive">Responsive</button>
+        <button data-q="balanced">Balanced</button>
+        <button data-q="crisp">Crisp</button>
+      </div>
+      <div class="setdesc" id="qmodedesc">Balances video sharpness and low latency. Pick Responsive on tight home uplinks so mouse &amp; screen stay snappy.</div>
+      <div class="qstats" id="qstats"><span>Live link</span><b id="qstatsval">Waiting for video…</b></div>
+    </div>
+    <div class="setcol">
+      <div class="sethead"><div class="setname">Max bitrate</div><span class="setval" id="qbrval">3.0 Mbps</span></div>
+      <input type="range" class="qrange" id="qbr" min="0" max="7" step="1" value="4" aria-label="Max video bitrate">
+      <div class="setdesc">Caps the host encoder &amp; congestion controller so video can't saturate your uplink.</div>
+    </div>
+    <div class="setrow">
+      <div class="setlabel"><div class="setname">Max frame rate</div>
+        <div class="setdesc">Lower FPS cuts packet bursts on slower links.</div></div>
+      <div class="seg" id="setqfps">
+        <button data-f="15">15</button>
+        <button data-f="20">20</button>
+        <button data-f="30">30</button>
+        <button data-f="0">Auto</button>
+      </div>
+    </div>
     <div class="setrow">
       <div class="setlabel"><div class="setname">Drag-select trigger</div>
         <div class="setdesc">How a text-selection drag is armed on touch.</div></div>
@@ -496,15 +534,118 @@
     let dragMode=localStorage.getItem('rmd_dragmode'); if(!DRAG_MODES.includes(dragMode)) dragMode='longpress';
     const applyDragMode=()=>{ vid.dataset.dragmode=dragMode; };
     applyDragMode();
-    // ---- Settings modal (drag-select trigger + leave-confirmation preference) ----
+    // ---- Settings modal (bandwidth/latency balance + drag-select + leave confirm) ----
+    const QUAL_KEY='rmd_quality_v1';
+    const BR_STEPS=[500_000,1_000_000,1_500_000,2_000_000,3_000_000,5_000_000,8_000_000,0];
+    const Q_PRESETS={
+      responsive:{mode:'responsive',maxBitrateBps:1_500_000,maxFps:20,
+        label:'Responsive',desc:'Prioritizes snappy mouse & zero bufferbloat (1.5 Mbps · 20 fps · relaxed QP, pauses zoomed PNG bursts).'},
+      balanced:{mode:'balanced',maxBitrateBps:3_000_000,maxFps:30,
+        label:'Balanced',desc:'Balances sharp desktop text with gentle uplink usage (3 Mbps · 30 fps · adaptive QP).'},
+      crisp:{mode:'crisp',maxBitrateBps:0,maxFps:30,
+        label:'Crisp',desc:'Maximum text clarity (up to host 8 Mbps · 30 fps · tight QP=30 + lossless zoomed PNG tiles).'}
+    };
+    const loadQuality=()=>{
+      try{
+        const raw=JSON.parse(localStorage.getItem(QUAL_KEY)||'null');
+        if(raw && Q_PRESETS[raw.mode]) return {
+          mode:raw.mode,
+          maxBitrateBps:Number.isFinite(raw.maxBitrateBps)?raw.maxBitrateBps:Q_PRESETS[raw.mode].maxBitrateBps,
+          maxFps:Number.isFinite(raw.maxFps)?raw.maxFps:Q_PRESETS[raw.mode].maxFps
+        };
+      }catch(_){}
+      return {...Q_PRESETS.balanced};
+    };
+    let qual=loadQuality();
+    const fmtBr=bps=>!bps?'Auto (host max)':(bps>=1_000_000?(bps/1_000_000).toFixed(bps%1_000_000?1:0)+' Mbps':Math.round(bps/1000)+' kbps');
+    const brIndex=bps=>{
+      if(!bps) return BR_STEPS.length-1;
+      let best=0, dist=Infinity;
+      for(let i=0;i<BR_STEPS.length-1;i++){ const d=Math.abs(BR_STEPS[i]-bps); if(d<dist){dist=d;best=i;} }
+      return best;
+    };
+    const applyQuality=(notify)=>{
+      vid.dataset.qualityMode=qual.mode;
+      vid.dataset.maxBitrateBps=String(qual.maxBitrateBps||0);
+      vid.dataset.maxFps=String(qual.maxFps||0);
+      localStorage.setItem(QUAL_KEY, JSON.stringify({mode:qual.mode,maxBitrateBps:qual.maxBitrateBps,maxFps:qual.maxFps}));
+      if(notify) document.dispatchEvent(new CustomEvent('rmd-quality-change'));
+    };
+    applyQuality(false);
+
+    const qModeBtns=[...$('setqmode').querySelectorAll('button')];
+    const qFpsBtns=[...$('setqfps').querySelectorAll('button')];
+    const qBr=$('qbr');
+    const paintQuality=()=>{
+      const p=Q_PRESETS[qual.mode]||Q_PRESETS.balanced;
+      qModeBtns.forEach(b=>b.classList.toggle('on', b.dataset.q===qual.mode));
+      qFpsBtns.forEach(b=>b.classList.toggle('on', Number(b.dataset.f)===(qual.maxFps||0)));
+      qBr.value=String(brIndex(qual.maxBitrateBps));
+      $('qmodeval').textContent=p.label;
+      $('qmodedesc').textContent=p.desc;
+      $('qbrval').textContent=fmtBr(qual.maxBitrateBps);
+    };
+    qModeBtns.forEach(b=>b.onclick=()=>{
+      const p=Q_PRESETS[b.dataset.q]; if(!p) return;
+      qual={mode:p.mode,maxBitrateBps:p.maxBitrateBps,maxFps:p.maxFps};
+      applyQuality(true); paintQuality();
+    });
+    qBr.oninput=()=>{
+      qual.maxBitrateBps=BR_STEPS[Number(qBr.value)]??0;
+      $('qbrval').textContent=fmtBr(qual.maxBitrateBps);
+    };
+    qBr.onchange=()=>{
+      qual.maxBitrateBps=BR_STEPS[Number(qBr.value)]??0;
+      applyQuality(true); paintQuality();
+    };
+    qFpsBtns.forEach(b=>b.onclick=()=>{
+      qual.maxFps=Number(b.dataset.f)||0;
+      applyQuality(true); paintQuality();
+    });
+
+    // Live link stats readout (polled 1/s ONLY while Settings is open).
+    let statsTimer=null, prevBytes=0, prevTs=0;
+    const pollStats=async()=>{
+      const pc=window.__rmdPc;
+      if(!pc||typeof pc.getStats!=='function'){ $('qstatsval').textContent='Not connected'; return; }
+      try{
+        const rep=await pc.getStats();
+        let bytes=0, ts=0, fps=null, rttMs=null;
+        rep.forEach(r=>{
+          if(r.type==='inbound-rtp'&&r.kind==='video'){
+            bytes=r.bytesReceived||0; ts=r.timestamp||0;
+            if(typeof r.framesPerSecond==='number') fps=Math.round(r.framesPerSecond);
+          }
+          if(r.type==='candidate-pair'&&(r.nominated||r.state==='succeeded')&&typeof r.currentRoundTripTime==='number'){
+            rttMs=Math.round(r.currentRoundTripTime*1000);
+          }
+        });
+        let brTxt='—';
+        if(prevTs&&ts>prevTs&&bytes>=prevBytes){
+          const mbps=((bytes-prevBytes)*8)/((ts-prevTs)*1000);
+          brTxt=mbps>=1?mbps.toFixed(2)+' Mbps':Math.round(mbps*1000)+' kbps';
+        }
+        prevBytes=bytes; prevTs=ts;
+        const parts=[brTxt];
+        if(fps!==null) parts.push(fps+' fps');
+        if(rttMs!==null) parts.push(rttMs+' ms RTT');
+        $('qstatsval').textContent=parts.join(' · ');
+      }catch(_){}
+    };
+    const stopStats=()=>{ if(statsTimer){ clearInterval(statsTimer); statsTimer=null; } prevBytes=0; prevTs=0; };
+
     const EXIT_KEY='rmd_exit_confirm';               // '0' = skip the confirm; else ask
     const askOnExit=()=>localStorage.getItem(EXIT_KEY)!=='0';
-    const closeDlg=id=>$(id).classList.add('hidden');
+    const closeDlg=id=>{ $(id).classList.add('hidden'); if(id==='setdlg') stopStats(); };
     const setBtn=$('settings'); setBtn.style.display='';
     const setDrag=$('setdrag'), dragBtns=[...setDrag.querySelectorAll('button')];
     const paintDrag=()=>dragBtns.forEach(b=>b.classList.toggle('on', b.dataset.m===dragMode));
     dragBtns.forEach(b=>b.onclick=()=>{ dragMode=b.dataset.m; localStorage.setItem('rmd_dragmode',dragMode); applyDragMode(); paintDrag(); });
-    setBtn.onclick=()=>{ paintDrag(); $('setexitconfirm').checked=askOnExit(); $('setdlg').classList.remove('hidden'); };
+    setBtn.onclick=()=>{
+      paintQuality(); paintDrag(); $('setexitconfirm').checked=askOnExit();
+      $('setdlg').classList.remove('hidden');
+      stopStats(); pollStats(); statsTimer=setInterval(pollStats,1000);
+    };
     $('setexitconfirm').onchange=e=>localStorage.setItem(EXIT_KEY, e.target.checked?'1':'0');
     $('setclose').onclick=()=>closeDlg('setdlg');
     $('setdlg').onclick=e=>{ if(e.target===$('setdlg')) closeDlg('setdlg'); };

@@ -155,6 +155,9 @@ pub trait Encoder {
     /// (`false`) to match SDP negotiation. No-op for codecs/backends that don't
     /// distinguish H.264 profiles.
     fn set_h264_high_profile(&mut self, _high: bool) {}
+
+    /// Update quality/latency bias (`Balanced`, `Responsive`, `Crisp`) live.
+    fn set_quality_mode(&mut self, _mode: rmd_protocol::QualityMode) {}
 }
 
 /// A thread-affine video decoder returning RGBA8 frames.
@@ -249,8 +252,10 @@ impl H264EncBackend {
 struct H264ScreenEncoder {
     backend: H264EncBackend,
     cfg: EncoderConfig,
+    quality_mode: rmd_protocol::QualityMode,
     pending_bitrate_bps: u32,
     pending_high_profile: bool,
+    pending_quality_mode: rmd_protocol::QualityMode,
     last_rebuild: Instant,
     y_buf: Vec<u8>,
     u_buf: Vec<u8>,
@@ -258,8 +263,20 @@ struct H264ScreenEncoder {
 }
 
 /// Quality-floor QP cap for VideoToolbox (`1..=51`, lower = sharper text/edges).
+///
+/// NOTE: On macOS VideoToolbox, setting a very low `MaxAllowedFrameQP` (e.g. 30)
+/// overrides `AverageBitRate` on complex/scrolling frames, causing multi-Mbps
+/// bursts even when GCC or the user capped bitrate lower. Only enforce QP=30 in
+/// `Crisp` mode; relax it in `Balanced` (36) and `Responsive` (44) so the
+/// bitrate ceiling is strictly honored and home uplinks don't saturate.
 #[cfg(target_os = "macos")]
-const VT_MAX_FRAME_QP: u32 = 30;
+fn vt_max_frame_qp(mode: rmd_protocol::QualityMode) -> u32 {
+    match mode {
+        rmd_protocol::QualityMode::Crisp => 30,
+        rmd_protocol::QualityMode::Balanced => 36,
+        rmd_protocol::QualityMode::Responsive => 44,
+    }
+}
 
 impl H264ScreenEncoder {
     fn build_software(cfg: &EncoderConfig) -> anyhow::Result<H264EncBackend> {
@@ -274,7 +291,10 @@ impl H264ScreenEncoder {
         Ok(H264EncBackend::Software(Box::new(enc)))
     }
 
-    fn build(cfg: &EncoderConfig) -> anyhow::Result<H264EncBackend> {
+    fn build(
+        cfg: &EncoderConfig,
+        quality_mode: rmd_protocol::QualityMode,
+    ) -> anyhow::Result<H264EncBackend> {
         #[cfg(target_os = "macos")]
         {
             let profile = if cfg.high_profile {
@@ -282,6 +302,8 @@ impl H264ScreenEncoder {
             } else {
                 VideoToolboxH264Profile::ConstrainedBaseline
             };
+            let max_qp = vt_max_frame_qp(quality_mode);
+            let prioritize_speed = matches!(quality_mode, rmd_protocol::QualityMode::Responsive);
             let vt_cfg = VideoToolboxEncoderConfig::new(
                 VideoToolboxCodec::H264,
                 cfg.width,
@@ -291,8 +313,8 @@ impl H264ScreenEncoder {
             )
             .with_input_format(VideoToolboxInputFormat::Bgra)
             .with_h264_profile(profile)
-            .with_max_frame_qp(VT_MAX_FRAME_QP)
-            .with_prioritize_encoding_speed_over_quality(false);
+            .with_max_frame_qp(max_qp)
+            .with_prioritize_encoding_speed_over_quality(prioritize_speed);
             match VideoToolboxEncoder::with_config(vt_cfg) {
                 Ok(enc) => {
                     tracing::info!(
@@ -302,7 +324,9 @@ impl H264ScreenEncoder {
                         fps = cfg.fps,
                         bitrate_bps = cfg.bitrate_bps,
                         high_profile = cfg.high_profile,
-                        max_frame_qp = VT_MAX_FRAME_QP,
+                        quality_mode = ?quality_mode,
+                        max_frame_qp = max_qp,
+                        prioritize_speed,
                         "H.264 encoder initialized (direct BGRA hardware path)"
                     );
                     return Ok(H264EncBackend::VideoToolboxBgra(enc));
@@ -312,6 +336,8 @@ impl H264ScreenEncoder {
                 }
             }
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = quality_mode;
 
         match open_hardware_encoder(
             HwCodec::H264,
@@ -352,10 +378,13 @@ impl H264ScreenEncoder {
     }
 
     fn new(cfg: EncoderConfig) -> anyhow::Result<Self> {
+        let quality_mode = rmd_protocol::QualityMode::Balanced;
         Ok(Self {
-            backend: Self::build(&cfg)?,
+            backend: Self::build(&cfg, quality_mode)?,
+            quality_mode,
             pending_bitrate_bps: cfg.bitrate_bps,
             pending_high_profile: cfg.high_profile,
+            pending_quality_mode: quality_mode,
             cfg,
             last_rebuild: Instant::now(),
             y_buf: Vec::new(),
@@ -370,11 +399,13 @@ impl H264ScreenEncoder {
         }
         let cur = self.cfg.bitrate_bps.max(1) as f32;
         let delta = (self.pending_bitrate_bps as f32 - cur).abs() / cur;
+        let lowering = self.pending_bitrate_bps < self.cfg.bitrate_bps;
         if self.backend.is_hardware() {
-            // Hardware encoders support live bitrate updates without rebuild spikes; apply
-            // modest hysteresis so tiny per-tick GCC fluctuations don't thrash rate control.
+            // Hardware encoders support live bitrate updates without rebuild spikes;
+            // apply downward caps immediately so user bandwidth limits & GCC backoff
+            // take effect on the very next frame, while keeping hysteresis on increases.
             if delta > HW_BITRATE_UPDATE_THRESHOLD
-                && self.last_rebuild.elapsed() >= HW_BITRATE_MIN_INTERVAL
+                && (lowering || self.last_rebuild.elapsed() >= HW_BITRATE_MIN_INTERVAL)
             {
                 self.cfg.bitrate_bps = self.pending_bitrate_bps;
                 match &mut self.backend {
@@ -387,7 +418,8 @@ impl H264ScreenEncoder {
             }
             return Ok(());
         }
-        if delta > BITRATE_REBUILD_THRESHOLD && self.last_rebuild.elapsed() >= REBUILD_MIN_INTERVAL
+        if delta > BITRATE_REBUILD_THRESHOLD
+            && (lowering && delta >= 0.50 || self.last_rebuild.elapsed() >= REBUILD_MIN_INTERVAL)
         {
             self.cfg.bitrate_bps = self.pending_bitrate_bps;
             self.backend = Self::build_software(&self.cfg)?;
@@ -413,27 +445,36 @@ impl Encoder for H264ScreenEncoder {
     ) -> anyhow::Result<Option<EncodedFrame>> {
         let dims_changed = width != self.cfg.width || height != self.cfg.height;
         let profile_changed = self.pending_high_profile != self.cfg.high_profile;
+        let mode_changed = self.pending_quality_mode != self.quality_mode;
         #[cfg(target_os = "macos")]
-        let needs_profile_rebuild =
-            profile_changed && matches!(self.backend, H264EncBackend::VideoToolboxBgra(_));
+        let needs_vt_rebuild = (profile_changed || mode_changed)
+            && matches!(self.backend, H264EncBackend::VideoToolboxBgra(_));
         #[cfg(not(target_os = "macos"))]
-        let needs_profile_rebuild = false;
+        let needs_vt_rebuild = false;
 
-        if dims_changed || needs_profile_rebuild {
+        if dims_changed || needs_vt_rebuild {
             self.cfg.width = width;
             self.cfg.height = height;
             self.cfg.high_profile = self.pending_high_profile;
-            self.backend = Self::build(&self.cfg)?;
+            self.cfg.bitrate_bps = self.pending_bitrate_bps;
+            self.quality_mode = self.pending_quality_mode;
+            self.backend = Self::build(&self.cfg, self.quality_mode)?;
             self.last_rebuild = Instant::now();
             force_keyframe = true;
             tracing::debug!(
                 width,
                 height,
                 high_profile = self.cfg.high_profile,
-                "encoder rebuilt for new frame size or H.264 profile"
+                quality_mode = ?self.quality_mode,
+                "encoder rebuilt for new frame size, H.264 profile, or quality mode"
             );
-        } else if profile_changed {
-            self.cfg.high_profile = self.pending_high_profile;
+        } else {
+            if profile_changed {
+                self.cfg.high_profile = self.pending_high_profile;
+            }
+            if mode_changed {
+                self.quality_mode = self.pending_quality_mode;
+            }
         }
         self.maybe_reconfigure()?;
 
@@ -510,6 +551,10 @@ impl Encoder for H264ScreenEncoder {
 
     fn set_h264_high_profile(&mut self, high: bool) {
         self.pending_high_profile = high;
+    }
+
+    fn set_quality_mode(&mut self, mode: rmd_protocol::QualityMode) {
+        self.pending_quality_mode = mode;
     }
 }
 

@@ -22,8 +22,8 @@ pub mod pb {
 pub use pb::{
     AudioFrame, Bye, ClipboardKind, ClipboardUpdate, DisplayDescriptor, DisplayList, Envelope,
     FileAck, FileCancel, FileChunk, FileComplete, FileOffer, Hello, HelloAck, InputEvent, KeyEvent,
-    MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, RequestKeyframe, Role,
-    SelectDisplay, SetZoom, VideoCodec, ViewOnly, ViewportHint, ViewportTile, envelope,
+    MouseButton, MouseMove, MouseScroll, Ping, Pong, ProofAlg, QualityMode, RequestKeyframe, Role,
+    SelectDisplay, SetQuality, SetZoom, VideoCodec, ViewOnly, ViewportHint, ViewportTile, envelope,
     input_event,
 };
 
@@ -46,8 +46,10 @@ pub const PROTOCOL_MAJOR: u32 = 1;
 ///   DTLS fingerprints. Not backward compatible for the proofs: a v2 proof is
 ///   refused (pre-1.0 break, both ends update together);
 /// MINOR 9 added the crisp zoomed-viewport overlay (`ViewportHint` /
-///   `ViewportTile`, backward-compatible additive oneof tags).
-pub const PROTOCOL_MINOR: u32 = 9;
+///   `ViewportTile`, backward-compatible additive oneof tags);
+/// MINOR 10 added live viewer-driven bandwidth/latency control (`SetQuality`,
+///   backward-compatible additive oneof tag).
+pub const PROTOCOL_MINOR: u32 = 10;
 
 /// Errors from encoding/decoding or handshake validation.
 #[derive(Debug, thiserror::Error)]
@@ -373,6 +375,16 @@ pub fn set_zoom(x: f64, y: f64, w: f64, h: f64) -> Envelope {
     envelope(pb::envelope::Payload::SetZoom(SetZoom { x, y, w, h }))
 }
 
+/// Viewer → host: set the stream's maximum bitrate ceiling, FPS cap, and
+/// quality/latency mode live without reconnecting. `0` restores host default.
+pub fn set_quality(max_bitrate_bps: u32, max_fps: u32, mode: QualityMode) -> Envelope {
+    envelope(pb::envelope::Payload::SetQuality(SetQuality {
+        max_bitrate_bps,
+        max_fps,
+        mode: mode as i32,
+    }))
+}
+
 /// Viewer → host: report the locally-zoomed visible sub-region of the screen
 /// (normalized `[0,1]`) so the host can send crisp lossless PNG tiles when the
 /// region settles. Passing `w <= 0 || h <= 0 || (w >= 0.95 && h >= 0.95)`
@@ -653,6 +665,22 @@ mod tests {
                 assert_eq!(t.tile_id, 8);
                 assert_eq!(t.total_chunks, 0);
                 assert!(t.data.is_empty());
+            }
+            other => panic!("wrong payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn set_quality_roundtrip() {
+        let env = set_quality(1_500_000, 20, QualityMode::Responsive);
+        let decoded = decode(&encode(&env)).unwrap();
+        assert_eq!(decoded.protocol_major, PROTOCOL_MAJOR);
+        assert_eq!(decoded.protocol_minor, PROTOCOL_MINOR);
+        match decoded.payload.unwrap() {
+            pb::envelope::Payload::SetQuality(q) => {
+                assert_eq!(q.max_bitrate_bps, 1_500_000);
+                assert_eq!(q.max_fps, 20);
+                assert_eq!(QualityMode::try_from(q.mode), Ok(QualityMode::Responsive));
             }
             other => panic!("wrong payload: {other:?}"),
         }

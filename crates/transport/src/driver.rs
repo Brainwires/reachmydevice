@@ -435,6 +435,8 @@ fn host_session(
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
+        default_bitrate_bps: config.video_bitrate_bps,
+        max_bitrate_bps: config.video_bitrate_bps,
         negotiated_high_profile: negotiated_high_profile.clone(),
         is_host: true,
         negotiated_once: false,
@@ -521,6 +523,8 @@ fn viewer_session(
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
+        default_bitrate_bps: config.video_bitrate_bps,
+        max_bitrate_bps: config.video_bitrate_bps,
         negotiated_high_profile: negotiated_high_profile.clone(),
         is_host: false,
         negotiated_once: false,
@@ -639,6 +643,11 @@ struct RoleState {
     pending_remote_candidates: Vec<String>,
     /// Shared cell the encoder reads for its bitrate target.
     bitrate_bps: Arc<AtomicU32>,
+    /// Host's configured default bitrate ceiling (bits/sec).
+    default_bitrate_bps: u32,
+    /// Active upper bound on GCC & published target bitrate (bits/sec), updated
+    /// live via [`DriverCmd::SetMaxBitrate`].
+    max_bitrate_bps: u32,
     /// Shared cell recording whether H.264 High Profile was negotiated.
     negotiated_high_profile: Arc<AtomicBool>,
 
@@ -756,7 +765,9 @@ async fn event_loop(
         if let Some(gcc) = &state.gcc
             && gcc.stats().packet_loss.is_some()
         {
-            let bps = gcc.target_bitrate() as u32;
+            let bps = (gcc.target_bitrate() as u32)
+                .min(state.max_bitrate_bps)
+                .max(200_000);
             let prev = state.bitrate_bps.swap(bps, Ordering::Relaxed);
             if prev != bps {
                 tracing::debug!("transport: GCC target bitrate -> {bps} bps");
@@ -844,6 +855,31 @@ fn handle_command(
             if state.is_host {
                 state.rebuild = true;
                 tracing::info!("transport: session rebuild requested");
+            }
+        }
+        DriverCmd::SetMaxBitrate(opt) => {
+            if state.is_host {
+                let cap = opt
+                    .map(|b| b.clamp(200_000, state.default_bitrate_bps.max(200_000)))
+                    .unwrap_or(state.default_bitrate_bps);
+                state.max_bitrate_bps = cap;
+                if let Some(gcc) = &state.gcc {
+                    gcc.set_session_bitrate_limit(Some(f64::from(cap)));
+                    // Apply immediately so the encoder clamps down on the very next
+                    // frame instead of waiting for the next RTCP feedback interval.
+                    let cur = if gcc.stats().packet_loss.is_some() {
+                        (gcc.target_bitrate() as u32).min(cap).max(200_000)
+                    } else {
+                        cap
+                    };
+                    state.bitrate_bps.store(cur, Ordering::Relaxed);
+                } else {
+                    state.bitrate_bps.store(cap, Ordering::Relaxed);
+                }
+                tracing::info!(
+                    max_bitrate_bps = cap,
+                    "transport: updated video bitrate ceiling"
+                );
             }
         }
         DriverCmd::Shutdown(done) => return CommandOutcome::Shutdown(done),

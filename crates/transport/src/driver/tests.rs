@@ -208,6 +208,8 @@ fn legacy_baseline_viewer_session(
         remote_description_set: false,
         pending_remote_candidates: Vec::new(),
         bitrate_bps: bitrate_bps.clone(),
+        default_bitrate_bps: bitrate_bps.load(Ordering::Relaxed),
+        max_bitrate_bps: bitrate_bps.load(Ordering::Relaxed),
         negotiated_high_profile: negotiated_high_profile.clone(),
         is_host: false,
         negotiated_once: false,

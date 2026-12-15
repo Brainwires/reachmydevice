@@ -159,6 +159,10 @@ pub(crate) enum DriverCmd {
     /// Request a session rebuild (host only): a fresh peer connection and offer, to
     /// recover the connection after a network change or a viewer switch.
     IceRestart,
+    /// Update the host's maximum video bitrate ceiling (bits/sec) live.
+    /// `Some(bps)` caps GCC and the published target at `bps` (clamped to the
+    /// host's configured ceiling); `None` restores the host's configured ceiling.
+    SetMaxBitrate(Option<u32>),
     /// End the session in order (the driver's shutdown: the engine's TURN
     /// allocations are released, RFC 8656 section 8) and exit the driver loop,
     /// then ack on the sender, if any.
@@ -266,6 +270,12 @@ impl TransportSender {
     /// network change. No-op on the viewer, which recovers via the host's offer.
     pub fn request_ice_restart(&self) {
         let _ = self.cmd_tx.send(DriverCmd::IceRestart);
+    }
+
+    /// Cap the host's GCC ceiling & published video bitrate live (`None` restores
+    /// the host's configured default). No-op on the viewer.
+    pub fn set_max_bitrate_bps(&self, max_bps: Option<u32>) {
+        let _ = self.cmd_tx.send(DriverCmd::SetMaxBitrate(max_bps));
     }
 
     /// Latest GCC target bitrate (bits/sec) — feed this to the encoder.
@@ -376,6 +386,12 @@ impl Transport {
     /// Request a session rebuild (host only) to recover after a network change.
     pub fn request_ice_restart(&self) {
         self.sender.request_ice_restart();
+    }
+
+    /// Cap the host's GCC ceiling & published video bitrate live (`None` restores
+    /// the host's configured default).
+    pub fn set_max_bitrate_bps(&self, max_bps: Option<u32>) {
+        self.sender.set_max_bitrate_bps(max_bps);
     }
 
     /// Latest GCC target bitrate (bits/sec).
